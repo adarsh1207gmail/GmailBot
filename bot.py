@@ -281,7 +281,12 @@ MIN_WITHDRAWAL_AMT = 1.55         # USD
 DEFAULT_TASK_PASS = "TaskVerse@#"
 REFERRAL_SELL_BONUS = 0.05
 REFERRAL_TASK_BONUS = 0.07
-REFERRAL_COMMISSION_PCT = 30.0                 # % of the referred user's accepted reward (admin-controlled)
+REFERRAL_COMMISSION_PCT = 30.0                 # legacy single % (kept for partner-bot maths only - users never see it)
+# Referral commission is a % of the ORIGINAL price of each Gmail type (admin sets the three % separately).
+# Users only see the resulting amounts (e.g. 2FA task +$0.035), never the %.
+REF_PCT_2FA = 6.7                              # % of the 2FA task price
+REF_PCT_REC = 7.7                              # % of the non-2FA (recovery-email) task price
+REF_PCT_SELL = 7.7                             # % of the Sell Gmail price
 REF_LB_REWARDS = [1.0, 0.5, 0.25]              # USD prizes for rank 1, 2, 3... (admin-controlled)
 REF_LB_START = None                            # start of the current leaderboard period (None = all time)
 REF_LB_STATUS = True                           # True = leaderboard visible to users + prizes can be paid, False = hidden, no rewards
@@ -1679,6 +1684,48 @@ async def _flow_edit(chat_id: int, message_id, text: str, kb) -> int:
     sent = await bot.send_message(chat_id, text, parse_mode=ParseMode.HTML, reply_markup=kb)
     return sent.message_id
 
+MYTASKS_HEADER_MSG = {}     # chat_id -> message id of the last "Your active tasks" header (replaced on the next /mytasks)
+
+async def _remove_task_msg(chat_id: int, message_id) -> None:
+    """Deletes one task message. If Telegram refuses (message older than 48 h) its task details are replaced by a short
+    stub, so the details never stay twice in the chat."""
+    if not message_id:
+        return
+    try:
+        await bot.delete_message(chat_id=chat_id, message_id=message_id)
+        return
+    except Exception:
+        pass
+    try:
+        await bot.edit_message_text(
+            text="📋 <i>This task message was replaced - send /mytasks to see your current tasks.</i>",
+            chat_id=chat_id, message_id=message_id, parse_mode=ParseMode.HTML, reply_markup=None
+        )
+    except Exception:
+        try:
+            await bot.edit_message_reply_markup(chat_id=chat_id, message_id=message_id, reply_markup=None)
+        except Exception:
+            pass
+
+async def _assignment_msg_id(user_id: int, task_id):
+    """The message that currently shows this task to the user (read BEFORE the submission removes the assignment)."""
+    if not task_id:
+        return None
+    try:
+        async with db_pool.acquire() as conn:
+            return await conn.fetchval("SELECT message_id FROM task_assignments WHERE task_id=$1 AND user_id=$2", task_id, user_id)
+    except Exception:
+        return None
+
+async def purge_task_msgs_after_submit(chat_id: int, keep_id, *ids) -> None:
+    """After a successful submission: every other message that showed this task (card, flow steps) is deleted,
+    only the short 'Submitted Successfully' message (keep_id) stays."""
+    done = set()
+    for mid in ids:
+        if mid and mid != keep_id and mid not in done:
+            done.add(mid)
+            await _remove_task_msg(chat_id, mid)
+
 async def _task_flow_active(user_id: int, task_id) -> bool:
     if not task_id:
         return False
@@ -1979,7 +2026,7 @@ async def release_hold(hold_id: int):
                 await conn.execute("UPDATE partners SET total_margin = total_margin + $1 WHERE owner_id=$2", _pm, _pid)
                 h['partner_info'] = (_pid, _pm)
             referred_by = await conn.fetchval("SELECT referred_by FROM users WHERE user_id=$1", uid)
-            ref_reward = ref_commission_for(h['kind'], h.get('gross_amount') or amt, amt, _pid)
+            ref_reward = ref_commission_for(h['kind'], h.get('gross_amount') or amt, amt, _pid, h.get('task_type'))
             if REF_STATUS and partner_ref_enabled(_pid) and referred_by and referred_by != uid and ref_reward > 0:
                 await ensure_user(referred_by, conn=conn)
                 await conn.execute(
@@ -3126,7 +3173,7 @@ async def load_settings_and_cache():
     global APP_PASS_NOT_FOUND_TEXT, APP_PASS_NOT_FOUND_MEDIA, TWOFA_NOT_VERIFIED_TEXT, TWOFA_NOT_VERIFIED_MEDIA
     global RECOVERY_EMAIL, RECOVERY_HOW_TEXT, RECOVERY_HOW_MEDIA, RECOVERY_EMAIL_ENABLED, UNIQUE_PASSWORD_CHECK, BULK_UNLIMITED
     global RECOVERY_TASK_RATE, RECOVERY_HELP_TEXT, RECOVERY_HELP_MEDIA
-    global REFERRAL_COMMISSION_PCT, REF_LB_REWARDS, REF_LB_START, REF_LB_END
+    global REFERRAL_COMMISSION_PCT, REF_LB_REWARDS, REF_LB_START, REF_LB_END, REF_PCT_2FA, REF_PCT_REC, REF_PCT_SELL
 
     async with db_pool.acquire() as conn:
         rows = await conn.fetch("SELECT user_id FROM banned_users")
@@ -3313,6 +3360,13 @@ async def load_settings_and_cache():
             except ValueError:
                 pass
 
+        for _k, _name in (("ref_pct_2fa", "REF_PCT_2FA"), ("ref_pct_rec", "REF_PCT_REC"), ("ref_pct_sell", "REF_PCT_SELL")):
+            _v = await conn.fetchval("SELECT value FROM bot_settings WHERE key=$1", _k)
+            if _v:
+                try:
+                    globals()[_name] = float(_v)
+                except ValueError:
+                    pass
         pct_val = await conn.fetchval("SELECT value FROM bot_settings WHERE key='ref_commission_pct'")
         if pct_val:
             try:
@@ -4612,7 +4666,7 @@ def get_main_menu_keyboard():
         kb.button(text="History", icon_custom_emoji_id="5404630946563515782", callback_data="menu_history")
     kb.button(text="Referrals", icon_custom_emoji_id="5391292736647209211", callback_data="menu_referrals")
     kb.button(text="My Accounts", icon_custom_emoji_id="5253742260054409879", callback_data="menu_my_accounts")
-    kb.button(text="Settings", icon_custom_emoji_id="5893161718179173515", callback_data="menu_settings")
+    kb.button(text="Settings", icon_custom_emoji_id="5341715473882955310", callback_data="menu_settings")
     kb.button(**hc_button_kwargs(HELP_CONFIG["menu"]), callback_data="menu_support")
     if _how:
         kb.button(**bk("🎬", "How To Use Bot"), url=_how)
@@ -5593,13 +5647,53 @@ def partner_ref_enabled(owner_id) -> bool:
     return True if p is None else bool(p.get("ref_on", True))
 
 
-def ref_commission_for(kind: str, gross_amount, user_amount, owner_id) -> float:
-    """Referral commission in USD for one accepted Gmail. Main-bot users: pct of the reward (unchanged behaviour).
-    Partner-bot TASK: the same dollar amount the main bot would pay, never more than the user's own reward."""
-    base = float(gross_amount or 0) * float(REFERRAL_COMMISSION_PCT) / 100.0
+def ref_pct_for(kind: str, task_type=None) -> float:
+    """Admin-set referral % for this Gmail type: sell | recovery (non-2FA) task | 2FA task."""
+    if kind == "sell":
+        return float(REF_PCT_SELL)
+    if (task_type or "") == "recovery":
+        return float(REF_PCT_REC)
+    return float(REF_PCT_2FA)
+
+
+def ref_commission_for(kind: str, gross_amount, user_amount, owner_id, task_type=None) -> float:
+    """Referral commission in USD for one accepted Gmail = admin % of the ORIGINAL price of its type.
+    Partner-bot TASK: never more than the user's own reward. Rounded to 4 decimals (amounts are tiny, e.g. 0.035)."""
+    base = float(gross_amount or 0) * ref_pct_for(kind, task_type) / 100.0
     if kind == "task" and owner_id:
         base = min(base, float(user_amount or 0))
-    return round(base, 2)
+    return round(base, 4)
+
+
+def format_currency_precise(amount, currency_code: str = "USD") -> str:
+    """Like format_currency but keeps 3 decimals for small amounts (0.035 must not show as 0.04)."""
+    code = norm_currency(currency_code)
+    info = CURRENCIES[code]
+    value = to_usd(amount) * get_fx_rate(code)
+    sym = info["sym"]
+    sep = " " if sym.isalpha() else ""
+    dec = 3 if abs(value) < 1 else 2
+    txt = f"{abs(value):,.{dec}f}"
+    if dec == 3 and txt.endswith("0"):
+        txt = txt[:-1]
+    return f"{'-' if value < 0 else ''}{sym}{sep}{txt}"
+
+
+def ref_example_amounts() -> dict:
+    """What a referrer earns per accepted Gmail of each type (USD) - partner-aware. Shown on the Referrals screen."""
+    p = cur_partner()
+    if not p:
+        return {
+            "2fa": ref_commission_for("task", DEFAULT_TASK_RATE, DEFAULT_TASK_RATE, None, None),
+            "rec": ref_commission_for("task", RECOVERY_TASK_RATE, RECOVERY_TASK_RATE, None, "recovery"),
+            "sell": ref_commission_for("sell", GMAIL_SELL_RATE, GMAIL_SELL_RATE, None),
+        }
+    eff = partner_effective_rate(p)
+    return {
+        "2fa": ref_commission_for("task", DEFAULT_TASK_RATE, eff, p["owner_id"], None),
+        "rec": ref_commission_for("task", RECOVERY_TASK_RATE, eff, p["owner_id"], "recovery"),
+        "sell": ref_commission_for("sell", GMAIL_SELL_RATE, GMAIL_SELL_RATE, None),
+    }
 
 
 def ref_example_task_amount() -> float:
@@ -7645,10 +7739,11 @@ async def cb_referrals(call: CallbackQuery, state: FSMContext):
     formatted_earnings = format_currency(total_earnings, curr)
     invite_link = f"https://t.me/{cur_bot_username()}?start={user_id}"
 
-    pct = partner_ref_pct(cur_partner()) if cur_partner() else REFERRAL_COMMISSION_PCT
-    ex_sell = format_currency(GMAIL_SELL_RATE * REFERRAL_COMMISSION_PCT / 100.0, curr)
-    ex_task = format_currency(ref_example_task_amount(), curr)
-    sell_example_line = f'{E_TARGET} Sell Gmail accepted: <b>+{ex_sell}</b> for you\n' if SELL_GMAIL_STATUS else ''
+    _ex = ref_example_amounts()
+    ex_2fa = format_currency_precise(_ex["2fa"], curr)
+    ex_rec = format_currency_precise(_ex["rec"], curr)
+    ex_sell = format_currency_precise(_ex["sell"], curr)
+    sell_example_line = f'{E_TARGET} Sell Gmail: <b>+{ex_sell}</b>\n' if SELL_GMAIL_STATUS else ''
 
     my_rank = await fetch_ref_rank(user_id)
     if my_rank:
@@ -7678,12 +7773,13 @@ async def cb_referrals(call: CallbackQuery, state: FSMContext):
         f'{E_OK} <b>Approved referral accounts:</b> {approved_ref_accounts}\n'
         f'{rank_line}'
         f'━━━━━━━━━━━━━━━━━━\n'
-        f'{E_BOLT} <b>Earn {fmt_pct(pct)}% Lifetime Commission!</b>\n'
-        f'Every time someone you invited gets a Gmail account accepted, you earn <b>{fmt_pct(pct)}%</b> of its reward - '
-        f'for life. No limit, it never expires.\n\n'
-        f'{E_CASH} <b>Example Earnings</b>\n'
+        f'{E_BOLT} <b>Earn on every referral - for life!</b>\n'
+        f'Every time someone you invited gets a Gmail account accepted, you earn a reward - '
+        f'no limit, it never expires.\n\n'
+        f'{E_CASH} <b>You earn per accepted Gmail</b>\n'
+        f'{E_TARGET} 2FA task: <b>+{ex_2fa}</b>\n'
+        f'{E_TARGET} Non-2FA task: <b>+{ex_rec}</b>\n'
         f'{sell_example_line}'
-        f'{E_TARGET} Task Gmail accepted: <b>+{ex_task}</b> for you\n'
         f'{prize_block}\n'
         f'{E_LINK} <b>Your invite link:</b>\n'
         f'<code>{invite_link}</code>'
@@ -7785,7 +7881,10 @@ async def render_admin_ref_panel():
         f'{E_USERS} <b>Referral Panel</b>\n'
         f'━━━━━━━━━━━━━━━━━━\n'
         f'{E_BOLT} <b>Referral Status:</b> {status_line}\n'
-        f'{E_MONEY} <b>Commission:</b> <code>{fmt_pct(REFERRAL_COMMISSION_PCT)}%</code>\n'
+        f'{E_MONEY} <b>Commission</b> <i>(% of the original price, users only see the amounts)</i>\n'
+        f'   • 2FA task: <code>{fmt_pct(REF_PCT_2FA)}%</code> → <code>${ref_commission_for("task", DEFAULT_TASK_RATE, DEFAULT_TASK_RATE, None, None):.4f}</code>\n'
+        f'   • Non-2FA task: <code>{fmt_pct(REF_PCT_REC)}%</code> → <code>${ref_commission_for("task", RECOVERY_TASK_RATE, RECOVERY_TASK_RATE, None, "recovery"):.4f}</code>\n'
+        f'   • Sell Gmail: <code>{fmt_pct(REF_PCT_SELL)}%</code> → <code>${ref_commission_for("sell", GMAIL_SELL_RATE, GMAIL_SELL_RATE, None):.4f}</code>\n'
         f'{E_TROPHY} <b>Leaderboard:</b> ' + (f"{E_GREEN} ON" if REF_LB_STATUS else f"{E_RED} OFF (hidden from users, no rewards)") + '\n'
         f'{E_CAL} <b>Leaderboard Started:</b> {ref_period_label()}\n'
         f'{E_TIME} <b>Leaderboard Ends:</b> {ref_end_label()}\n\n'
@@ -7847,8 +7946,12 @@ async def cb_admin_ref_commission(call: CallbackQuery, state: FSMContext):
     await call.answer()
     await state.set_state(AdminState.waiting_for_ref_commission)
     await call.message.answer(
-        f'{E_MONEY} <b>Current Referral Commission:</b> <code>{fmt_pct(REFERRAL_COMMISSION_PCT)}%</code>\n\n'
-        f'Send the new commission percentage (0 - 100), e.g. <code>30</code>:',
+        f'{E_MONEY} <b>Current Referral Commission</b> (% of the original price)\n'
+        f'• 2FA task: <code>{fmt_pct(REF_PCT_2FA)}%</code>\n'
+        f'• Non-2FA task: <code>{fmt_pct(REF_PCT_REC)}%</code>\n'
+        f'• Sell Gmail: <code>{fmt_pct(REF_PCT_SELL)}%</code>\n\n'
+        f'Send the 3 new percentages (0 - 100), one per line, in this order: <b>2FA task, Non-2FA task, Sell Gmail</b>\n'
+        f'Example:\n<code>6.7\n7.7\n7.7</code>',
         parse_mode=ParseMode.HTML
     )
 
@@ -7856,24 +7959,31 @@ async def cb_admin_ref_commission(call: CallbackQuery, state: FSMContext):
 async def process_ref_commission_step(message: Message, state: FSMContext):
     if message.from_user.id != ADMIN_ID:
         return
-    global REFERRAL_COMMISSION_PCT
+    global REF_PCT_2FA, REF_PCT_REC, REF_PCT_SELL
     try:
-        new_pct = float(message.text.strip().replace("%", ""))
-        if new_pct < 0 or new_pct > 100:
+        parts = [x for x in re.split(r"[\s,;]+", message.text.replace("%", " ").strip()) if x]
+        if len(parts) != 3:
+            raise ValueError("count")
+        vals = [float(x) for x in parts]
+        if any(v < 0 or v > 100 for v in vals):
             raise ValueError("range")
-        REFERRAL_COMMISSION_PCT = new_pct
+        REF_PCT_2FA, REF_PCT_REC, REF_PCT_SELL = vals
         async with db_pool.acquire() as conn:
-            await conn.execute(
-                "INSERT INTO bot_settings (key, value) VALUES ('ref_commission_pct', $1) ON CONFLICT (key) DO UPDATE SET value = $1",
-                str(new_pct)
-            )
+            for k, v in (("ref_pct_2fa", vals[0]), ("ref_pct_rec", vals[1]), ("ref_pct_sell", vals[2])):
+                await conn.execute(
+                    "INSERT INTO bot_settings (key, value) VALUES ($1, $2) ON CONFLICT (key) DO UPDATE SET value = $2",
+                    k, str(v)
+                )
         await message.answer(
-            f'{E_OK} <b>Referral commission updated to</b> <code>{fmt_pct(new_pct)}%</code>',
+            f'{E_OK} <b>Referral commission updated</b>\n'
+            f'• 2FA task: <code>{fmt_pct(vals[0])}%</code>\n'
+            f'• Non-2FA task: <code>{fmt_pct(vals[1])}%</code>\n'
+            f'• Sell Gmail: <code>{fmt_pct(vals[2])}%</code>',
             parse_mode=ParseMode.HTML,
             reply_markup=get_admin_menu_keyboard()
         )
     except ValueError:
-        await message.answer("❌ Invalid value. Send a number between 0 and 100.", reply_markup=get_admin_menu_keyboard())
+        await message.answer("❌ Invalid. Send exactly 3 numbers between 0 and 100, one per line (2FA task, Non-2FA task, Sell Gmail).", reply_markup=get_admin_menu_keyboard())
     await state.clear()
 
 @dp.callback_query(F.data == "admin_ref_rewards")
@@ -9123,10 +9233,7 @@ async def _send_my_tasks(user_id: int, chat_id: int, state: FSMContext):
         if task_assignment_expired(r['assigned_at']):
             outcome = await release_task_after_drop(r['task_id'], user_id, "expired")
             if outcome != 'gone' and r['message_id']:
-                try:
-                    await bot.delete_message(chat_id=chat_id, message_id=r['message_id'])
-                except Exception:
-                    pass
+                await _remove_task_msg(chat_id, r['message_id'])
             continue
         active.append(r)
 
@@ -9144,12 +9251,16 @@ async def _send_my_tasks(user_id: int, chat_id: int, state: FSMContext):
         return
 
     active = active[:TASK_MAX_ACTIVE]
-    await bot.send_message(
+    _old_header = MYTASKS_HEADER_MSG.pop(chat_id, None)       # the header of the previous /mytasks goes away too
+    if _old_header:
+        await _remove_task_msg(chat_id, _old_header)
+    _hdr = await bot.send_message(
         chat_id,
         f'📋 <b>Your active tasks: {len(active)}</b>\n━━━━━━━━━━━━━━━━━━\n\n'
         f'Finish each task below, then tap <b>Done</b>.' + pending_line,
         parse_mode=ParseMode.HTML
     )
+    MYTASKS_HEADER_MSG[chat_id] = _hdr.message_id
 
     for r in active:
         try:
@@ -9166,14 +9277,9 @@ async def _send_my_tasks(user_id: int, chat_id: int, state: FSMContext):
             async with db_pool.acquire() as conn:
                 await conn.execute("UPDATE task_assignments SET message_id=$1 WHERE task_id=$2", sent.message_id, r['task_id'])
             if old_mid and old_mid != sent.message_id:
-                # the old card is replaced by this one (no duplicates); if it is too old to delete, just remove its buttons
-                try:
-                    await bot.delete_message(chat_id=chat_id, message_id=old_mid)
-                except Exception:
-                    try:
-                        await bot.edit_message_reply_markup(chat_id=chat_id, message_id=old_mid, reply_markup=None)
-                    except Exception:
-                        pass
+                # the old card is replaced by this one (no duplicates); if it is too old to delete, its task details
+                # are replaced by a short stub instead of being left in the chat
+                await _remove_task_msg(chat_id, old_mid)
         except TelegramForbiddenError:
             return
         except Exception as e:
@@ -11081,7 +11187,7 @@ def notify_hold_released(h: dict):
         ref_uid, ref_reward = h['ref_info']
         async def notify_ref():
             rd = await get_user_data(ref_uid)
-            ref_amt_str = format_currency(ref_reward, rd['currency'] if rd else "USD")
+            ref_amt_str = format_currency_precise(ref_reward, rd['currency'] if rd else "USD")
             kind_word = "task" if h['kind'] == 'task' else "sell"
             await send_typed_notification("referral_commission", 
                 ref_uid,
@@ -13474,7 +13580,7 @@ _PENALTY_RUNNING = False
 
 # Premium emojis (ids come from the bot's own PREMIUM_EMOJI list; a close premium emoji stands in where none exists)
 E_STOP = tg("5240241223632954241", "⛔")
-E_CHECK = tg("5190806721286657692", "🔃")
+E_CHECK = tg("5386367538735104399", "🔃")
 E_CARD = tg("5445353829304387411", "💳")
 E_DOC = tg("5197269100878907942", "📋")
 E_CASH = tg("5039789890133296083", "💵")
@@ -14215,7 +14321,7 @@ BROADCAST_BTN_OPTIONS = [
     ("ref", "👥", "Referrals", "5391292736647209211", "menu_referrals"),
     ("accounts", "🦆", "My Accounts", "5253742260054409879", "menu_my_accounts"),
     ("leaderboard", "🏆", "Referral Leaderboard", None, "ref_leaderboard"),
-    ("settings", "⚙️", "Settings", "5893161718179173515", "menu_settings"),
+    ("settings", "⚙️", "Settings", "5341715473882955310", "menu_settings"),
     ("support", "🛠", "Help", "5443038326535759644", "menu_support"),
 ]
 
@@ -25374,6 +25480,7 @@ async def _task_twofa_continue(call: CallbackQuery, state: FSMContext, row, emai
         try:
             await state.clear()
             tg_username = call.from_user.username
+            _old_mid = await _assignment_msg_id(user_id, task_id)
             res = await finalize_task_submission(user_id, tg_username, task_id, email, password, None, None)
             if not res:
                 await _flow_expired(call.message.chat.id, call.message.message_id, state)
@@ -25384,6 +25491,7 @@ async def _task_twofa_continue(call: CallbackQuery, state: FSMContext, row, emai
             final_text = build_submission_success_text("Task", res['ref_id'], amt_str, res['release_at'])
             msg_id = await _flow_edit(call.message.chat.id, call.message.message_id, final_text, get_main_menu_keyboard())
             await state.update_data(last_menu_msg_id=msg_id)
+            await purge_task_msgs_after_submit(call.message.chat.id, msg_id, _old_mid, call.message.message_id)
 
             asyncio.create_task(notify_admin_new_hold(res['hold_id']))
             asyncio.create_task(alert_worker_task_submission(res.get('added_by'), res['ref_id'], email, password))
@@ -25663,12 +25771,11 @@ def rec_progress_text(pct: int, gmail: str, address: str) -> str:
     filled = pct // 10
     bar = "▰" * filled + "▱" * (10 - filled)
     return (
-        f'{E_TIME} <b>Verifying your recovery email...</b>\n'
+        f'{E_CHECK} <b>Checking the account...</b>\n'
         '━━━━━━━━━━━━━━━━━━\n\n'
-        f'{E_MAIL} <b>Gmail:</b> <code>{_esc(gmail)}</code>\n'
-        f'{tg(RECOVERY_ICON, "📬")} <b>Recovery:</b> <code>{_esc(address)}</code>\n\n'
+        f'{E_MAIL} <b>Gmail:</b> <code>{_esc(gmail)}</code>\n\n'
         f'<code>{bar}</code>  <b>{pct}%</b>\n\n'
-        '<i>Please wait - checking the mail Google sent...</i>'
+        '<i>Please wait...</i>'
     )
 
 @dp.callback_query(F.data.startswith("rec2_done:"))
@@ -25743,6 +25850,7 @@ async def cb_recovery_task_done(call: CallbackQuery, state: FSMContext):
         return
     ACTIVE_SUBMISSIONS.add(user_id)
     try:
+        _old_mid = await _assignment_msg_id(user_id, tid)
         res = await finalize_task_submission(user_id, call.from_user.username, tid, email, password, None, None,
                                              rec_verified_at=(mail_dt or datetime.utcnow()))
         if not res:
@@ -25756,6 +25864,7 @@ async def cb_recovery_task_done(call: CallbackQuery, state: FSMContext):
         final_text = build_submission_success_text("Task", res['ref_id'], amt_str, res['release_at'])
         new_id = await _flow_edit(chat_id, msg_id, final_text, get_main_menu_keyboard())
         await state.update_data(last_menu_msg_id=new_id)
+        await purge_task_msgs_after_submit(chat_id, new_id, _old_mid, msg_id)
         asyncio.create_task(notify_admin_new_hold(res['hold_id']))
         asyncio.create_task(alert_worker_task_submission(res.get('added_by'), res['ref_id'], email, password))
     finally:
@@ -26404,6 +26513,7 @@ async def process_app_password(message: Message, state: FSMContext):
         gmail_password = data.get('gmail_password')
         username = message.from_user.username
 
+        _old_mid = await _assignment_msg_id(user_id, data.get('task_id')) if flow == 'task' else None
         if flow == 'task':
             res = await finalize_task_submission(user_id, username, data.get('task_id'), email, gmail_password, twofa, app_pw)
             if not res:
@@ -26438,6 +26548,7 @@ async def process_app_password(message: Message, state: FSMContext):
         await state.clear()
         new_id = await _flow_edit(chat_id, flow_msg_id, final_text, get_main_menu_keyboard())
         await state.update_data(last_menu_msg_id=new_id)
+        await purge_task_msgs_after_submit(chat_id, new_id, _old_mid, data.get('flow_msg_id'), data.get('last_menu_msg_id'), flow_msg_id)
 
         asyncio.create_task(notify_admin_new_hold(res['hold_id']))
         if flow == 'task':
@@ -26479,7 +26590,7 @@ async def approve_sell_unified(call: CallbackQuery):
 
             referred_by = await conn.fetchval("SELECT referred_by FROM users WHERE user_id=$1", user_id)
 
-        ref_reward = round(amount * REFERRAL_COMMISSION_PCT / 100.0, 2)
+        ref_reward = round(float(amount) * float(REF_PCT_SELL) / 100.0, 4)
         if REF_STATUS and referred_by and referred_by != user_id and ref_reward > 0:
             await ensure_user(referred_by, conn=conn)
             async with conn.transaction():
@@ -26490,7 +26601,7 @@ async def approve_sell_unified(call: CallbackQuery):
 
             async def notify_ref():
                 ref_user_data = await get_user_data(referred_by)
-                ref_amt_str = format_currency(ref_reward, ref_user_data['currency'])
+                ref_amt_str = format_currency_precise(ref_reward, ref_user_data['currency'])
                 notif_text = (
                     f'🎉 Your referral <code>{user_id}</code> sell gmail got approved and <b>{ref_amt_str}</b> credited to your balance!'
                 )
@@ -26627,7 +26738,7 @@ async def approve_task(call: CallbackQuery):
 
             async def notify_ref():
                 ref_user_data = await get_user_data(referred_by)
-                ref_amt_str = format_currency(ref_reward, ref_user_data['currency'])
+                ref_amt_str = format_currency_precise(ref_reward, ref_user_data['currency'])
                 notif_text = (
                     f'🎉 Your referral <code>{user_id}</code> task gmail got approved and <b>{ref_amt_str}</b> credited to your balance!'
                 )
