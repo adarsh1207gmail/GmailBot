@@ -321,7 +321,7 @@ VALIDATOR_PROVIDER = "netnit"  # "netnit" (Third Party) or "manual"
 MANUAL_VALIDATOR_MX = "gmail-smtp-in.l.google.com"
 MANUAL_VALIDATOR_FROM = "probe@example.com"
 MANUAL_VALIDATOR_HELO = "example.com"
-MANUAL_VALIDATOR_TIMEOUT = 10
+MANUAL_VALIDATOR_TIMEOUT = 5
 
 # IN-MEMORY SPEED CACHES
 JOINED_CACHE = {}     # {user_id: timestamp_joined}
@@ -592,6 +592,38 @@ GMAIL_DISABLED = "disabled"          # banned / suspended / disabled account
 GMAIL_UNREGISTERED = "unregistered"  # never created
 GMAIL_UNKNOWN = "unknown"            # could not be determined (timeout, port 25 blocked, temporary error)
 
+# ---- SPEED: SMTP checks (Gmail probe + App Password login) ----
+# 1) IPv4 only: on many VPS the IPv6 route to Google is dead, and Python then waits the FULL timeout on IPv6 before it
+#    tries IPv4 - that was the main reason both checks felt "very slow".
+# 2) Their own thread pool: asyncio.to_thread shares one small pool with the whole bot, so under load a check waited in a queue.
+from concurrent.futures import ThreadPoolExecutor as _NetPool
+NET_EXECUTOR = _NetPool(max_workers=64, thread_name_prefix="net-check")
+
+def _ipv4_socket(host: str, port: int, timeout):
+    last = None
+    for af, st, pr, _cn, sa in socket.getaddrinfo(host, port, socket.AF_INET, socket.SOCK_STREAM):
+        sock = socket.socket(af, st, pr)
+        try:
+            sock.settimeout(timeout)
+            sock.connect(sa)
+            return sock
+        except OSError as exc:
+            last = exc
+            sock.close()
+    raise last or OSError(f"cannot reach {host}:{port} over IPv4")
+
+class _SMTP4(smtplib.SMTP):
+    def _get_socket(self, host, port, timeout):
+        return _ipv4_socket(host, port, timeout)
+
+class _SMTP4_SSL(smtplib.SMTP_SSL):
+    def _get_socket(self, host, port, timeout):
+        return self.context.wrap_socket(_ipv4_socket(host, port, timeout), server_hostname=self._host)
+
+async def run_net_check(fn, *args, timeout: float = 40.0):
+    loop = asyncio.get_running_loop()
+    return await asyncio.wait_for(loop.run_in_executor(NET_EXECUTOR, fn, *args), timeout=timeout)
+
 # Gmail's inbound MX hosts. The first one is MANUAL_VALIDATOR_MX; the rest are only used if it cannot be reached.
 _GMAIL_MX_FALLBACKS = [
     "alt1.gmail-smtp-in.l.google.com",
@@ -628,7 +660,7 @@ def _classify_rcpt_reply(code: int, msg) -> tuple:
 def _smtp_probe_host(host: str, email: str) -> tuple:
     """One RCPT probe against one host. Nothing is ever sent. Returns (state, reason, connection_failed)."""
     try:
-        with smtplib.SMTP(host, 25, timeout=MANUAL_VALIDATOR_TIMEOUT) as server:
+        with _SMTP4(host, 25, timeout=MANUAL_VALIDATOR_TIMEOUT) as server:
             server.ehlo(MANUAL_VALIDATOR_HELO)
             code, _m = server.mail(MANUAL_VALIDATOR_FROM)
             if code != 250:
@@ -658,21 +690,35 @@ def _smtp_probe_host(host: str, email: str) -> tuple:
     except Exception as exc:
         return GMAIL_UNKNOWN, f"Gmail check error: {type(exc).__name__}: {exc}", True
 
+# SPEED: a Google MX that refuses this server's IP (421 4.7.28) only answers after a long wait (it keeps the connection open
+# first). Remember such a host for a while and try the healthy ones FIRST, so only the very first check pays that wait.
+_MX_BAD_UNTIL = {}          # host -> unix time until which the host is tried last
+_MX_BAD_SECONDS = 600       # a host that failed is retried first again after 10 minutes
+
+def _mx_order() -> list:
+    hosts = [MANUAL_VALIDATOR_MX] + [h for h in _GMAIL_MX_FALLBACKS if h != MANUAL_VALIDATOR_MX]
+    now = time.time()
+    good = [h for h in hosts if _MX_BAD_UNTIL.get(h, 0) <= now]
+    bad = [h for h in hosts if _MX_BAD_UNTIL.get(h, 0) > now]
+    return good + bad
+
 def _manual_smtp_classify(email: str, why: list = None) -> str:
     """Upgraded manual validator: returns GMAIL_LIVE / GMAIL_DISABLED / GMAIL_UNREGISTERED / GMAIL_UNKNOWN.
-    Tries the primary Gmail MX first and falls back to the alternate MX hosts ONLY when the connection itself failed.
-    The plain-text reason for an UNKNOWN answer is appended to `why` when a list is given."""
-    hosts = [MANUAL_VALIDATOR_MX] + [h for h in _GMAIL_MX_FALLBACKS if h != MANUAL_VALIDATOR_MX]
+    Tries the healthiest Gmail MX first and moves on to the next host ONLY when the connection itself failed
+    (hosts that failed recently are tried last). The plain-text reason for an UNKNOWN answer is appended to `why`."""
     last_reason = ""
-    for host in hosts:
+    failed_hosts = 0
+    for host in _mx_order():
         state, reason, conn_failed = _smtp_probe_host(host, email)
         if state != GMAIL_UNKNOWN:
+            _MX_BAD_UNTIL.pop(host, None)
             return state
         last_reason = reason or last_reason
         if not conn_failed:
             break
-        # Primary host is blocked/slow: one more host is enough to tell; do not hang for minutes
-        if host != hosts[0]:
+        _MX_BAD_UNTIL[host] = time.time() + _MX_BAD_SECONDS
+        failed_hosts += 1
+        if failed_hosts >= 3:          # three hosts down in a row: stop, do not hang for minutes
             break
     if last_reason:
         print(f"Manual validator: {last_reason}")
@@ -691,7 +737,7 @@ def _manual_smtp_check(email: str) -> bool:
 async def manual_gmail_state(email: str, why: list = None) -> str:
     """Async wrapper - always returns one of the four GMAIL_* constants (never raises)."""
     try:
-        return await asyncio.wait_for(asyncio.to_thread(_manual_smtp_classify, email, why), timeout=30.0)
+        return await run_net_check(_manual_smtp_classify, email, why, timeout=25.0)
     except Exception as e:
         print(f"Manual validator exception: {type(e).__name__}: {e}")
         if why is not None:
@@ -1477,30 +1523,37 @@ def check_gmail_credentials(email: str, app_password: str) -> bool:
     # Remove any spaces that Google displays in generated app passwords (e.g., "abcd efgh ijkl mnop")
     cleaned_password = app_password.replace(" ", "")
 
-    try:
-        # Establish connection to Gmail's SMTP server
-        with smtplib.SMTP("smtp.gmail.com", 587, timeout=10) as server:
-            server.ehlo()
-            server.starttls()  # Upgrade connection to secure TLS
-            server.ehlo()
-            server.login(email, cleaned_password)
-
-        print("Success: App password is valid.")
-        return True
-
-    except smtplib.SMTPAuthenticationError:
-        print("Failed: Authentication error. The email or app password is incorrect.")
-        return False
-    except smtplib.SMTPConnectError:
-        print("Error: Could not connect to Gmail's SMTP server.")
-        return False
-    except Exception as e:
-        print(f"Error: {e}")
-        return False
+    # Fast path: implicit TLS on 465 (no EHLO / STARTTLS round trips), IPv4 only. Falls back to 587 + STARTTLS only
+    # when the connection itself fails - a wrong password is answered at once, never retried.
+    for attempt in ("ssl465", "starttls587"):
+        try:
+            if attempt == "ssl465":
+                server = _SMTP4_SSL("smtp.gmail.com", 465, timeout=8)
+            else:
+                server = _SMTP4("smtp.gmail.com", 587, timeout=8)
+            try:
+                if attempt != "ssl465":
+                    server.ehlo()
+                    server.starttls()
+                server.login(email, cleaned_password)      # login() sends EHLO itself when needed
+            finally:
+                try:
+                    server.close()
+                except Exception:
+                    pass
+            print("Success: App password is valid.")
+            return True
+        except smtplib.SMTPAuthenticationError:
+            print("Failed: Authentication error. The email or app password is incorrect.")
+            return False
+        except Exception as e:
+            print(f"App password check via {attempt}: {type(e).__name__}: {e}")
+            continue
+    return False
 
 async def verify_app_password(email: str, app_password: str) -> bool:
     try:
-        return await asyncio.wait_for(asyncio.to_thread(check_gmail_credentials, email, app_password), timeout=40.0)
+        return await run_net_check(check_gmail_credentials, email, app_password, timeout=25.0)
     except Exception as e:
         print(f"App password verification error: {e}")
         return False
