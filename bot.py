@@ -27765,7 +27765,8 @@ WK_REASONS = {"1": "Wrong Password", "2": "Invalid 2FA Key", "4": "Captcha"}   #
 WORKER_DEFAULTS = {
     "points_per_check": 2,
     "min_withdraw": 10,
-    "min_age_hours": 12,          # a Gmail reaches workers only this many hours after its submission time
+    "min_age_hours": 12,          # a TASK Gmail reaches workers only this many hours after its submission time
+    "sell_min_age_hours": -1,     # same for a SELL Gmail; -1 = not set yet -> uses the task delay
     "guide_text": "",
     "guide_video_id": "",
     "guide_video_link": "",
@@ -27789,6 +27790,7 @@ class WorkerAdminState(StatesGroup):        # states used in the MAIN bot (admin
     waiting_points = State()
     waiting_min_withdraw = State()
     waiting_min_age = State()
+    waiting_sell_min_age = State()
 
 # --------------------------------------------------------------------------------------------
 # schema + settings
@@ -27919,13 +27921,21 @@ async def wk_get_worker_by_bot(bot_id: int):
 _WK_AVAIL_SQL = '''
     SELECT COUNT(*) FROM holds h
     WHERE h.status = 'pending_review' AND h.wk_claimed_by IS NULL
-      AND h.created_at <= $2
+      AND h.created_at <= (CASE WHEN h.kind = 'sell' THEN $3::timestamp ELSE $2::timestamp END)
       AND NOT EXISTS (SELECT 1 FROM worker_checks wc WHERE wc.hold_id = h.id AND wc.worker_id = $1)
 '''
 
-def wk_cutoff() -> datetime:
-    """Only Gmails submitted at or before this moment may go to workers (submission time + min_age_hours)."""
-    return datetime.utcnow() - timedelta(hours=max(0, int(WK_CFG.get('min_age_hours', 12))))
+def wk_delay_hours(kind: str = 'task') -> int:
+    """Worker delay in hours for a Task Gmail or a Sell Gmail (sell falls back to the task delay until it is set)."""
+    task_h = max(0, int(WK_CFG.get('min_age_hours', 12)))
+    if kind == 'sell':
+        sell_h = int(WK_CFG.get('sell_min_age_hours', -1))
+        return task_h if sell_h < 0 else sell_h
+    return task_h
+
+def wk_cutoff(kind: str = 'task') -> datetime:
+    """Only Gmails submitted at or before this moment may go to workers (submission time + that kind's delay)."""
+    return datetime.utcnow() - timedelta(hours=wk_delay_hours(kind))
 
 async def wk_get_check(check_id: int, worker_id: int):
     """Check row + the ONLY hold fields a worker may ever see (gmail, password) + twofa key (used server-side, never shown)."""
@@ -27945,9 +27955,9 @@ async def wk_avail_counts(worker_id: int):
                    COUNT(*) FILTER (WHERE h.task_type = 'recovery') AS b
             FROM holds h
             WHERE h.status = 'pending_review' AND h.wk_claimed_by IS NULL
-              AND h.created_at <= $2
+              AND h.created_at <= (CASE WHEN h.kind = 'sell' THEN $3::timestamp ELSE $2::timestamp END)
               AND NOT EXISTS (SELECT 1 FROM worker_checks wc WHERE wc.hold_id = h.id AND wc.worker_id = $1)
-        ''', worker_id, wk_cutoff())
+        ''', worker_id, wk_cutoff('task'), wk_cutoff('sell'))
     return int(r['a'] or 0), int(r['b'] or 0)
 
 def wk_type_kb(n2: int, nn: int):
@@ -27983,11 +27993,11 @@ async def wk_claim_next(worker_id: int, ttype: str = None):
             h = await conn.fetchrow(f'''
                 SELECT h.id FROM holds h
                 WHERE h.status = 'pending_review' AND h.wk_claimed_by IS NULL
-                  AND h.created_at <= $2{type_sql}
+                  AND h.created_at <= (CASE WHEN h.kind = 'sell' THEN $3::timestamp ELSE $2::timestamp END){type_sql}
                   AND NOT EXISTS (SELECT 1 FROM worker_checks wc WHERE wc.hold_id = h.id AND wc.worker_id = $1)
                 ORDER BY h.id ASC LIMIT 1
                 FOR UPDATE OF h SKIP LOCKED
-            ''', worker_id, wk_cutoff())
+            ''', worker_id, wk_cutoff('task'), wk_cutoff('sell'))
             if not h:
                 return None
             now = datetime.utcnow()
@@ -28100,7 +28110,7 @@ async def wk_home_payload(worker_id: int, name: str):
         pts = await conn.fetchval("SELECT COALESCE(points, 0) FROM worker_permissions WHERE worker_id=$1", worker_id) or 0
         done = await conn.fetchval("SELECT COUNT(*) FROM worker_checks WHERE worker_id=$1 AND status IN ('valid','problem')", worker_id) or 0
         active = await conn.fetchval("SELECT id FROM worker_checks WHERE worker_id=$1 AND status='claimed' LIMIT 1", worker_id)
-        avail = await conn.fetchval(_WK_AVAIL_SQL, worker_id, wk_cutoff()) or 0
+        avail = await conn.fetchval(_WK_AVAIL_SQL, worker_id, wk_cutoff('task'), wk_cutoff('sell')) or 0
     n2, nn = await wk_avail_counts(worker_id)
     bi = await wb_active_info(worker_id)
     text = (
@@ -29433,7 +29443,7 @@ async def _wk_notify_one(wid: int):
             return
         if await conn.fetchval("SELECT 1 FROM worker_batch_items WHERE worker_id=$1 AND status IN ('pending','claimed') LIMIT 1", wid):
             return          # has an admin-assigned check task: no pool notifications
-        avail = await conn.fetchval(_WK_AVAIL_SQL, wid, wk_cutoff()) or 0
+        avail = await conn.fetchval(_WK_AVAIL_SQL, wid, wk_cutoff('task'), wk_cutoff('sell')) or 0
     if avail <= 0:
         return
     _n2, _nn = await wk_avail_counts(wid)
@@ -29940,8 +29950,9 @@ async def admin_cmd_return(message: Message, state: FSMContext):
     await message.answer(
         f"↩️ <b>Return Holder → Pending Review</b>\n{WK_LINE}\n"
         f"<code>{n}</code> Gmail(s) in the Holder will go back to <b>Pending Review</b>.\n"
-        f"<i>Workers will receive them again once they are older than the task delay "
-        f"({WK_CFG['min_age_hours']} h after submission). A worker never gets a Gmail he already checked.</i>",
+        f"<i>Workers will receive them again once they are older than the delay "
+        f"(Task Gmails {wk_delay_hours('task')} h, Sell Gmails {wk_delay_hours('sell')} h after submission). "
+        f"A worker never gets a Gmail he already checked.</i>",
         parse_mode=ParseMode.HTML, reply_markup=kb.as_markup())
 
 @dp.callback_query(F.data == "wk_return_no")
@@ -29996,7 +30007,9 @@ def _wk_cfg_text() -> str:
         f"⚙️ <b>Worker Settings</b>\n{WK_LINE}\n"
         f"💎 <b>Points per check:</b> <code>{WK_CFG['points_per_check']}</code>\n"
         f"🏧 <b>Minimum withdrawal:</b> <code>{WK_CFG['min_withdraw']}</code> points\n"
-        f"⏱ <b>Task delay:</b> <code>{WK_CFG['min_age_hours']}</code> h after submission\n"
+        f"⏱ <b>Task delay:</b> <code>{wk_delay_hours('task')}</code> h after submission\n"
+        f"⏱ <b>Sell delay:</b> <code>{wk_delay_hours('sell')}</code> h after submission"
+        f"{' <i>(same as task - not set yet)</i>' if int(WK_CFG.get('sell_min_age_hours', -1)) < 0 else ''}\n"
         f"📖 <b>Guide text:</b> {'✅ set' if WK_CFG.get('guide_text') else '— default guide'}\n"
         f"🎬 <b>Guide video:</b> {vid}\n"
         f"🔔 <b>Notification interval:</b> every {WORKER_NOTIFY_INTERVAL // 3600} hour")
@@ -30006,11 +30019,12 @@ def _wk_cfg_kb():
     kb.button(text="Points per Check", callback_data="wkadm_set:points", style="primary")
     kb.button(text="Min Withdrawal", callback_data="wkadm_set:minwd", style="primary")
     kb.button(text="Task Delay (hours)", callback_data="wkadm_set:delay", style="primary")
+    kb.button(text="Sell Delay (hours)", callback_data="wkadm_set:selldelay", style="primary")
     kb.button(text="Guide Text", callback_data="wkadm_set:gtext", style="success")
     kb.button(text="Guide Video / Link", callback_data="wkadm_set:gvideo", style="success")
     kb.button(text="Clear Guide Video", callback_data="wkadm_clrvid", style="danger")
     kb.button(text="Back to Workers", icon_custom_emoji_id="5875082500023258804", callback_data="wkadm_cancel")
-    kb.adjust(2, 1, 2, 1, 1)
+    kb.adjust(2, 2, 2, 1, 1)
     return kb.as_markup()
 
 @dp.callback_query(F.data == "wkadm_cfg")
@@ -30043,7 +30057,8 @@ async def cb_wkadm_set(call: CallbackQuery, state: FSMContext):
     prompts = {
         "points": (WorkerAdminState.waiting_points, "💎 Send the <b>points a worker earns per check</b> (whole number, 1–1000)."),
         "minwd": (WorkerAdminState.waiting_min_withdraw, "🏧 Send the <b>minimum points</b> a worker can withdraw (whole number)."),
-        "delay": (WorkerAdminState.waiting_min_age, "⏱ Send the <b>hours</b> a Gmail must wait in Pending Review (counted from its submission time) before workers can get it. Whole number, 0–720 (<code>0</code> = no delay)."),
+        "delay": (WorkerAdminState.waiting_min_age, "⏱ Send the <b>hours</b> a <b>Task Gmail</b> must wait in Pending Review (counted from its submission time) before workers can get it. Whole number, 0–720 (<code>0</code> = no delay)."),
+        "selldelay": (WorkerAdminState.waiting_sell_min_age, "⏱ Send the <b>hours</b> a <b>Sell Gmail</b> must wait in Pending Review (counted from its submission time) before workers can get it. Whole number, 0–720 (<code>0</code> = no delay)."),
         "gtext": (WorkerAdminState.waiting_guide_text, "📖 Send the <b>guide text</b> workers will see (formatting is kept)."),
         "gvideo": (WorkerAdminState.waiting_guide_video, "🎬 Send the <b>guide video</b> (up to 20 MB) <i>or</i> a video <b>link</b> (https://…)."),
     }
@@ -30089,6 +30104,17 @@ async def wkadm_got_min_age(message: Message, state: FSMContext):
         return
     await wk_save_setting("min_age_hours", int(raw))
     await _wkadm_cfg_done(message, state, "<b>Task delay updated.</b>")
+
+@dp.message(StateFilter(WorkerAdminState.waiting_sell_min_age), F.text)
+async def wkadm_got_sell_min_age(message: Message, state: FSMContext):
+    if message.from_user.id != ADMIN_ID:
+        return
+    raw = (message.text or "").strip()
+    if not raw.isdigit() or not 0 <= int(raw) <= 720:
+        await message.answer("❌ Send a whole number between 0 and 720.", reply_markup=_wk_cancel_kb())
+        return
+    await wk_save_setting("sell_min_age_hours", int(raw))
+    await _wkadm_cfg_done(message, state, "<b>Sell delay updated.</b>")
 
 @dp.message(StateFilter(WorkerAdminState.waiting_guide_text), F.text)
 async def wkadm_got_guide_text(message: Message, state: FSMContext):
