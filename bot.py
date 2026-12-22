@@ -1575,8 +1575,7 @@ def sell_twofa_required() -> bool:
 def sell_age_requirement_line() -> str:
     if SELL_MIN_AGE_DAYS <= 0:
         return ""
-    return (f'{E_TIME} <b>Gmail age:</b> only Gmails at least <b>{SELL_MIN_AGE_DAYS} day(s) old</b> are accepted '
-            f'(checked from the oldest email in the account).\n')
+    return f'{E_TIME} <b>Gmail age:</b> only Gmails at least <b>{SELL_MIN_AGE_DAYS} day(s) old</b> are accepted.\n'
 
 class _IMAP4_SSL4(imaplib.IMAP4_SSL):
     """IMAP over SSL, IPv4 only (same reason as _SMTP4: IPv6 to Google can hang on some servers)."""
@@ -1660,7 +1659,7 @@ def sell_age_fail_reason(state: str, age_days) -> str:
         return (f"This Gmail is only {shown} day(s) old. Only Gmails at least "
                 f"{SELL_MIN_AGE_DAYS} day(s) old can be sold.")
     if state == AGE_EMPTY:
-        return "This Gmail has no emails, so its age cannot be confirmed."
+        return f"The age of this Gmail could not be confirmed. Only Gmails at least {SELL_MIN_AGE_DAYS} day(s) old can be sold."
     return "Could not check the Gmail age right now. Please try again."
 
 # ============================================
