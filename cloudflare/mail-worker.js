@@ -13,6 +13,7 @@
 //   GET  /message?id=<id>                                    one mail with its full raw MIME source
 //   GET  /stats                                              mail count + newest time
 //   POST /links  {"to": ["a@domain", ...]}                   private inbox link token for each address
+//   POST /block  {"to": "a@domain"} or {"token": "<token>"}  kills that address's link (a new one is made next time)
 // Public:
 //   GET /health                                              {"ok": true}
 //   GET /i/<token>                                           private inbox page of ONE address (anyone with the link)
@@ -32,6 +33,7 @@ async function init(env) {
     env.DB.prepare("CREATE INDEX IF NOT EXISTS mails_rcpt ON mails (rcpt, id)"),
     env.DB.prepare("CREATE INDEX IF NOT EXISTS mails_time ON mails (received_at)"),
     env.DB.prepare("CREATE TABLE IF NOT EXISTS links (token TEXT PRIMARY KEY, rcpt TEXT NOT NULL, created_at INTEGER NOT NULL)"),
+    env.DB.prepare("CREATE TABLE IF NOT EXISTS link_ver (rcpt TEXT PRIMARY KEY, ver INTEGER NOT NULL DEFAULT 0)"),
   ]);
   ready = true;
 }
@@ -43,19 +45,29 @@ function json(data, status = 200, extra = {}) {
   });
 }
 
-// the private link of an address: HMAC(API_TOKEN, address) -> 24 letters/digits. The same address always gets the same link.
-async function tokenFor(env, rcpt) {
+// the private link of an address: HMAC(API_TOKEN, address [+ version]) -> 24 letters/digits. The same address always gets
+// the same link, until /block raises its version - then the old link is dead and the next one is new.
+async function tokenFor(env, rcpt, ver = 0) {
   const enc = new TextEncoder();
   const key = await crypto.subtle.importKey("raw", enc.encode(env.API_TOKEN), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
-  const sig = new Uint8Array(await crypto.subtle.sign("HMAC", key, enc.encode("inbox:" + rcpt)));
+  const sig = new Uint8Array(await crypto.subtle.sign("HMAC", key, enc.encode("inbox:" + rcpt + (ver ? ":" + ver : ""))));
   const A = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
   let s = "";
   for (let i = 0; i < 24; i++) s += A[sig[i] % 62];
   return s;
 }
 
+async function versions(env, list) {
+  const out = {};
+  if (!list.length) return out;
+  const { results } = await env.DB.prepare(`SELECT rcpt, ver FROM link_ver WHERE rcpt IN (${list.map((_, i) => "?" + (i + 1)).join(",")})`)
+    .bind(...list).all();
+  for (const r of results || []) out[r.rcpt] = r.ver || 0;
+  return out;
+}
+
 async function saveLink(env, rcpt) {
-  const token = await tokenFor(env, rcpt);
+  const token = await tokenFor(env, rcpt, (await versions(env, [rcpt]))[rcpt] || 0);
   await env.DB.prepare("INSERT OR IGNORE INTO links (token, rcpt, created_at) VALUES (?1, ?2, ?3)").bind(token, rcpt, Date.now()).run();
   return token;
 }
@@ -173,12 +185,29 @@ export default {
       const out = {};
       for (let i = 0; i < list.length; i += 50) {
         const part = list.slice(i, i + 50);
-        const toks = await Promise.all(part.map(a => tokenFor(env, a)));
+        const ver = await versions(env, part);
+        const toks = await Promise.all(part.map(a => tokenFor(env, a, ver[a] || 0)));
         await env.DB.batch(part.map((a, k) =>
           env.DB.prepare("INSERT OR IGNORE INTO links (token, rcpt, created_at) VALUES (?1, ?2, ?3)").bind(toks[k], a, Date.now())));
         part.forEach((a, k) => (out[a] = toks[k]));
       }
       return json({ links: out, base: `${url.origin}/i/` });
+    }
+
+    if (url.pathname === "/block" && request.method === "POST") {
+      let body = {};
+      try { body = await request.json(); } catch (e) {}
+      let rcpt = String(body.to || "").trim().toLowerCase();
+      if (!rcpt && TOKEN_RE.test(String(body.token || ""))) {
+        const row = await env.DB.prepare("SELECT rcpt FROM links WHERE token = ?1").bind(String(body.token)).first();
+        rcpt = row ? row.rcpt : "";
+      }
+      if (!rcpt) return json({ ok: false, error: "not found" });
+      const res = await env.DB.batch([
+        env.DB.prepare("DELETE FROM links WHERE rcpt = ?1").bind(rcpt),
+        env.DB.prepare("INSERT INTO link_ver (rcpt, ver) VALUES (?1, 1) ON CONFLICT(rcpt) DO UPDATE SET ver = ver + 1").bind(rcpt),
+      ]);
+      return json({ ok: true, rcpt, removed: (res[0] && res[0].meta && res[0].meta.changes) || 0 });
     }
 
     if (url.pathname === "/stats") {

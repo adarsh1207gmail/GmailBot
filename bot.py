@@ -23918,6 +23918,51 @@ async def admin_inbox_link(message: Message, command: CommandObject = None):
     await message.answer("\n".join(lines), parse_mode=ParseMode.HTML, disable_web_page_preview=True)
 
 
+@dp.message(Command("block"), StateFilter("*"))
+async def admin_block_link(message: Message, command: CommandObject = None):
+    """/block <gmail | recovery address | inbox link> -> the leaked link stops working (send /inbox for a new one)."""
+    if message.from_user.id != ADMIN_ID:
+        return
+    arg = ((command.args if command else "") or "").strip().split()
+    if not arg:
+        await message.answer(
+            "Usage: <code>/block someone@gmail.com</code>, <code>/block name123@" + _esc(CFMAIL_DOMAIN or "yourdomain") + "</code> "
+            "or <code>/block &lt;the leaked link&gt;</code>\n"
+            "The link stops working at once. <code>/inbox</code> then gives a new link for the owner.", parse_mode=ParseMode.HTML)
+        return
+    q = arg[0].strip()
+    done = []
+    m_gm = re.search(r"/m/([A-Za-z0-9]{24})\b", q)
+    m_rec = re.search(r"/i/([A-Za-z0-9]{24})\b", q)
+    if m_gm:
+        done += [f"📥 Gmail inbox link of <code>{_esc(g)}</code>" for g in await gmail_link_block(token=m_gm.group(1))]
+    elif m_rec:
+        a = await rec_inbox_block(token=m_rec.group(1))
+        if a:
+            done.append(f"📬 Recovery inbox link of <code>{_esc(a)}</code>")
+    elif CFMAIL_DOMAIN and q.lower().endswith("@" + CFMAIL_DOMAIN):
+        a = await rec_inbox_block(address=q.lower())
+        if a:
+            done.append(f"📬 Recovery inbox link of <code>{_esc(a)}</code>")
+    else:
+        gmail = normalize_gmail(q)
+        done += [f"📥 Gmail inbox link of <code>{_esc(g)}</code>" for g in await gmail_link_block(email=gmail)]
+        async with db_pool.acquire() as conn:
+            rows = await conn.fetch(
+                f"SELECT recovery_email AS a FROM holds WHERE {_sql_norm_gmail('email')}=$1 AND recovery_email IS NOT NULL", gmail)
+            rows += await conn.fetch(f"SELECT address AS a FROM recovery_emails WHERE {_sql_norm_gmail('gmail')}=$1", gmail)
+        for a in {str(r['a'] or "").strip().lower() for r in rows}:
+            if is_own_domain_address(a) and await rec_inbox_block(address=a):
+                done.append(f"📬 Recovery inbox link of <code>{_esc(a)}</code>")
+    if not done:
+        await message.answer(f"{E_NO} No link found for <code>{_esc(q[:80])}</code>.", parse_mode=ParseMode.HTML)
+        return
+    await message.answer(
+        "🚫 <b>Blocked</b> - these links now show \"Link not found\":\n" + "\n".join("• " + d for d in done) +
+        "\n\n<i>Send /inbox with the Gmail or address to make a new link for the owner. Old exported files keep the dead link.</i>",
+        parse_mode=ParseMode.HTML, disable_web_page_preview=True)
+
+
 @dp.message(Command("wref"), StateFilter("*"))
 async def admin_wref_lookup(message: Message, command: CommandObject = None):
     """/wref WEI28E -> the withdrawal behind a user's reference code."""
@@ -23954,6 +23999,9 @@ _GM_RAW_CACHE = {}         # (token, uid) -> raw
 _GM_CREDS = {}             # token -> (time, (email, app_password) | None)
 _GM_IDLE = 120
 _GM_MAX_LIST = 40
+_GM_EML_CACHE = {}         # (token, uid) -> full original mail bytes (for Download)
+_GM_EML_CHUNK = 480 * 1024 # bytes per relay message (base64 must stay under the 1 MiB WebSocket limit)
+_GM_ADDR_RE = re.compile(r"^[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,24}$")
 
 
 # SQL form of normalize_gmail() for a column (dots and +tags of @gmail.com dropped)
@@ -23989,6 +24037,35 @@ async def gmail_inbox_links(emails) -> dict:
                 "ON CONFLICT (email) DO UPDATE SET hold_id = EXCLUDED.hold_id", tok, g, hid[g])
         rows = await conn.fetch("SELECT token, email FROM gmail_links WHERE email = ANY($1::text[])", list(hid))
     return {r['email']: f"{MINIAPP_URL}/m/{r['token']}" for r in rows}
+
+
+async def gmail_link_block(email: str = None, token: str = None) -> list:
+    """Deletes a Gmail inbox link (leaked link): the old URL shows 'Link not found', the next export / /inbox makes a new one.
+    -> list of blocked Gmails."""
+    async with db_pool.acquire() as conn:
+        rows = await conn.fetch("DELETE FROM gmail_links WHERE token = $1 OR email = $2 RETURNING token, email",
+                                token or "", normalize_gmail(email) if email else "")
+    for r in rows:
+        _GM_CREDS.pop(r['token'], None)
+        _GM_LIST_CACHE.pop(r['token'], None)
+        sess = _GM_SESS.pop(r['token'], None)
+        if sess:
+            try:
+                await run_net_check(_gm_close, sess[0], timeout=10.0)
+            except Exception:
+                pass
+    return [r['email'] for r in rows]
+
+
+async def rec_inbox_block(address: str = None, token: str = None):
+    """Kills a recovery-inbox link on the mail Worker. -> the blocked address, or None."""
+    if not CFMAIL_ON:
+        return None
+    st, data = await _cf_post("/block", {"to": (address or "").strip().lower()} if address else {"token": token or ""})
+    if st == 200 and isinstance(data, dict) and data.get("ok"):
+        _INBOX_LINKS.pop(str(data.get("rcpt") or ""), None)
+        return str(data.get("rcpt") or "")
+    return None
 
 
 async def _gm_creds(token: str):
@@ -24092,7 +24169,7 @@ def _gm_raw_sync(token: str, email: str, app_pw: str, uid: int) -> str:
     except Exception:
         pass
     out = EmailMessage()
-    for h in ("From", "To", "Subject", "Date"):
+    for h in ("From", "To", "Subject", "Date", "Message-ID", "Reply-To"):
         v = src.get(h)
         if v:
             try:
@@ -24103,6 +24180,82 @@ def _gm_raw_sync(token: str, email: str, app_pw: str, uid: int) -> str:
     if html_part:
         out.add_alternative(html_part[:600000], subtype="html", cte="base64")
     return out.as_string()
+
+
+def _gm_eml_sync(token: str, email: str, app_pw: str, uid: int) -> bytes:
+    """The full original mail (with attachments) for Download. Blocking."""
+    imap = _gm_imap(token, email, app_pw)
+    typ, rows = imap.uid("FETCH", str(int(uid)), "(BODY.PEEK[])")
+    blob = next((r[1] for r in (rows or []) if isinstance(r, tuple) and len(r) > 1), None)
+    return blob if typ == "OK" and blob else b""
+
+
+def _gm_send_sync(email: str, app_pw: str, to: list, subject: str, text: str, in_reply_to: str) -> None:
+    """Sends one plain-text mail from the Gmail with its App Password (it also lands in the Gmail's Sent folder). Blocking."""
+    from email.message import EmailMessage
+    from email.utils import make_msgid, formatdate
+    msg = EmailMessage()
+    msg["From"] = email
+    msg["To"] = ", ".join(to)
+    msg["Subject"] = subject
+    msg["Date"] = formatdate(localtime=False)
+    msg["Message-ID"] = make_msgid(domain="gmail.com")
+    if in_reply_to:
+        msg["In-Reply-To"] = in_reply_to
+        msg["References"] = in_reply_to
+    msg.set_content(text)
+    last = None
+    for attempt in ("ssl465", "starttls587"):
+        try:
+            server = _SMTP4_SSL("smtp.gmail.com", 465, timeout=15) if attempt == "ssl465" else _SMTP4("smtp.gmail.com", 587, timeout=15)
+            try:
+                if attempt != "ssl465":
+                    server.ehlo()
+                    server.starttls()
+                server.login(email, app_pw)
+                server.send_message(msg)
+            finally:
+                try:
+                    server.quit()
+                except Exception:
+                    pass
+            return
+        except (smtplib.SMTPAuthenticationError, smtplib.SMTPRecipientsRefused, smtplib.SMTPSenderRefused, smtplib.SMTPDataError):
+            raise
+        except Exception as e:
+            last = e
+            continue
+    raise last or OSError("smtp.gmail.com could not be reached")
+
+
+async def _gm_send(token: str, email: str, app_pw: str, body: dict) -> dict:
+    to_raw = str(body.get("to") or "")
+    to = [a.strip() for a in re.split(r"[,;\s]+", to_raw) if a.strip()]
+    subject = re.sub(r"[\r\n]+", " ", str(body.get("subject") or "")).strip()[:200]
+    text = str(body.get("text") or "").replace("\r\n", "\n")[:20000]
+    irt = re.sub(r"[\r\n]+", "", str(body.get("in_reply_to") or "")).strip()[:300]
+    if not to:
+        return {"ok": False, "error": "input", "message": "Add who the email goes to."}
+    bad = [a for a in to if not _GM_ADDR_RE.match(a)]
+    if bad:
+        return {"ok": False, "error": "input", "message": f"Not a valid email address: {bad[0][:60]}"}
+    if not text.strip():
+        return {"ok": False, "error": "input", "message": "Write a message first."}
+    try:
+        await run_net_check(_gm_send_sync, email, app_pw, to, subject or "(no subject)", text, irt if irt.startswith("<") else "", timeout=40.0)
+    except smtplib.SMTPAuthenticationError:
+        _GM_CREDS.pop(token, None)
+        return {"ok": False, "error": "login", "message": "The App Password of this Gmail no longer works."}
+    except smtplib.SMTPRecipientsRefused:
+        return {"ok": False, "error": "input", "message": "Gmail refused the recipient address."}
+    except (smtplib.SMTPSenderRefused, smtplib.SMTPDataError) as e:
+        print(f"[gmail-link] send {email}: {e}")
+        return {"ok": False, "error": "refused", "message": "Gmail did not accept this email (sending may be limited on this account)."}
+    except Exception as e:
+        print(f"[gmail-link] send {email}: {type(e).__name__}: {e}")
+        return {"ok": False, "error": "busy", "message": "Couldn't reach Gmail. Please try again."}
+    _GM_LIST_CACHE.pop(token, None)
+    return {"ok": True}
 
 
 async def gmail_link_dispatch(op: str, body: dict) -> dict:
@@ -24138,6 +24291,27 @@ async def gmail_link_dispatch(op: str, body: dict) -> dict:
                         _GM_RAW_CACHE.clear()
                     _GM_RAW_CACHE[key] = raw
                 return {"ok": True, "raw": _GM_RAW_CACHE[key]}
+            if op == "gm_eml":
+                uid = int((body or {}).get("id") or 0)
+                part = max(0, int((body or {}).get("part") or 0))
+                if uid <= 0:
+                    return {"ok": False, "error": "notfound"}
+                key = (token, uid)
+                if key not in _GM_EML_CACHE:
+                    blob = await run_net_check(_gm_eml_sync, token, email, app_pw, uid, timeout=40.0)
+                    if not blob:
+                        return {"ok": False, "error": "notfound"}
+                    while _GM_EML_CACHE and sum(len(v) for v in _GM_EML_CACHE.values()) + len(blob) > 80 * 1024 * 1024:
+                        _GM_EML_CACHE.pop(next(iter(_GM_EML_CACHE)))
+                    _GM_EML_CACHE[key] = blob
+                blob = _GM_EML_CACHE[key]
+                parts = max(1, -(-len(blob) // _GM_EML_CHUNK))
+                if part >= parts:
+                    return {"ok": False, "error": "notfound"}
+                chunk = blob[part * _GM_EML_CHUNK:(part + 1) * _GM_EML_CHUNK]
+                return {"ok": True, "part": part, "parts": parts, "size": len(blob), "data": base64.b64encode(chunk).decode()}
+            if op == "gm_send":
+                return await _gm_send(token, email, app_pw, body or {})
             return {"ok": False, "error": "notfound"}
         except imaplib.IMAP4.error as e:
             sess = _GM_SESS.pop(token, None)
