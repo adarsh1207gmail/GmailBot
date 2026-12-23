@@ -130,10 +130,42 @@ background:linear-gradient(135deg,#34f0bf,#22d3a6 45%,#3b82f6);box-shadow:0 10px
 .sk{height:16px;border-radius:8px;background:linear-gradient(90deg,rgba(255,255,255,.06),rgba(255,255,255,.14),rgba(255,255,255,.06));background-size:200% 100%;animation:sk 1.2s infinite}
 @keyframes sk{to{background-position:-200% 0}}
 .hide{display:none!important}
+.rise{opacity:0;transform:translateY(14px) scale(.985);animation:rise .55s cubic-bezier(.2,.8,.2,1) forwards;animation-delay:var(--d,0ms)}
+@keyframes rise{to{opacity:1;transform:none}}
+.bal:before{content:"";position:absolute;top:0;bottom:0;width:45%;left:-60%;background:linear-gradient(105deg,transparent,rgba(255,255,255,.16),transparent);
+transform:skewX(-18deg);animation:shine 5.5s ease-in-out 1.2s infinite;pointer-events:none}
+@keyframes shine{0%{left:-60%}22%{left:130%}100%{left:130%}}
+.m{transition:transform .18s cubic-bezier(.2,.8,.2,1), box-shadow .25s, border-color .25s}
+.m:not(.dis):hover{border-color:rgba(255,255,255,.24);box-shadow:0 14px 44px rgba(0,0,0,.4), inset 0 1px 0 rgba(255,255,255,.22)}
+.m:not(.dis):active{transform:scale(.97)}
+.m:not(.dis):active .tile{transform:rotate(-6deg) scale(1.06)}
+.tile{transition:transform .25s cubic-bezier(.3,1.6,.5,1)}
+.chev{transition:transform .2s}
+.m:not(.dis):active .chev{transform:translateX(4px)}
+.btn{transition:transform .15s, filter .2s}
+.btn:active{transform:scale(.97);filter:brightness(1.08)}
+.ref{width:34px;height:34px;border-radius:50%;display:grid;place-items:center;cursor:pointer;margin-left:8px;flex:0 0 34px}
+.ref svg{width:17px;height:17px;fill:none;stroke:#e6ecff;stroke-width:2.2;stroke-linecap:round;stroke-linejoin:round}
+.ref.spin svg{animation:spin .8s linear infinite}
+.top .me.hide + .ref{margin-left:auto}
+#view.fade{animation:fadein .35s ease}
+@keyframes fadein{from{opacity:.35}to{opacity:1}}
+.inp .scan{display:flex;align-items:center;gap:5px;margin-left:6px;background:linear-gradient(135deg,rgba(34,211,166,.25),rgba(59,130,246,.25))}
+.inp .scan svg{width:15px;height:15px;fill:none;stroke:#fff;stroke-width:2;stroke-linecap:round}
+.sheet.on #sheetBody>*{animation:rise .45s cubic-bezier(.2,.8,.2,1) both}
+.sheet.on #sheetBody>*:nth-child(2){animation-delay:.05s}.sheet.on #sheetBody>*:nth-child(3){animation-delay:.1s}
+.sheet.on #sheetBody>*:nth-child(4){animation-delay:.15s}.sheet.on #sheetBody>*:nth-child(5){animation-delay:.2s}
+.filled{animation:flash .7s ease}
+@keyframes flash{0%{box-shadow:0 0 0 0 rgba(34,211,166,.6)}100%{box-shadow:0 0 0 14px rgba(34,211,166,0)}}
+.confetti{position:fixed;inset:0;pointer-events:none;z-index:8;overflow:hidden}
+.confetti i{position:absolute;top:38%;left:50%;width:8px;height:12px;border-radius:2px;opacity:0;animation:pop 1.4s cubic-bezier(.15,.7,.3,1) forwards}
+@keyframes pop{0%{opacity:1;transform:translate(0,0) rotate(0)}100%{opacity:0;transform:translate(var(--x),var(--y)) rotate(var(--r))}}
+.pill{animation:rise .5s both}
+@media (prefers-reduced-motion: reduce){*,*:before,*:after{animation:none!important;transition:none!important}.rise{opacity:1;transform:none}}
 .logo img{width:100%;height:100%;border-radius:14px;object-fit:cover}
 .logo.pic{background:none;box-shadow:0 6px 20px rgba(0,0,0,.35)}
 .tile img.lg{width:38px;height:38px;object-fit:contain}
-.tile.upi img.lg{width:42px;height:auto}
+.tile.upi img.lg{width:44px;height:13px;object-fit:cover;object-position:top}
 .snd{width:34px;height:34px;border-radius:50%;display:grid;place-items:center;cursor:pointer;margin-left:8px;flex:0 0 34px}
 .snd svg{width:17px;height:17px;fill:none;stroke:#e6ecff;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
 .proc{position:fixed;inset:0;z-index:9;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:18px;
@@ -160,6 +192,7 @@ box-shadow:0 0 40px rgba(34,211,166,.45),inset 0 0 20px rgba(255,255,255,.25);an
 <div class="logo" id="botpic">GW</div>
 <div><h1>Withdraw</h1><p id="botname">Gmail Wallet</p></div>
 <div class="me glass hide" id="me"><div class="av" id="av">A</div><span id="uname"></span></div>
+<div class="ref glass" id="ref" title="Refresh"><svg viewBox="0 0 24 24"><path d="M20 11a8 8 0 0 0-14.3-4.9L4 8"/><path d="M4 3v5h5"/><path d="M4 13a8 8 0 0 0 14.3 4.9L20 16"/><path d="M20 21v-5h-5"/></svg></div>
 <div class="snd glass" id="snd" title="Sound"></div>
 </div>
 <div id="view"></div>
@@ -177,8 +210,8 @@ gplay: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 283"><path fill
 sndOn: `<svg viewBox="0 0 24 24"><path d="M11 5 6 9H3v6h3l5 4z"/><path d="M15.5 8.5a5 5 0 0 1 0 7M18.5 5.5a9 9 0 0 1 0 13"/></svg>`,
 sndOff: `<svg viewBox="0 0 24 24"><path d="M11 5 6 9H3v6h3l5 4z"/><path d="m16 9 5 6M21 9l-5 6"/></svg>`
 };
-// The official UPI logo (cloudflare/logos/upi.png in the repo). Until it is added, the text tile is shown.
-const UPI_LOGO = "https://raw.githubusercontent.com/adarsh1207gmail/gmailbot/main/cloudflare/logos/upi.png";
+// The official UPI logo (NPCI's file, public domain on Wikimedia Commons). Falls back to a text tile if it can't load.
+const UPI_LOGO = "https://upload.wikimedia.org/wikipedia/commons/6/6f/UPI_logo.svg";
 const tg = window.Telegram && window.Telegram.WebApp;
 const DEMO = new URLSearchParams(location.search).has("demo");
 let S = null, cur = null, busy = false;
@@ -245,8 +278,8 @@ function stateScreen(icon, title, text, btn, fn){
 document.getElementById("view").innerHTML = `<div class="center"><div class="big glass">${icon}</div><h2>${esc(title)}</h2><p>${esc(text)}</p>${btn?`<button class="btn" id="sbtn" style="max-width:320px">${esc(btn)}</button>`:""}</div>`;
 if(btn) document.getElementById("sbtn").onclick = fn;
 }
-async function load(){
-skeleton();
+async function load(soft){
+if(!soft || !S) skeleton();
 const r = await api("state");
 if(!r.ok){
 if(r.error==="offline") return stateScreen("🛠","Bot is restarting","Please try again in a few seconds.","Try again",load);
@@ -254,6 +287,14 @@ if(r.error==="auth") return stateScreen("🔒","Open from the bot","Tap the With
 return stateScreen("⚠️","Couldn't load",r.error||"Please try again.","Try again",load);
 }
 S = r.data; render();
+if(soft){ const v = document.getElementById("view"); v.classList.remove("fade"); void v.offsetWidth; v.classList.add("fade"); }
+}
+async function refresh(){
+const b = document.getElementById("ref"); if(b.classList.contains("spin")) return;
+b.classList.add("spin"); haptic("light"); closeSheet();
+const t0 = Date.now(); await load(true);
+const w = 600 - (Date.now() - t0); if(w > 0) await new Promise(r => setTimeout(r, w));
+b.classList.remove("spin");
 }
 function render(){
 const u = S.user||{}, bt = S.bot||{};
@@ -274,15 +315,65 @@ ${tile(m.key)}
 <div class="chev">›</div></div>`;
 }).join("");
 const hist = (S.history||[]).length ? S.history.map(h=>`<div class="h"><div class="t">${esc(h.method)}<small>#${esc(h.id)} · ${esc(h.date)}</small></div><div class="a">${esc(h.amount)}</div><span class="pill ${esc(h.status)}">${esc(h.status)}</span></div>`).join("") : `<div class="empty">No withdrawals yet</div>`;
+let k = 0; const d = () => `style="--d:${(k++)*55}ms"`;
 document.getElementById("view").innerHTML = `
-<div class="bal glass"><div class="lbl">Available balance</div><div class="amt">${esc(S.balance)}</div>
+<div class="bal glass rise" ${d()}><div class="lbl">Available balance</div><div class="amt" id="amt">${esc(S.balance)}</div>
 <div class="chips"><span class="chip">Minimum <b>${esc(S.min)}</b></span><span class="chip">Full balance is paid out</span></div></div>
-${banner}
-<div class="sec"><h2>Choose a method</h2><small>You receive</small></div>
-<div class="list">${methods}</div>
-<div class="sec"><h2>Recent withdrawals</h2></div>
-<div class="hist glass">${hist}</div>`;
+${banner ? banner.replace('<div class="banner', `<div ${d()} class="rise banner`) : ""}
+<div class="sec rise" ${d()}><h2>Choose a method</h2><small>You receive</small></div>
+<div class="list">${methods.replace(/<div class="m glass/g, () => `<div ${d()} class="rise m glass`)}</div>
+<div class="sec rise" ${d()}><h2>Recent withdrawals</h2></div>
+<div class="hist glass rise" ${d()}>${hist}</div>`;
+countUp(document.getElementById("amt"), S.balance);
 document.querySelectorAll(".m:not(.dis)").forEach(el=>el.onclick=()=>{ haptic("light"); openSheet(el.dataset.k); });
+}
+function countUp(el, text){
+const m = String(text).match(/^(\D*?)([\d,]+(?:\.\d+)?)(.*)$/);
+if(!el || !m || matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+const pre = m[1], post = m[3], dec = (m[2].split(".")[1]||"").length, target = parseFloat(m[2].replace(/,/g,""));
+const t0 = performance.now(), dur = 900;
+const fmt = v => pre + v.toLocaleString("en-US", {minimumFractionDigits: dec, maximumFractionDigits: dec}) + post;
+(function step(t){ const p = Math.min(1, (t - t0) / dur), e = 1 - Math.pow(1 - p, 3);
+el.textContent = fmt(target * e); if(p < 1) requestAnimationFrame(step); else el.textContent = text; })(t0);
+}
+function confetti(){
+const box = document.createElement("div"); box.className = "confetti";
+const cols = ["#22d3a6","#3b82f6","#8b5cf6","#fbbf24","#f472b6","#ffffff"];
+for(let i = 0; i < 46; i++){
+const e = document.createElement("i"), a = Math.random() * Math.PI * 2, r = 120 + Math.random() * 220;
+e.style.background = cols[i % cols.length];
+e.style.setProperty("--x", `${Math.cos(a) * r}px`); e.style.setProperty("--y", `${Math.sin(a) * r + 160}px`);
+e.style.setProperty("--r", `${(Math.random() * 720 - 360) | 0}deg`); e.style.animationDelay = `${Math.random() * 120}ms`;
+box.appendChild(e);
+}
+document.body.appendChild(box); setTimeout(() => box.remove(), 1800);
+}
+const canScan = () => !!(tg && tg.showScanQrPopup && (!tg.isVersionAtLeast || tg.isVersionAtLeast("6.4")) &&
+!["tdesktop","macos","web","weba","webk","unigram"].includes(tg.platform));
+function parseScan(key, raw){
+const t = String(raw || "").trim();
+if(key === "upi"){
+const m = t.match(/[?&]pa=([^&]+)/i);
+let v = t; if(m){ try{ v = decodeURIComponent(m[1]).trim(); }catch(e){ v = m[1]; } }
+return /^[A-Za-z0-9._\-]{2,64}@[A-Za-z0-9]{2,32}$/.test(v) ? v : null;
+}
+if(key === "usdt"){ const m = t.match(/0x[a-fA-F0-9]{40}/); return m ? m[0] : null; }
+if(key === "ltc"){ const m = t.replace(/^litecoin:/i, "").match(/(ltc1[02-9ac-hj-np-z]{20,90}|[LM3][a-km-zA-HJ-NP-Z1-9]{25,34})/); return m ? m[1] : null; }
+return t ? t.slice(0, 60) : null;
+}
+function scan(){
+const inp = document.getElementById("inp"); if(!inp || !cur) return;
+const what = cur.key === "upi" ? "a UPI QR code" : cur.key === "ultra" ? "your Ultra QR code" : `your ${cur.label} address QR`;
+sfx("open");
+try{
+tg.showScanQrPopup({text: `Scan ${what}`}, data => {
+const v = parseScan(cur.key, data);
+if(!v) return false;                       // keep scanning until a matching code is seen
+inp.value = v; inp.oninput && inp.oninput();
+const w = document.getElementById("inpw"); w.classList.remove("filled"); void w.offsetWidth; w.classList.add("filled");
+haptic("ok"); return true;
+});
+}catch(e){ bad("The scanner isn't available on this device."); }
 }
 function openSheet(key){
 cur = S.methods.find(m=>m.key===key); if(!cur) return;
@@ -290,8 +381,8 @@ const needs = !!cur.input;
 document.getElementById("sheetBody").innerHTML = `
 <div class="sh">${tile(cur.key)}<div><h3>${esc(cur.label)}</h3><p>${cur.key==="upi"?"Paid to your UPI ID":cur.key==="redeem"?"Google Play code in INR":cur.key==="ultra"?"Instant payout":"Crypto transfer"}</p></div><button class="x" id="x">×</button></div>
 ${needs?`<div class="field"><label>${esc(cur.input.label)}</label>
-<div class="inp" id="inpw"><input id="inp" class="${cur.input.mono?"mono":""}" placeholder="${esc(cur.input.placeholder)}" autocomplete="off" autocapitalize="off" spellcheck="false" inputmode="${cur.input.mode||"text"}"><button id="paste">Paste</button></div>
-<div class="err" id="err"></div><div class="hint">${esc(cur.input.hint)}</div></div>`
+<div class="inp" id="inpw"><input id="inp" class="${cur.input.mono?"mono":""}" placeholder="${esc(cur.input.placeholder)}" autocomplete="off" autocapitalize="off" spellcheck="false" inputmode="${cur.input.mode||"text"}"><button id="paste">Paste</button>${canScan()?`<button id="scan" class="scan"><svg viewBox="0 0 24 24"><path d="M4 8V5a1 1 0 0 1 1-1h3M16 4h3a1 1 0 0 1 1 1v3M20 16v3a1 1 0 0 1-1 1h-3M8 20H5a1 1 0 0 1-1-1v-3M7 12h10"/></svg>Scan</button>`:""}</div>
+<div class="err" id="err"></div><div class="hint">${esc(cur.input.hint)}${canScan() && cur.key==="upi" ? " · or scan any UPI QR" : ""}</div></div>`
 :`<div class="note">${esc(cur.note||"")}</div>`}
 <div class="sum"><div class="row"><span>Withdraw amount</span><b>${esc(S.balance)}</b></div>
 <div class="row"><span>Fee</span><b>${cur.fee_zero?"No fee":esc(cur.fee)}</b></div>
@@ -307,7 +398,8 @@ inp.oninput = ()=>{ document.getElementById("inpw").classList.remove("bad"); doc
 document.getElementById("paste").onclick = async ()=>{
 try{ const t = await navigator.clipboard.readText(); if(t){ inp.value = t.trim(); inp.oninput(); } }catch(e){ inp.focus(); }
 };
-setTimeout(()=>inp.focus(), 350);
+const sb = document.getElementById("scan"); if(sb) sb.onclick = scan;
+if(!canScan()) setTimeout(()=>inp.focus(), 350);
 }
 if(tg && tg.BackButton){ tg.BackButton.show(); tg.BackButton.onClick(closeSheet); }
 }
@@ -343,19 +435,19 @@ busy = false;
 if(!r.ok){ go.disabled = false; go.textContent = `Withdraw ${cur.payout}`;
 if(r.error==="offline") return bad("The bot is restarting. Please try again in a few seconds.");
 return bad(r.error || "Couldn't submit. Please try again."); }
-closeSheet(); haptic("ok"); success(r.data);
+closeSheet(); haptic("ok"); success(r.data); confetti();
 }
 function success(d){
 document.getElementById("view").innerHTML = `<div class="center">
 <svg class="ok-ring" viewBox="0 0 100 100"><circle cx="50" cy="50" r="44"/><path d="M31 51l13 13 26-28"/></svg>
 <h2>${d.instant?"Payment sent!":"Request submitted"}</h2>
 <p>${d.instant?"Your payout was sent instantly.":"We'll message you in the bot as soon as it's paid."}</p>
-<div class="receipt glass">
+<div class="receipt glass rise" style="--d:250ms">
 <div class="row"><span>Amount</span><b>${esc(d.payout)}</b></div>
 <div class="row"><span>Method</span><b>${esc(d.method)}</b></div>
 <div class="row"><span>Withdrawal</span><b>#${esc(d.id)}</b></div>
 </div>
-<button class="btn" id="done" style="max-width:360px">Back to bot</button></div>`;
+<button class="btn rise" id="done" style="max-width:360px;--d:380ms">Back to bot</button></div>`;
 document.getElementById("done").onclick = ()=>{ if(tg && tg.close) tg.close(); else load(); };
 }
 function demoApi(op, body){
@@ -372,6 +464,7 @@ else res({ok:true,data:{id:1043,payout:S.methods.find(m=>m.key===body.method).pa
 }, op==="state"?500:900));
 }
 paintSnd();
+document.getElementById("ref").onclick = refresh;
 document.getElementById("snd").onclick = ()=>{ MUTED = !MUTED; try{ localStorage.setItem("gw_mute", MUTED?"1":"0"); }catch(e){} paintSnd(); if(!MUTED) sfx("tap"); };
 if(tg){ try{ tg.ready(); tg.expand(); tg.setHeaderColor("#070b1a"); tg.setBackgroundColor("#070b1a"); if(tg.disableVerticalSwipes) tg.disableVerticalSwipes(); }catch(e){} }
 if(!DEMO && (!tg || !tg.initData)) stateScreen("🔒","Open from the bot","Tap the Withdraw button inside Gmail Wallet to open this page.");
