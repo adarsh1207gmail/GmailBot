@@ -3510,6 +3510,10 @@ async def init_db():
                 verified_at TIMESTAMP DEFAULT NULL
             )
         ''')
+        await conn.execute(
+            "CREATE TABLE IF NOT EXISTS gmail_links (token TEXT PRIMARY KEY, email TEXT UNIQUE NOT NULL, "
+            "created_at TIMESTAMP DEFAULT (NOW() AT TIME ZONE 'UTC'))")
+        await conn.execute("ALTER TABLE gmail_links ADD COLUMN IF NOT EXISTS hold_id INTEGER DEFAULT NULL")
         await conn.execute("ALTER TABLE recovery_emails ADD COLUMN IF NOT EXISTS queue_at TIMESTAMP DEFAULT (NOW() AT TIME ZONE 'UTC')")
         await conn.execute("ALTER TABLE recovery_emails ADD COLUMN IF NOT EXISTS uses INTEGER DEFAULT 0")
         await conn.execute("ALTER TABLE holds ADD COLUMN IF NOT EXISTS rec_verified_at TIMESTAMP DEFAULT NULL")
@@ -10467,7 +10471,7 @@ async def admin_cmd_list_hidden_commands(message: Message, state: FSMContext):
         f"• <code>/clear all</code> — wipe every user's <b>main balance</b> to 0 (two confirmations required)\n"
         f"• <code>/file</code> — verifies the Holder's <b>Gmail + App Password</b>, rejects &amp; removes invalid ones, then <b>Confirm</b> → .xlsx (or <b>Cancel</b> to keep everything; run again to re-verify)\n"
         f"• <code>/text</code> — Holder + Pending Gmails as <code>gmail:password:2fakey:app-password</code> lines with a summary first (each Gmail only once)\n"
-        f"• <code>/give</code> — Gmails <b>currently in the Holder</b>: pick <b>2FA task | Recovery task | Sell Gmail</b>, output uses your own line format (<code>{{gmail}} {{password}} {{2fa}} {{app}} {{recovery}} {{inbox}}</code>, change it with <b>Edit format</b>). Each Gmail only once\n"
+        f"• <code>/give</code> — Gmails <b>currently in the Holder</b>: pick <b>2FA task | Recovery task | Sell Gmail</b>, output uses your own line format (<code>{{gmail}} {{password}} {{2fa}} {{app}} {{recovery}} {{inbox}} {{link}}</code>, change it with <b>Edit format</b>). Each Gmail only once\n"
         f"• <code>/paid</code> — same for <b>Released &amp; Paid</b> Gmails; never lists a Gmail that <code>/give</code> already gave\n"
         f"• <code>/all</code> — <b>every</b> Gmail (Released / Pending / Holder / Rejected) as <code>gmail / pass / 2fa / app pass</code> blocks; the Gmail + App Password are checked first and only <b>valid</b> ones are given\n\n"
         f"<b>🧰 Tools</b>\n"
@@ -22387,7 +22391,7 @@ GP_DEFAULT_FMT = {
     'paid': {'2fa': "{gmail}:{password}:{2fa}:{app}", 'rec': "{gmail}:{password}:{recovery}", 'sell': "{gmail}:{password}:{2fa}:{app}"},
 }
 GP_PLACEHOLDERS = ("gmail", "password", "2fa", "app", "recovery")
-_GP_PH_RE = re.compile(r"\{(gmail|password|pass|2fa|key|app|recovery|inbox)\}", re.I)
+_GP_PH_RE = re.compile(r"\{(gmail|password|pass|2fa|key|app|recovery|inbox|link)\}", re.I)
 _GP_ALIAS = {"pass": "password", "key": "2fa"}
 
 class GpState(StatesGroup):
@@ -22469,10 +22473,15 @@ async def gp_run(target: Message, cmd: str, ttype: str, mode: str):
             "app": str(r['app_password'] or "").replace(" ", "").strip(),
             "recovery": str(r['recovery_email'] or "").strip(),
         }))
-    if "{inbox}" in fmt.lower() and items:            # private recovery-inbox link of each Gmail
+    _fl = fmt.lower()
+    if ("{inbox}" in _fl or "{link}" in _fl) and items:     # private recovery-inbox link of each Gmail
         _links = await rec_inbox_links([it[1]["recovery"] for it in items])
         for it in items:
             it[1]["inbox"] = _links.get(it[1]["recovery"].lower(), "")
+    if "{link}" in _fl and items:       # {link}: the Gmail's own inbox (read with its App Password) - else the recovery inbox
+        _glinks = await gmail_inbox_links([it[1]["gmail"] for it in items if it[1]["app"]])
+        for it in items:
+            it[1]["link"] = (_glinks.get(it[1]["gmail"], "") if it[1]["app"] else "") or it[1].get("inbox", "")
     label = GP_TYPES[ttype][0]
     if not items:
         await target.answer(f"{E_EMPTY} <b>No new {label} Gmail to give.</b>", parse_mode=ParseMode.HTML)
@@ -22613,8 +22622,9 @@ async def cb_gp_edit(call: CallbackQuery, state: FSMContext):
         f"✏️ <b>/{cmd} — {GP_TYPES[ttype][0]} format</b>\n━━━━━━━━━━━━━━━━━━\n"
         f"Current:\n<pre>{html.escape(cur, quote=False)}</pre>\n"
         f"Send the new format. Placeholders:\n"
-        f"<code>{{gmail}}</code> <code>{{password}}</code> <code>{{2fa}}</code> <code>{{app}}</code> <code>{{recovery}}</code> <code>{{inbox}}</code>\n"
-        "<i>{{inbox}} = private web link to the recovery email's messages (own-domain recovery emails only)</i>\n\n"
+        f"<code>{{gmail}}</code> <code>{{password}}</code> <code>{{2fa}}</code> <code>{{app}}</code> <code>{{recovery}}</code> <code>{{inbox}}</code> <code>{{link}}</code>\n"
+        "<i>{{link}} = private web link to the Gmail's inbox (2FA / Sell, opened with the App Password) or to its recovery email's messages (Recovery)\n"
+        "{{inbox}} = always the recovery email's messages</i>\n\n"
         f"Example: <code>{{gmail}}:{{password}}:{{2fa}}</code>\n"
         f"A format with several lines is allowed (one blank line is put between Gmails).",
         parse_mode=ParseMode.HTML, reply_markup=kb.as_markup())
@@ -22640,7 +22650,7 @@ async def process_gp_format(message: Message, state: FSMContext):
         await state.clear()
         return
     if not _GP_PH_RE.search(fmt):
-        await message.answer(f"{E_WARN} The format needs at least one placeholder: <code>{{gmail}}</code> <code>{{password}}</code> <code>{{2fa}}</code> <code>{{app}}</code> <code>{{recovery}}</code> <code>{{inbox}}</code>. Send it again.", parse_mode=ParseMode.HTML)
+        await message.answer(f"{E_WARN} The format needs at least one placeholder: <code>{{gmail}}</code> <code>{{password}}</code> <code>{{2fa}}</code> <code>{{app}}</code> <code>{{recovery}}</code> <code>{{inbox}}</code> <code>{{link}}</code>. Send it again.", parse_mode=ParseMode.HTML)
         return
     await ss_set(f"gpfmt_{cmd}_{ttype}", fmt)
     await state.clear()
@@ -23876,18 +23886,29 @@ async def admin_inbox_link(message: Message, command: CommandObject = None):
         gmail = normalize_gmail(q) or q
         async with db_pool.acquire() as conn:
             rows = await conn.fetch(
-                "SELECT recovery_email AS a FROM holds WHERE LOWER(email)=$1 AND recovery_email IS NOT NULL ORDER BY id DESC", gmail)
+                f"SELECT recovery_email AS a FROM holds WHERE {_sql_norm_gmail('email')}=$1 AND recovery_email IS NOT NULL ORDER BY id DESC", gmail)
             rows += await conn.fetch(
-                "SELECT address AS a FROM recovery_emails WHERE LOWER(gmail)=$1 ORDER BY id DESC", gmail)
+                f"SELECT address AS a FROM recovery_emails WHERE {_sql_norm_gmail('gmail')}=$1 ORDER BY id DESC", gmail)
         for r in rows:
             a = str(r['a'] or "").strip().lower()
             if a and a not in addresses:
                 addresses.append(a)
-    if not addresses:
-        await message.answer(f"{E_NO} No recovery email found for <code>{_esc(q)}</code>.", parse_mode=ParseMode.HTML)
+    glink = None
+    if gmail and not q.endswith("@" + CFMAIL_DOMAIN):
+        async with db_pool.acquire() as conn:
+            has_app = await conn.fetchval(
+                f"SELECT 1 FROM holds WHERE {_sql_norm_gmail('email')}=$1 AND COALESCE(app_password, '') <> '' LIMIT 1", gmail)
+        if has_app:
+            glink = (await gmail_inbox_links([gmail])).get(gmail)
+    if not addresses and not glink:
+        await message.answer(f"{E_NO} No recovery email or App Password found for <code>{_esc(q)}</code>.", parse_mode=ParseMode.HTML)
         return
-    links = await rec_inbox_links(addresses)
-    lines = [f"📬 <b>Recovery inbox</b>" + (f" of <code>{_esc(gmail)}</code>" if gmail else "")]
+    links = await rec_inbox_links(addresses) if addresses else {}
+    lines = []
+    if glink:
+        lines.append(f"📥 <b>Gmail inbox</b> of <code>{_esc(gmail)}</code> (opened with its App Password)\n🔗 {_esc(glink)}\n")
+    if addresses:
+        lines.append(f"📬 <b>Recovery inbox</b>" + (f" of <code>{_esc(gmail)}</code>" if gmail else ""))
     for a in addresses:
         if a in links:
             lines.append(f"\n<code>{_esc(a)}</code>\n🔗 {_esc(links[a])}")
@@ -23921,7 +23942,224 @@ async def admin_wref_lookup(message: Message, command: CommandObject = None):
         parse_mode=ParseMode.HTML)
 
 
+# ============ GMAIL INBOX LINKS ({link} in /give & /paid) ============
+# A private page (MINIAPP_URL/m/<token>) shows a sold Gmail's INBOX. The page's requests come through the Mini App relay;
+# the bot logs in to Gmail over IMAP with the stored App Password, so the password never leaves this server.
+_GM_TOKEN_RE = re.compile(r"^[A-Za-z0-9]{24}$")
+_GM_ABC = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+_GM_SESS = {}              # token -> [imap, last_used]   (one open IMAP login per page, closed after 2 idle minutes)
+_GM_LOCKS = {}             # token -> asyncio.Lock
+_GM_LIST_CACHE = {}        # token -> (time, result)
+_GM_RAW_CACHE = {}         # (token, uid) -> raw
+_GM_CREDS = {}             # token -> (time, (email, app_password) | None)
+_GM_IDLE = 120
+_GM_MAX_LIST = 40
+
+
+# SQL form of normalize_gmail() for a column (dots and +tags of @gmail.com dropped)
+def _sql_norm_gmail(col: str) -> str:
+    return (f"(CASE WHEN split_part(lower(trim({col})), '@', 2) = 'gmail.com' "
+            f"THEN regexp_replace(split_part(split_part(lower(trim({col})), '@', 1), '+', 1), '\\.', '', 'g') || '@gmail.com' "
+            f"ELSE lower(trim({col})) END)")
+
+
+async def gmail_inbox_links(emails) -> dict:
+    """{gmail: private inbox page URL} - one fixed random link per Gmail (it opens the newest hold of that Gmail that has
+    an App Password). Empty when the Mini App relay is not set up."""
+    if not MINIAPP_ON:
+        return {}
+    want = []
+    for e in emails or []:
+        g = normalize_gmail(e)
+        if g and g not in want:
+            want.append(g)
+    if not want:
+        return {}
+    async with db_pool.acquire() as conn:
+        holds = await conn.fetch(
+            f"SELECT DISTINCT ON (g) {_sql_norm_gmail('email')} AS g, id FROM holds "
+            f"WHERE COALESCE(app_password, '') <> '' AND {_sql_norm_gmail('email')} = ANY($1::text[]) ORDER BY g, id DESC", want)
+        hid = {r['g']: r['id'] for r in holds}
+        for g in want:
+            if g not in hid:
+                continue
+            tok = "".join(secrets.choice(_GM_ABC) for _ in range(24))
+            await conn.execute(
+                "INSERT INTO gmail_links (token, email, hold_id) VALUES ($1, $2, $3) "
+                "ON CONFLICT (email) DO UPDATE SET hold_id = EXCLUDED.hold_id", tok, g, hid[g])
+        rows = await conn.fetch("SELECT token, email FROM gmail_links WHERE email = ANY($1::text[])", list(hid))
+    return {r['email']: f"{MINIAPP_URL}/m/{r['token']}" for r in rows}
+
+
+async def _gm_creds(token: str):
+    hit = _GM_CREDS.get(token)
+    if hit and time.time() - hit[0] < 60:
+        return hit[1]
+    async with db_pool.acquire() as conn:
+        row = await conn.fetchrow(
+            "SELECT l.email, h.app_password AS app FROM gmail_links l LEFT JOIN holds h ON h.id = l.hold_id WHERE l.token = $1", token)
+    val = (row['email'], re.sub(r"\s+", "", row['app'])) if row and row['app'] else None
+    if len(_GM_CREDS) > 5000:
+        _GM_CREDS.clear()
+    _GM_CREDS[token] = (time.time(), val)
+    return val
+
+
+def _gm_close(imap):
+    try:
+        imap.logout()
+    except Exception:
+        pass
+
+
+def _gm_imap(token: str, email: str, app_pw: str):
+    """Open (or reuse) the IMAP login of one page, with INBOX selected read-only. Blocking."""
+    sess = _GM_SESS.get(token)
+    if sess:
+        try:
+            if sess[0].noop()[0] == "OK" and sess[0].select("INBOX", readonly=True)[0] == "OK":
+                sess[1] = time.time()
+                return sess[0]
+        except Exception:
+            pass
+        _gm_close(sess[0])
+        _GM_SESS.pop(token, None)
+    imap = _IMAP4_SSL4("imap.gmail.com", 993, timeout=15)
+    imap.login(email, app_pw)
+    imap.select("INBOX", readonly=True)
+    _GM_SESS[token] = [imap, time.time()]
+    return imap
+
+
+def _gm_sweep():
+    now = time.time()
+    for tok, sess in list(_GM_SESS.items()):
+        if now - sess[1] > _GM_IDLE:
+            _GM_SESS.pop(tok, None)
+            _gm_close(sess[0])
+
+
+def _gm_hdr(v) -> str:
+    try:
+        import email.header
+        return str(email.header.make_header(email.header.decode_header(str(v or "")))).strip()
+    except Exception:
+        return str(v or "").strip()
+
+
+def _gm_list_sync(token: str, email: str, app_pw: str) -> dict:
+    import email as _email
+    _gm_sweep()
+    imap = _gm_imap(token, email, app_pw)
+    typ, data = imap.select("INBOX", readonly=True)
+    total = int((data or [b"0"])[0] or 0) if typ == "OK" else 0
+    out = []
+    if total > 0:
+        typ, rows = imap.fetch(f"{max(1, total - _GM_MAX_LIST + 1)}:{total}",
+                               "(UID INTERNALDATE BODY.PEEK[HEADER.FIELDS (FROM SUBJECT)])")
+        for row in rows or []:
+            if not isinstance(row, tuple) or len(row) < 2:
+                continue
+            meta, hdr = row[0], row[1]
+            mu = re.search(rb"UID (\d+)", meta or b"")
+            if not mu:
+                continue
+            tt = imaplib.Internaldate2tuple(meta)
+            msg = _email.message_from_bytes(hdr or b"")
+            out.append({"id": int(mu.group(1)), "mail_from": _gm_hdr(msg.get("From")), "subject": _gm_hdr(msg.get("Subject")),
+                        "received_at": int(time.mktime(tt) * 1000) if tt else 0})
+    out.sort(key=lambda m: m["id"], reverse=True)
+    return {"ok": True, "address": email, "messages": out, "now": int(time.time() * 1000)}
+
+
+def _gm_raw_sync(token: str, email: str, app_pw: str, uid: int) -> str:
+    """One mail as a small MIME text (text + HTML only - attachments are left out so it fits through the relay)."""
+    import email as _email
+    import email.policy
+    from email.message import EmailMessage
+    imap = _gm_imap(token, email, app_pw)
+    typ, rows = imap.uid("FETCH", str(int(uid)), "(BODY.PEEK[])")
+    blob = next((r[1] for r in (rows or []) if isinstance(r, tuple) and len(r) > 1), None)
+    if typ != "OK" or not blob:
+        return ""
+    src = _email.message_from_bytes(blob, policy=_email.policy.default)
+    text = html_part = None
+    try:
+        p = src.get_body(preferencelist=("plain",))
+        text = p.get_content() if p is not None else None
+        p = src.get_body(preferencelist=("html",))
+        html_part = p.get_content() if p is not None else None
+    except Exception:
+        pass
+    out = EmailMessage()
+    for h in ("From", "To", "Subject", "Date"):
+        v = src.get(h)
+        if v:
+            try:
+                out[h] = str(v)
+            except Exception:
+                pass
+    out.set_content((text or "")[:200000] or (" " if html_part else "(empty message)"), cte="base64")
+    if html_part:
+        out.add_alternative(html_part[:600000], subtype="html", cte="base64")
+    return out.as_string()
+
+
+async def gmail_link_dispatch(op: str, body: dict) -> dict:
+    token = str((body or {}).get("token") or "")
+    if not _GM_TOKEN_RE.match(token):
+        return {"ok": False, "error": "notfound"}
+    creds = await _gm_creds(token)
+    if not creds:
+        return {"ok": False, "error": "notfound"}
+    email, app_pw = creds
+    lock = _GM_LOCKS.setdefault(token, asyncio.Lock())
+    async with lock:
+        try:
+            if op == "gm_list":
+                hit = _GM_LIST_CACHE.get(token)
+                if hit and time.time() - hit[0] < 8:
+                    return hit[1]
+                res = await run_net_check(_gm_list_sync, token, email, app_pw, timeout=22.0)
+                if len(_GM_LIST_CACHE) > 2000:
+                    _GM_LIST_CACHE.clear()
+                _GM_LIST_CACHE[token] = (time.time(), res)
+                return res
+            if op == "gm_raw":
+                uid = int((body or {}).get("id") or 0)
+                if uid <= 0:
+                    return {"ok": False, "error": "notfound"}
+                key = (token, uid)
+                if key not in _GM_RAW_CACHE:
+                    raw = await run_net_check(_gm_raw_sync, token, email, app_pw, uid, timeout=22.0)
+                    if not raw:
+                        return {"ok": False, "error": "notfound"}
+                    if len(_GM_RAW_CACHE) > 400:
+                        _GM_RAW_CACHE.clear()
+                    _GM_RAW_CACHE[key] = raw
+                return {"ok": True, "raw": _GM_RAW_CACHE[key]}
+            return {"ok": False, "error": "notfound"}
+        except imaplib.IMAP4.error as e:
+            sess = _GM_SESS.pop(token, None)
+            if sess:
+                _gm_close(sess[0])
+            msg = str(e)
+            print(f"[gmail-link] {email}: IMAP {msg[:120]}")
+            if "AUTHENTICATIONFAILED" in msg.upper() or "invalid credentials" in msg.lower():
+                _GM_CREDS.pop(token, None)          # maybe a newer app password is stored - read it again next time
+                return {"ok": False, "error": "login"}
+            return {"ok": False, "error": "busy"}
+        except Exception as e:
+            sess = _GM_SESS.pop(token, None)
+            if sess:
+                _gm_close(sess[0])
+            print(f"[gmail-link] {email}: {type(e).__name__}: {e}")
+            return {"ok": False, "error": "busy"}
+
+
 async def miniapp_dispatch(op: str, init_data: str, body: dict) -> dict:
+    if op.startswith("gm_"):                      # Gmail inbox link page (token in the link, no Telegram login)
+        return await gmail_link_dispatch(op, body if isinstance(body, dict) else {})
     user = miniapp_check_init(init_data)
     if not user:
         return {"ok": False, "error": "auth"}
