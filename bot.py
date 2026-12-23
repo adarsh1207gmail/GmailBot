@@ -2604,7 +2604,7 @@ def _cf_mail_text(raw: str) -> str:
 async def cfmail_refill() -> int:
     """Own domain: keeps CFMAIL_STOCK ready (free) addresses in the database. No API call - the catch-all accepts any name."""
     async with db_pool.acquire() as conn:
-        free = int(await conn.fetchval("SELECT COUNT(*) FROM recovery_emails WHERE status='free' AND address LIKE $1",
+        free = int(await conn.fetchval("SELECT COUNT(*) FROM recovery_emails WHERE status='free' AND account_id='cf' AND address LIKE $1",
                                        "%@" + CFMAIL_DOMAIN) or 0)
         added = 0
         for _ in range(max(0, CFMAIL_STOCK - free) * 3):
@@ -2745,7 +2745,7 @@ async def recovery_assign(conn, task_id: int, user_id: int, gmail: str):
     if CFMAIL_ON:
         row = await conn.fetchrow(
             "UPDATE recovery_emails SET status='assigned', task_id=$1, user_id=$2, gmail=$3, assigned_at=$4 "
-            "WHERE id = (SELECT id FROM recovery_emails WHERE status='free' AND address LIKE $5 "
+            "WHERE id = (SELECT id FROM recovery_emails WHERE status='free' AND account_id='cf' AND address LIKE $5 "
             "ORDER BY queue_at ASC, id ASC LIMIT 1 FOR UPDATE SKIP LOCKED) "
             "RETURNING id, address", task_id, user_id, gmail, datetime.utcnow(), "%@" + CFMAIL_DOMAIN)
         if row:
@@ -2796,8 +2796,12 @@ async def recovery_get(rec_id) -> Optional[dict]:
         r = await conn.fetchrow("SELECT * FROM recovery_emails WHERE id=$1", int(rec_id))
     return dict(r) if r else None
 
+def _rec_has_smtp(rec: dict) -> bool:
+    """A mailbox that was created on smtp.dev (it keeps the mails it received before the domain moved)."""
+    return bool(SMTPDEV_TOKEN) and str((rec or {}).get("account_id") or "") not in ("", "cf")
+
 async def _rec_ensure_mailbox(rec: dict):
-    if _rec_is_cf(rec):
+    if rec.get("account_id") == "cf":
         return "cf"
     if rec.get("mailbox_id"):
         return rec["mailbox_id"]
@@ -2818,16 +2822,28 @@ async def rec_inbox_messages(rec: dict, pages: int = 2, stop_before=None):
         since_ms = int((stop_before - datetime(1970, 1, 1)).total_seconds() * 1000) if stop_before else 0
         st, data = await _cf_req("/messages", params={"to": str(rec["address"]).strip().lower(),
                                                       "since": str(max(0, since_ms)), "limit": str(min(300, 30 * pages))})
-        if st != 200 or not isinstance(data, dict):
+        cf = None
+        if st == 200 and isinstance(data, dict):
+            cf = []
+            for m in data.get("messages") or []:
+                frm = _cf_decode_header(m.get("mail_from"))
+                mt = re.search(r"<([^>]+)>", frm)
+                when = datetime.utcfromtimestamp(int(m.get("received_at") or 0) / 1000).isoformat()
+                cf.append({"id": m.get("id"), "_src": "cf", "from": {"address": (mt.group(1) if mt else frm).strip().lower()},
+                           "subject": _cf_decode_header(m.get("subject")), "intro": "", "date": when, "createdAt": when})
+        if not _rec_has_smtp(rec):
+            return cf
+        # an old smtp.dev mailbox of the same domain: mails from before the move are still on smtp.dev -> read both
+        old = await _rec_smtp_messages(rec, pages, stop_before)
+        if cf is None and old is None:
             return None
-        out = []
-        for m in data.get("messages") or []:
-            frm = _cf_decode_header(m.get("mail_from"))
-            mt = re.search(r"<([^>]+)>", frm)
-            when = datetime.utcfromtimestamp(int(m.get("received_at") or 0) / 1000).isoformat()
-            out.append({"id": m.get("id"), "from": {"address": (mt.group(1) if mt else frm).strip().lower()},
-                        "subject": _cf_decode_header(m.get("subject")), "intro": "", "date": when, "createdAt": when})
-        return out
+        both = (cf or []) + (old or [])
+        both.sort(key=lambda m: _rec_parse_dt(m.get("date")) or _rec_parse_dt(m.get("createdAt")) or datetime.min, reverse=True)
+        return both
+    return await _rec_smtp_messages(rec, pages, stop_before)
+
+
+async def _rec_smtp_messages(rec: dict, pages: int = 2, stop_before=None):
     mbx = await _rec_ensure_mailbox(rec)
     if not mbx:
         return None
@@ -2853,10 +2869,11 @@ def _rec_strip_html(h: str) -> str:
 
 async def rec_message_text(rec: dict, msg: dict):
     """Full text of one message (cached). None when it could not be fetched."""
-    key = ("cf" if _rec_is_cf(rec) else rec["account_id"], str(msg.get("id")))
+    from_cf = msg.get("_src") == "cf"
+    key = ("cf" if from_cf else rec["account_id"], str(msg.get("id")))
     if key in _REC_MSG_CACHE:
         return _REC_MSG_CACHE[key]
-    if _rec_is_cf(rec):
+    if from_cf:
         st, data = await _cf_req("/message", params={"id": str(msg.get("id"))})
         if st != 200 or not isinstance(data, dict):
             return None
