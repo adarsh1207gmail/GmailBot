@@ -26185,22 +26185,226 @@ async def tut_clear_chat(chat_id: int, keep=None):
                 pass
 
 
+# ============================================
+# TUTORIAL VIDEO COVERS - the bot draws a liquid-glass cover for every tutorial video by itself
+#   (step title in glass letters on a colour-blob background, Gmail Wallet chip, language pill). 1280x720 JPEG.
+# ============================================
+try:
+    from PIL import features as _pil_features
+except Exception:
+    _pil_features = None
+
+TC_W, TC_H = 1280, 720
+TC_FONT_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets", "fonts")
+
+TC_TITLE = {
+    "create": {"en": "How To Create Account", "hi": "अकाउंट कैसे बनाएँ", "bn": "কীভাবে অ্যাকাউন্ট তৈরি করবেন"},
+    "twofa": {"en": "How To Enable 2FA", "hi": "2FA कैसे चालू करें", "bn": "কীভাবে 2FA চালু করবেন"},
+    "recovery": {"en": "How To Add Recovery Email", "hi": "Recovery Email कैसे जोड़ें", "bn": "কীভাবে Recovery Email যোগ করবেন"},
+    "sell": {"en": "How To Sell Gmail", "hi": "Gmail कैसे बेचें", "bn": "কীভাবে Gmail বিক্রি করবেন"},
+}
+TC_LANG = {"en": "English", "hi": "हिंदी", "bn": "বাংলা"}
+TC_LANG_LATIN = {"en": "English", "hi": "Hindi", "bn": "Bangla"}
+# background colour blobs per video: (x, y, radius, colour)
+TC_BLOBS = {
+    "create": [(180, 120, 330, (20, 184, 166)), (1100, 160, 360, (37, 99, 235)), (640, 700, 380, (124, 58, 237)), (1180, 640, 260, (16, 185, 129))],
+    "twofa": [(160, 600, 360, (124, 58, 237)), (1120, 120, 340, (37, 99, 235)), (620, 40, 300, (236, 72, 153)), (1180, 660, 280, (20, 184, 166))],
+    "recovery": [(170, 140, 340, (245, 158, 11)), (1110, 600, 380, (236, 72, 153)), (700, 720, 300, (124, 58, 237)), (1150, 90, 260, (37, 99, 235))],
+    "sell": [(150, 620, 360, (16, 185, 129)), (1120, 140, 350, (20, 184, 166)), (650, 30, 300, (37, 99, 235)), (1180, 680, 260, (245, 158, 11))],
+}
+
+
+def _tc_font(path_name, size):
+    return ImageFont.truetype(os.path.join(TC_FONT_DIR, path_name), size)
+
+
+def _tc_title_font(lang, size):
+    name = {"hi": "NotoSansDevanagari-700.ttf", "bn": "NotoSansBengali-700.ttf"}.get(lang, "InterDisplay-ExtraBold.otf")
+    return _tc_font(name, size)
+
+
+def _tc_background(kind):
+    small = Image.new("RGB", (TC_W // 4, TC_H // 4), (9, 13, 30))
+    d = ImageDraw.Draw(small)
+    for x, y, r, col in TC_BLOBS.get(kind, TC_BLOBS["create"]):
+        x, y, r = x / 4, y / 4, r / 4
+        d.ellipse((x - r, y - r, x + r, y + r), fill=col)
+    small = small.filter(ImageFilter.GaussianBlur(34))
+    return small.resize((TC_W, TC_H), Image.BICUBIC)
+
+
+def _tc_shadow(size, box, radius, blur, alpha, dy=10):
+    sh = Image.new("L", size, 0)
+    ImageDraw.Draw(sh).rounded_rectangle((box[0], box[1] + dy, box[2], box[3] + dy), radius=radius, fill=alpha)
+    return sh.filter(ImageFilter.GaussianBlur(blur))
+
+
+def _tc_glass_panel(img, box, radius, tint=34, border=90, shadow=110):
+    """Frosted glass: the background behind is blurred and lightened, with a lit rim (bright top-left)."""
+    x0, y0, x1, y1 = box
+    # drop shadow
+    black = Image.new("RGB", img.size, (0, 0, 0))
+    img.paste(black, (0, 0), _tc_shadow(img.size, box, radius, 24 if shadow > 80 else 12, shadow, 14 if shadow > 80 else 6))
+    region = img.crop(box).resize(((x1 - x0) // 4, (y1 - y0) // 4)).filter(ImageFilter.GaussianBlur(6))
+    region = region.resize((x1 - x0, y1 - y0), Image.BICUBIC)
+    region = Image.blend(region, Image.new("RGB", region.size, (255, 255, 255)), tint / 255)
+    mask = Image.new("L", region.size, 0)
+    ImageDraw.Draw(mask).rounded_rectangle((0, 0, x1 - x0 - 1, y1 - y0 - 1), radius=radius, fill=255)
+    img.paste(region, (x0, y0), mask)
+    # rim: bright towards the top-left, fading to the bottom-right
+    rim = Image.new("L", region.size, 0)
+    ImageDraw.Draw(rim).rounded_rectangle((0, 0, x1 - x0 - 1, y1 - y0 - 1), radius=radius, outline=255, width=3)
+    grad = Image.linear_gradient("L").rotate(45, expand=True).resize(region.size)
+    grad = ImageChops.invert(grad)
+    rim = ImageChops.multiply(rim, grad.point(lambda v: 60 + v * border // 255))
+    img.paste(Image.new("RGB", region.size, (255, 255, 255)), (x0, y0), rim)
+    # soft top sheen
+    sheen = Image.new("L", region.size, 0)
+    ImageDraw.Draw(sheen).ellipse((-(x1 - x0) * 0.2, -(y1 - y0) * 0.9, (x1 - x0) * 1.2, (y1 - y0) * 0.45), fill=26)
+    sheen = ImageChops.multiply(sheen.filter(ImageFilter.GaussianBlur(30)), mask)
+    img.paste(Image.new("RGB", region.size, (255, 255, 255)), (x0, y0), sheen)
+
+
+def _tc_glass_text(img, xy, text, font, anchor="mm"):
+    """Liquid-glass letters: shadow, translucent white body tinted by the colours behind, lit top edges and a gloss."""
+    W, H = img.size
+    m = Image.new("L", (W, H), 0)
+    ImageDraw.Draw(m).text(xy, text, font=font, fill=255, anchor=anchor)
+    bb = m.getbbox()
+    if not bb:
+        return
+    # shadow + glow
+    sh = m.filter(ImageFilter.GaussianBlur(10)).point(lambda v: v * 70 // 255)
+    img.paste(Image.new("RGB", (W, H), (5, 8, 25)), (0, 0), ImageChops.offset(sh, 0, 6))
+    glow = m.filter(ImageFilter.GaussianBlur(18)).point(lambda v: v * 60 // 255)
+    img.paste(Image.new("RGB", (W, H), (255, 255, 255)), (0, 0), glow)
+    # body: the blurred background seen through, lifted towards white, brighter at the top
+    behind = img.filter(ImageFilter.GaussianBlur(8))
+    body = Image.blend(behind, Image.new("RGB", (W, H), (255, 255, 255)), 0.84)
+    vert = Image.new("L", (W, H), 0)
+    top, bot = bb[1], bb[3]
+    vg = Image.linear_gradient("L").resize((1, max(1, bot - top)))
+    vert.paste(vg.resize((W, bot - top)), (0, top))
+    body = Image.composite(Image.blend(body, Image.new("RGB", (W, H), (200, 222, 255)), 0.30), body, vert)
+    img.paste(body, (0, 0), m.point(lambda v: v * 236 // 255))
+    # lit top edges / darker bottom edges
+    up = ImageChops.subtract(m, ImageChops.offset(m, 0, 3))
+    dn = ImageChops.subtract(m, ImageChops.offset(m, 0, -3))
+    img.paste(Image.new("RGB", (W, H), (255, 255, 255)), (0, 0), up)
+    img.paste(Image.new("RGB", (W, H), (70, 90, 150)), (0, 0), dn.point(lambda v: v * 120 // 255))
+    # gloss over the upper half of the letters
+    gl = Image.new("L", (W, H), 0)
+    mid = (bb[1] + bb[3]) // 2
+    ImageDraw.Draw(gl).ellipse((bb[0] - 200, bb[1] - (bot - top) * 1.6, bb[2] + 200, mid), fill=90)
+    gl = ImageChops.multiply(gl.filter(ImageFilter.GaussianBlur(6)), m)
+    img.paste(Image.new("RGB", (W, H), (255, 255, 255)), (0, 0), gl)
+
+
+def _tc_fit_lines(text, lang, max_w, sizes=(104, 96, 88, 80, 72, 64, 58)):
+    words = text.split()
+    for size in sizes:
+        f = _tc_title_font(lang, size)
+        if f.getlength(text) <= max_w:
+            return [text], f
+        best = None
+        for i in range(1, len(words)):
+            a, b = " ".join(words[:i]), " ".join(words[i:])
+            w = max(f.getlength(a), f.getlength(b))
+            if w <= max_w and (best is None or w < best[0]):
+                best = (w, [a, b])
+        if best:
+            return best[1], f
+    return [text], _tc_title_font(lang, sizes[-1])
+
+
+def render_tut_cover(kind: str, lang: str) -> bytes:
+    complex_ok = bool(_pil_features and _pil_features.check("raqm"))
+    use_lang = lang if (lang == "en" or complex_ok) else "en"
+    title = TC_TITLE.get(kind, TC_TITLE["create"])[use_lang]
+    img = _tc_background(kind)
+    # top brand chip
+    f32, f28 = _tc_font("Inter-SemiBold.otf", 32), _tc_font("Inter-SemiBold.otf", 28)
+    chip_w = int(174 + f32.getlength("Gmail Wallet") + 16 + f28.getlength("· Tutorial") + 34)
+    _tc_glass_panel(img, (80, 54, chip_w, 138), 42, tint=30, border=70, shadow=60)
+    d = ImageDraw.Draw(img)
+    d.ellipse((96, 66, 156, 126), fill=(20, 184, 166))
+    d.text((126, 97), "GW", font=_tc_font("Inter-SemiBold.otf", 26), fill="white", anchor="mm")
+    d.text((174, 96), "Gmail Wallet", font=_tc_font("Inter-SemiBold.otf", 32), fill="white", anchor="lm")
+    d.text((174 + _tc_font("Inter-SemiBold.otf", 32).getlength("Gmail Wallet") + 16, 97), "· Tutorial",
+           font=_tc_font("Inter-SemiBold.otf", 28), fill=(225, 232, 245), anchor="lm")
+    # main glass card + glass title
+    card = (80, 170, TC_W - 80, 592)
+    _tc_glass_panel(img, card, 56)
+    lines, f = _tc_fit_lines(title, use_lang, card[2] - card[0] - 120)
+    lh = int(f.size * (1.32 if use_lang != "en" else 1.12))
+    cy = (card[1] + card[3]) // 2
+    y0 = cy - lh * (len(lines) - 1) / 2
+    for i, ln in enumerate(lines):
+        _tc_glass_text(img, ((card[0] + card[2]) // 2, int(y0 + i * lh)), ln, f)
+    # language pill with a play mark
+    lang_txt = TC_LANG[lang] if complex_ok else TC_LANG_LATIN[lang]
+    lf = _tc_title_font(lang if complex_ok else "en", 34) if lang != "en" else _tc_font("Inter-SemiBold.otf", 34)
+    pw = int(lf.getlength(lang_txt)) + 130
+    px0 = (TC_W - pw) // 2
+    pill = (px0, card[3] + 26, px0 + pw, card[3] + 102)
+    _tc_glass_panel(img, pill, 38, tint=46, border=110, shadow=60)
+    d = ImageDraw.Draw(img)
+    cx, cyy = pill[0] + 44, (pill[1] + pill[3]) // 2
+    d.polygon([(cx - 10, cyy - 14), (cx - 10, cyy + 14), (cx + 15, cyy)], fill="white")
+    d.text((pill[0] + 74, cyy), lang_txt, font=lf, fill="white", anchor="lm")
+    out = io.BytesIO()
+    img.save(out, "JPEG", quality=88)
+    return out.getvalue()
+
+
+_TUT_COVER_ID = {}      # (kind, lang) -> file_id of the cover once Telegram has it
+_TUT_COVER_JPG = {}     # (kind, lang) -> the drawn cover (JPEG bytes)
+
+
+async def tut_cover(kind: str, lang: str):
+    """The video cover: Telegram's file_id once it was uploaded, else the freshly drawn JPEG."""
+    fid = _TUT_COVER_ID.get((kind, lang))
+    if fid:
+        return fid
+    jpg = _TUT_COVER_JPG.get((kind, lang))
+    if jpg is None:
+        try:
+            jpg = await asyncio.to_thread(render_tut_cover, kind, lang)
+        except Exception as e:
+            print(f"[tutorial] cover {kind}/{lang} failed: {e}")
+            return None
+        _TUT_COVER_JPG[(kind, lang)] = jpg
+    return BufferedInputFile(jpg, filename=f"cover_{kind}_{lang}.jpg")
+
+
 async def tut_send(chat_id: int, kind: str, lang: str) -> bool:
-    """Sends one tutorial video (replacing any tutorial video already in the chat)."""
+    """Sends one tutorial video with its liquid-glass cover (replacing any tutorial video already in the chat)."""
     fid = TUTORIAL_VIDEOS.get((kind, lang))
     if not fid:
         return False
     await tut_clear_chat(chat_id)
-    try:
-        m = await bot.send_video(chat_id, video=fid, caption=f'{tg(TUT_ICON, "🎬")} <b>{TUT_CAPTION[kind][lang]}</b>',
-                                 parse_mode=ParseMode.HTML, supports_streaming=True)
-    except Exception:
+    cap = f'{tg(TUT_ICON, "🎬")} <b>{TUT_CAPTION[kind][lang]}</b>'
+    m = None
+    cover = await tut_cover(kind, lang)
+    if cover is not None:
         try:
-            m = await bot.send_document(chat_id, document=fid, caption=f'{tg(TUT_ICON, "🎬")} <b>{TUT_CAPTION[kind][lang]}</b>',
-                                        parse_mode=ParseMode.HTML)
+            m = await bot.send_video(chat_id, video=fid, caption=cap, parse_mode=ParseMode.HTML,
+                                     supports_streaming=True, cover=cover)
+            got = getattr(getattr(m, "video", None), "cover", None)
+            if got:
+                _TUT_COVER_ID[(kind, lang)] = got[-1].file_id
         except Exception as e:
-            print(f"[tutorial] send {kind}/{lang} failed: {e}")
-            return False
+            print(f"[tutorial] video with cover {kind}/{lang} failed, sending without it: {e}")
+            m = None
+    if m is None:
+        try:
+            m = await bot.send_video(chat_id, video=fid, caption=cap, parse_mode=ParseMode.HTML, supports_streaming=True)
+        except Exception:
+            try:
+                m = await bot.send_document(chat_id, document=fid, caption=cap, parse_mode=ParseMode.HTML)
+            except Exception as e:
+                print(f"[tutorial] send {kind}/{lang} failed: {e}")
+                return False
     _TUT_MSGS.setdefault(chat_id, []).append(m.message_id)
     return True
 
@@ -26339,6 +26543,7 @@ async def admin_tutorial_got_video(message: Message, state: FSMContext):
         await conn.execute("INSERT INTO bot_settings (key, value) VALUES ($1, $2) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
                            f"tutvid_{k}_{l}", media.file_id)
     await state.clear()
+    await tut_send(message.chat.id, k, l)       # preview: exactly what users get (with the cover the bot draws)
     await message.answer(f"{E_OK} <b>Saved:</b> {TUT_KINDS[k]} · {TUT_LANGS[l]}\n\n" + tut_admin_text(),
                          parse_mode=ParseMode.HTML, reply_markup=tut_admin_kb())
 
