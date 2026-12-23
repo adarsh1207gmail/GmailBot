@@ -23591,6 +23591,35 @@ async def miniapp_bot_info() -> dict:
     return {"name": _MA_BOT["name"], "photo": _MA_BOT["photo"]}
 
 
+_MA_UPICS = {}              # user id -> (unix time, data URL or "")
+_MA_INR_KEYS = ("upi", "redeem", "ultra")     # methods paid in INR
+
+
+async def miniapp_user_photo(uid: int) -> str:
+    """The user's own profile photo (small JPEG data URL) for the Mini App header; '' when hidden / none. Cached 1 hour."""
+    hit = _MA_UPICS.get(uid)
+    if hit and time.time() - hit[0] < 3600:
+        return hit[1]
+    data = ""
+    try:
+        photos = await bot.get_user_profile_photos(user_id=uid, limit=1)
+        if photos.total_count and photos.photos:
+            size = min(photos.photos[0], key=lambda p: abs((p.width or 0) - 120))
+            buf = await bot.download(size.file_id)
+            data = "data:image/jpeg;base64," + base64.b64encode(buf.read()).decode()
+    except Exception as e:
+        print(f"[miniapp] user photo {uid}: {e}")
+    if len(_MA_UPICS) > 3000:
+        _MA_UPICS.clear()
+    _MA_UPICS[uid] = (time.time(), data)
+    return data
+
+
+def miniapp_inr(units) -> str:
+    """Internal units -> the INR amount actually paid (same live rate the admin's 'Send INR' line uses)."""
+    return f"₹{to_usd(units) * get_fx_rate('INR'):,.2f}"
+
+
 async def miniapp_notify_received(uid: int, key: str, row) -> None:
     """The chat message after a Mini App withdrawal: 'We received your withdrawal request' + the details."""
     ud = await get_user_data(uid)
@@ -23610,7 +23639,9 @@ async def miniapp_notify_received(uid: int, key: str, row) -> None:
         f'{emoji} <b>Method:</b> {method_pretty_label(row["method"])}\n'
         f'{addr_line}'
         f'{E_MONEY} <b>You receive:</b> {format_currency(float(row["amount"] or 0), curr)}\n'
-        f'{tg("5350387571199319521", "🏷")} <b>Fee:</b> {format_currency(fee, curr) if fee > 0 else "No fee"}\n'
+        + (f'🇮🇳 <b>In INR:</b> {miniapp_inr(row["amount"])} <i>(1 USDT = ₹{get_fx_rate("INR"):,.2f})</i>\n'
+           if mk in _MA_INR_KEYS and norm_currency(curr) != "INR" else "")
+        + f'{tg("5350387571199319521", "🏷")} <b>Fee:</b> {format_currency(fee, curr) if fee > 0 else "No fee"}\n'
         f'{E_TIME} <b>Status:</b> Processing\n\n'
         "<i>We'll message you here as soon as it's paid.</i>"
     )
@@ -23686,6 +23717,10 @@ async def miniapp_state(uid: int, tg_user: dict) -> dict:
         m = {"key": key, "label": spec["label"], "fee": format_currency(fee, curr), "fee_zero": fee <= 0,
              "payout": format_currency(max(payout, 0), curr), "ok": payout > 0,
              "reason": "" if payout > 0 else "Balance doesn't cover the fee"}
+        if key in _MA_INR_KEYS:
+            m["inr"] = miniapp_inr(max(payout, 0))
+        elif key == "usdt":
+            m["usdt"] = f"{to_usd(max(payout, 0)):,.2f} USDT"
         if spec.get("input"):
             m["input"] = spec["input"]
         else:
@@ -23694,7 +23729,8 @@ async def miniapp_state(uid: int, tg_user: dict) -> dict:
     first = str(tg_user.get("first_name") or "")
     return {"ok": True, "data": {
         "bot": await miniapp_bot_info(),
-        "user": {"name": first[:24]},
+        "user": {"name": first[:24], "photo": await miniapp_user_photo(uid)},
+        "currency": norm_currency(curr), "rate": f"1 USDT = ₹{get_fx_rate('INR'):,.2f}",
         "balance": format_currency(bal, curr), "min": format_currency(MIN_WITHDRAWAL_AMT, curr),
         "enough": bal >= MIN_WITHDRAWAL_AMT, "withdrawals_on": bool(WITHDRAWAL_STATUS),
         "pending": ({"id": wref_code(pend['id']), "amount": format_currency(float(pend['amount'] or 0), curr),
@@ -23744,7 +23780,9 @@ async def miniapp_withdraw(uid: int, tg_user: dict, body: dict) -> dict:
             asyncio.create_task(miniapp_notify_received(uid, key, row))
         ud = await get_user_data(uid)
         curr = ((ud or {}).get('currency') or "USD")
+        _mk = method_key_from_db(row['method']) or key
         return {"ok": True, "data": {"id": wref_code(row['id']), "payout": format_currency(float(row['amount'] or 0), curr),
+                                     "inr": (miniapp_inr(row['amount']) if _mk in _MA_INR_KEYS and norm_currency(curr) != "INR" else ""),
                                      "method": method_pretty_label(row['method']), "instant": row['status'] == 'paid'}}
     err = fake.alerts[-1] if fake.alerts else (fake.texts[-1] if fake.texts else "")
     return {"ok": False, "error": _ma_plain(err)}
