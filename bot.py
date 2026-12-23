@@ -315,6 +315,9 @@ TASK_VIDEO_LINK = None
 TUTORIAL_VIDEOS = {}
 TUT_KINDS = {"create": "How to create account", "twofa": "2FA task", "recovery": "Recovery email task", "sell": "Sell Gmail"}
 TUT_LANGS = {"en": "English", "hi": "हिंदी", "bn": "বাংলা"}
+TUT_ICON = "5467666648263564704"      # the custom emoji on every tutorial video button
+TUT_BTN = {"create": "How To Create Account", "twofa": "How To Enable 2FA",
+           "recovery": "How To Add Recovery Email", "sell": "How To Sell Gmail"}
 TUT_CAPTION = {
     "create": {"en": "How to create an account", "hi": "अकाउंट कैसे बनाएँ", "bn": "কীভাবে অ্যাকাউন্ট তৈরি করবেন"},
     "twofa": {"en": "2FA task - step by step", "hi": "2FA टास्क - स्टेप बाय स्टेप", "bn": "2FA টাস্ক - ধাপে ধাপে"},
@@ -1716,7 +1719,7 @@ def flow_total_steps() -> int:
     """5 steps normally (Gmail, Password, Recovery Email, 2FA, App Password); 4 when the Recovery Email step is OFF."""
     return 5 if RECOVERY_EMAIL_ENABLED else 4
 
-def build_twofa_prompt(flow: str, error: str = None, email: str = None):
+def build_twofa_prompt(flow: str, error: str = None, email: str = None, task_id=None):
     if RECOVERY_EMAIL_ENABLED:
         confirmed_line = f'{E_OK} <b>Recovery Email Confirmed!</b>\n'
         step_no = 4
@@ -1752,9 +1755,9 @@ def build_twofa_prompt(flow: str, error: str = None, email: str = None):
         [InlineKeyboardButton(text="Couldn't Verify", icon_custom_emoji_id="5420323339723881652", callback_data="twofa_couldnt_verify", style="danger")],
         [flow_cancel_button(flow)]
     ]
-    if flow == 'task' and tut_langs_for("twofa"):
-        _rows.insert(1, [InlineKeyboardButton(text="Tutorial Video", icon_custom_emoji_id="5282843764451195532",
-                                              callback_data="tut:pick:twofa:0")])
+    _tb = tut_button("twofa", task_id) if flow == 'task' else None
+    if _tb:
+        _rows.insert(1, [_tb])
     kb = InlineKeyboardMarkup(inline_keyboard=_rows)
     return text, kb
 
@@ -1829,13 +1832,13 @@ def build_recovery_warn_prompt(flow: str):
     kb.row(flow_cancel_button(flow))
     return text, kb.as_markup()
 
-def build_post_password_prompt(flow: str, email: str = None):
+def build_post_password_prompt(flow: str, email: str = None, task_id=None):
     """Screen shown right after Username/Password: the Recovery Email step, or straight 2FA when that step is OFF.
     Returns (state_to_set, text, keyboard)."""
     if RECOVERY_EMAIL_ENABLED:
         text, kb = build_recovery_prompt(flow)
         return UserState.submitting_recovery, text, kb
-    text, kb = build_twofa_prompt(flow, email=email)
+    text, kb = build_twofa_prompt(flow, email=email, task_id=task_id)
     return UserState.submitting_twofa, text, kb
 
 def build_submission_success_text(label: str, ref_id, amt_str: str, release_at) -> str:
@@ -5320,10 +5323,10 @@ def get_task_action_keyboard(task_id=None):
             style="danger"
         )
     ]]
-    if tut_langs_for("create"):
-        rows.append([InlineKeyboardButton(text="Tutorial Video", icon_custom_emoji_id="5282843764451195532",
-                                          callback_data=f"tut:pick:create:{int(task_id or 0)}")])
-    elif TASK_VIDEO_LINK:
+    _tb = tut_button("create", task_id)
+    if _tb:
+        rows.append([_tb])
+    elif not tut_langs_for("create") and TASK_VIDEO_LINK:
         rows.append([InlineKeyboardButton(text="Tutorial Video", icon_custom_emoji_id="5282843764451195532", url=TASK_VIDEO_LINK)])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
@@ -8917,6 +8920,7 @@ async def cb_get_task(call: CallbackQuery, state: FSMContext):
 
     task_take_register(user_id)
     task_id = task['id']
+    tut_reset_task(task_id)
     reward = await shown_user_reward(user_id, task_id, task['reward'])
     txt = build_task_message_text(task_id, username, password, reward, user_curr, task_first, task_last)
     task_msg_id = None
@@ -8967,7 +8971,7 @@ def sell_tutorial_button(kb) -> bool:
     """Adds the Sell 'Tutorial Video' button: the in-bot video (language choice) once one is uploaded with
     /tutorial, otherwise the old Sell video link. Returns True when a button was added."""
     if tut_langs_for("sell"):
-        kb.button(text="Tutorial Video", icon_custom_emoji_id="5282843764451195532", callback_data="tut:pick:sell:0")
+        kb.add(tut_button("sell", 0))
         return True
     if SELL_VIDEO_LINK:
         kb.button(text="Tutorial Video", icon_custom_emoji_id="5282843764451195532", url=SELL_VIDEO_LINK)
@@ -9511,6 +9515,7 @@ async def _send_my_tasks(user_id: int, chat_id: int, state: FSMContext):
             card = await build_task_card_for_row(user_id, r)
             if r['status'] == 'verifying':
                 card = f"<blockquote>{E_TIME} <b>In progress.</b> Tap <b>Done</b> to continue this registration.</blockquote>\n{card}"
+            tut_reset_task(r['task_id'])          # /mytasks shows the tutorial buttons again
             kb = get_task_action_keyboard(r['task_id'])
             try:
                 sent = await bot.send_message(chat_id, card, parse_mode=ParseMode.HTML, reply_markup=kb)
@@ -13435,6 +13440,7 @@ async def admin_cmd_adduser(message: Message, command: CommandObject, state: FSM
         + build_task_message_text(task_id, email, password, await shown_user_reward(target_id, task_id, reward), curr, first_name, last_name)
     )
     try:
+        tut_reset_task(task_id)
         sent = await bot.send_message(target_id, card, parse_mode=ParseMode.HTML, reply_markup=get_task_action_keyboard(task_id))
     except Exception as e:
         # could not reach the user -> undo the assignment so the task is not stuck on an unreachable user
@@ -25810,7 +25816,7 @@ async def _task_twofa_continue(call: CallbackQuery, state: FSMContext, row, emai
     # another task was in the middle of its 2FA steps -> put that one back to its card (it can be resumed later)
     await park_task_flow(user_id, call.message.chat.id, state, keep_task_id=task_id)
     await state.clear()
-    next_state, text, kb = build_post_password_prompt('task', email=email)
+    next_state, text, kb = build_post_password_prompt('task', email=email, task_id=task_id)
     await state.set_state(next_state)
     msg_id = await _flow_edit(call.message.chat.id, call.message.message_id, text, kb)
     await state.update_data(
@@ -25906,10 +25912,11 @@ async def _recovery_card_payload(user_id: int, row, header: str = None):
     kb.button(text="Done", icon_custom_emoji_id=TASK_DONE_ICON, callback_data=f"rec2_done:{tid}", style="success")
     kb.button(text="Cancel", icon_custom_emoji_id=TASK_CANCEL_ICON, callback_data=f"user_cancel_task:{tid}", style="danger")
     kb.button(text="How to Add?", icon_custom_emoji_id="5420323339723881652", callback_data="rec2_help", style="danger")
-    if tut_langs_for("recovery"):
-        kb.button(text="Tutorial Video", icon_custom_emoji_id="5282843764451195532", callback_data=f"tut:pick:recovery:{tid}")
+    _tb = tut_button("recovery", tid)
+    if _tb:
+        kb.add(_tb)
         kb.adjust(1, 2, 1, 1) if rec else kb.adjust(2, 1, 1)
-    elif TASK_VIDEO_LINK:
+    elif not tut_langs_for("recovery") and TASK_VIDEO_LINK:
         kb.button(text="Tutorial Video", icon_custom_emoji_id="5282843764451195532", url=TASK_VIDEO_LINK)
         kb.adjust(1, 2, 1, 1) if rec else kb.adjust(2, 1, 1)
     else:
@@ -26090,7 +26097,6 @@ async def cb_task_type_confirm(call: CallbackQuery, state: FSMContext):
         row = await resolve_user_task(user_id, task_id=tid) or row
         await park_task_flow(user_id, call.message.chat.id, state, keep_task_id=tid)
         await _show_recovery_card(call.message, user_id, row)
-        tut_after_type(user_id, tid, "recovery")
         return
 
     # Enable 2FA
@@ -26105,7 +26111,6 @@ async def cb_task_type_confirm(call: CallbackQuery, state: FSMContext):
     row = await resolve_user_task(user_id, task_id=tid) or row
     base_text = await build_task_card_for_row(user_id, row)
     await _task_twofa_continue(call, state, row, email, password, base_text)
-    tut_after_type(user_id, tid, "twofa")
 
 @dp.callback_query(F.data == "rec2_help")
 async def cb_recovery_task_help(call: CallbackQuery):
@@ -26114,11 +26119,39 @@ async def cb_recovery_task_help(call: CallbackQuery):
 
 # ============================================
 # TUTORIAL VIDEOS (admin uploads them with /tutorial; users pick a language)
-#   Task card "Tutorial Video" -> language picker -> "How to create account" video in that language.
-#   A user who asked for the tutorial on a task gets the 2FA / Recovery video automatically right after choosing
-#   that type (same language). The 2FA step and the recovery card also have a "Tutorial Video" button.
+#   Task card "How To Create Account", 2FA step "How To Enable 2FA", recovery card "How To Add Recovery Email",
+#   Sell screens "How To Sell Gmail" -> language picker -> the video with its caption. A used button disappears
+#   from that task's messages; /mytasks (or a new assignment of the task) shows it again.
+#   Until the admin uploads a video of a step, that step keeps its old video link (if one is set).
 # ============================================
-_TUT_WANTED = {}        # {(user_id, task_id): lang} - the user watched the tutorial on this task
+_TUT_HIDDEN = set()     # {(kind, task_id)} - tutorial button already used on this task (shown again by /mytasks)
+
+
+def tut_button(kind: str, task_id=None):
+    """The tutorial button of one step (None when no video of it is uploaded, or it was already used on this task)."""
+    tid = int(task_id or 0)
+    if not tut_langs_for(kind) or (tid and (kind, tid) in _TUT_HIDDEN):
+        return None
+    return InlineKeyboardButton(text=TUT_BTN[kind], icon_custom_emoji_id=TUT_ICON, callback_data=f"tut:pick:{kind}:{tid}")
+
+
+def tut_reset_task(task_id):
+    tid = int(task_id or 0)
+    for k in ("create", "twofa", "recovery"):
+        _TUT_HIDDEN.discard((k, tid))
+
+
+async def tut_drop_button(msg, data: str):
+    """Removes the tapped tutorial button from its message (the rest of the keyboard stays)."""
+    mk = getattr(msg, "reply_markup", None)
+    if not mk or not getattr(mk, "inline_keyboard", None):
+        return
+    rows = [[b for b in row if getattr(b, "callback_data", None) != data] for row in mk.inline_keyboard]
+    rows = [r for r in rows if r]
+    try:
+        await msg.edit_reply_markup(reply_markup=InlineKeyboardMarkup(inline_keyboard=rows) if rows else None)
+    except Exception:
+        pass
 _TUT_MSGS = {}          # {chat_id: [message ids]} - tutorial videos / pickers in that chat (deleted after submission)
 
 
@@ -26159,11 +26192,11 @@ async def tut_send(chat_id: int, kind: str, lang: str) -> bool:
         return False
     await tut_clear_chat(chat_id)
     try:
-        m = await bot.send_video(chat_id, video=fid, caption=f"🎬 <b>{TUT_CAPTION[kind][lang]}</b>",
+        m = await bot.send_video(chat_id, video=fid, caption=f'{tg(TUT_ICON, "🎬")} <b>{TUT_CAPTION[kind][lang]}</b>',
                                  parse_mode=ParseMode.HTML, supports_streaming=True)
     except Exception:
         try:
-            m = await bot.send_document(chat_id, document=fid, caption=f"🎬 <b>{TUT_CAPTION[kind][lang]}</b>",
+            m = await bot.send_document(chat_id, document=fid, caption=f'{tg(TUT_ICON, "🎬")} <b>{TUT_CAPTION[kind][lang]}</b>',
                                         parse_mode=ParseMode.HTML)
         except Exception as e:
             print(f"[tutorial] send {kind}/{lang} failed: {e}")
@@ -26181,24 +26214,6 @@ def tut_lang_kb(kind: str, tid: int):
     return kb.as_markup()
 
 
-def tut_after_type(user_id: int, tid: int, kind: str):
-    """The type was just confirmed: a user who asked for the tutorial on this task gets that type's video."""
-    lang = _TUT_WANTED.get((user_id, tid))
-    if not lang or (kind == "twofa" and not TWOFA_TASK_STATUS):    # 2FA step OFF -> the task is already submitted
-        return
-
-    async def _go():
-        await asyncio.sleep(0.6)
-        if not await tut_send(user_id, kind, lang):
-            langs = tut_langs_for(kind)
-            if langs:
-                await tut_clear_chat(user_id)
-                m = await bot.send_message(user_id, f"🎬 <b>{TUT_KINDS[kind]}</b>\nChoose the video language:",
-                                           parse_mode=ParseMode.HTML, reply_markup=tut_lang_kb(kind, tid))
-                _TUT_MSGS.setdefault(user_id, []).append(m.message_id)
-    asyncio.create_task(_go())
-
-
 @dp.callback_query(F.data.startswith("tut:pick:"))
 async def cb_tutorial_pick(call: CallbackQuery):
     try:
@@ -26212,14 +26227,11 @@ async def cb_tutorial_pick(call: CallbackQuery):
         await call.answer("No tutorial video yet.", show_alert=True)
         return
     await call.answer()
-    uid = call.from_user.id
-    if len(langs) == 1:
-        if tid:
-            _TUT_WANTED[(uid, tid)] = langs[0]
-        await tut_send(call.message.chat.id, kind, langs[0])
-        return
+    if tid:
+        _TUT_HIDDEN.add((kind, tid))
+    await tut_drop_button(call.message, call.data)          # the button is gone once used
     await tut_clear_chat(call.message.chat.id)
-    m = await call.message.answer(f"🎬 <b>{TUT_KINDS[kind]}</b>\nChoose the video language:",
+    m = await call.message.answer(f'{tg(TUT_ICON, "🎬")} <b>{TUT_BTN.get(kind, TUT_KINDS[kind])}</b>\n\nChoose the video language:',
                                   parse_mode=ParseMode.HTML, reply_markup=tut_lang_kb(kind, tid))
     _TUT_MSGS.setdefault(call.message.chat.id, []).append(m.message_id)
 
@@ -26236,10 +26248,7 @@ async def cb_tutorial_go(call: CallbackQuery):
         await call.answer("This video is not available.", show_alert=True)
         return
     await call.answer()
-    uid = call.from_user.id
-    await tut_set_lang(uid, lang)
-    if tid:
-        _TUT_WANTED[(uid, tid)] = lang
+    await tut_set_lang(call.from_user.id, lang)
     await tut_send(call.message.chat.id, kind, lang)      # also removes the language picker
 
 
@@ -26680,7 +26689,7 @@ async def cb_recovery_confirm(call: CallbackQuery, state: FSMContext):
 
         await call.answer()
         await state.set_state(UserState.submitting_twofa)
-        text, kb = build_twofa_prompt(flow, email=data.get('email'))
+        text, kb = build_twofa_prompt(flow, email=data.get('email'), task_id=data.get('task_id'))
         new_id = await _flow_edit(call.message.chat.id, call.message.message_id, text, kb)
         await state.update_data(flow_msg_id=new_id, last_menu_msg_id=new_id)
         if flow == 'task':
@@ -26875,7 +26884,7 @@ async def _process_twofa_input_inner(message: Message, state: FSMContext):
         # the try number makes every error text different - Telegram silently ignores an edit that changes nothing,
         # which is how a repeated identical error (e.g. the same QR email mismatch) looked like "no reply"
         twofa_error = f"{twofa_error} (try {tries})"
-        text, kb = build_twofa_prompt(flow, error=_esc(twofa_error), email=data.get('email'))
+        text, kb = build_twofa_prompt(flow, error=_esc(twofa_error), email=data.get('email'), task_id=data.get('task_id'))
         new_id = await _flow_edit(chat_id, flow_msg_id, text, kb)
         await state.update_data(flow_msg_id=new_id, last_menu_msg_id=new_id)
         return
@@ -26904,7 +26913,7 @@ async def process_twofa_input(message: Message, state: FSMContext):
             await state.update_data(twofa_tries=tries)
             text, kb = build_twofa_prompt(
                 flow, error=_esc(f"Something went wrong while reading that. Please send the QR again. (try {tries})"),
-                email=data.get('email')
+                email=data.get('email'), task_id=data.get('task_id')
             )
             new_id = await _flow_edit(message.chat.id, data.get('flow_msg_id'), text, kb)
             await state.update_data(flow_msg_id=new_id, last_menu_msg_id=new_id)
@@ -26930,7 +26939,7 @@ async def process_twofa_unsupported(message: Message, state: FSMContext):
             pass
         text, kb = build_twofa_prompt(
             flow, error=_esc(f"Please send the Authenticator QR as a photo or an image file. (try {tries})"),
-            email=data.get('email')
+            email=data.get('email'), task_id=data.get('task_id')
         )
         new_id = await _flow_edit(message.chat.id, data.get('flow_msg_id'), text, kb)
         await state.update_data(flow_msg_id=new_id, last_menu_msg_id=new_id)
