@@ -310,6 +310,17 @@ ULTRA_KEY = os.getenv("ULTRA_KEY", "")
 
 # TUTORIAL VIDEO LINKS (set by admin via 🤷‍♂️Videos panel; None = no button shown)
 TASK_VIDEO_LINK = None
+# Tutorial videos uploaded by the admin with /tutorial: {(kind, lang): telegram file_id}
+#   kind: create (how to create the account) | twofa (Enable 2FA type) | recovery (Add recovery email type)
+TUTORIAL_VIDEOS = {}
+TUT_KINDS = {"create": "How to create account", "twofa": "2FA task", "recovery": "Recovery email task"}
+TUT_LANGS = {"en": "English", "hi": "हिंदी", "bn": "বাংলা"}
+TUT_CAPTION = {
+    "create": {"en": "How to create an account", "hi": "अकाउंट कैसे बनाएँ", "bn": "কীভাবে অ্যাকাউন্ট তৈরি করবেন"},
+    "twofa": {"en": "2FA task - step by step", "hi": "2FA टास्क - स्टेप बाय स्टेप", "bn": "2FA টাস্ক - ধাপে ধাপে"},
+    "recovery": {"en": "Recovery email task - step by step", "hi": "Recovery email टास्क - स्टेप बाय स्टेप",
+                 "bn": "Recovery email টাস্ক - ধাপে ধাপে"},
+}
 SELL_VIDEO_LINK = None
 HOWTO_VIDEO_LINK = None
 LOGOUT_GUIDE_LINK = None   # 'How To Logout Gmail From Device' link (Videos panel); shown as a blue text-link in the submitted message
@@ -1736,10 +1747,14 @@ def build_twofa_prompt(flow: str, error: str = None, email: str = None):
         )
     if error:
         text = f'{E_NO} <b>{error}</b>\n\n' + text
-    kb = InlineKeyboardMarkup(inline_keyboard=[
+    _rows = [
         [InlineKeyboardButton(text="Couldn't Verify", icon_custom_emoji_id="5420323339723881652", callback_data="twofa_couldnt_verify", style="danger")],
         [flow_cancel_button(flow)]
-    ])
+    ]
+    if flow == 'task' and tut_langs_for("twofa"):
+        _rows.insert(1, [InlineKeyboardButton(text="Tutorial Video", icon_custom_emoji_id="5282843764451195532",
+                                              callback_data="tut:pick:twofa:0")])
+    kb = InlineKeyboardMarkup(inline_keyboard=_rows)
     return text, kb
 
 def build_otp_message(secret: str, flow: str):
@@ -1901,6 +1916,7 @@ async def purge_task_msgs_after_submit(chat_id: int, keep_id, *ids) -> None:
         if mid and mid != keep_id and mid not in done:
             done.add(mid)
             await _remove_task_msg(chat_id, mid)
+    await tut_clear_chat(chat_id)
 
 async def _task_flow_active(user_id: int, task_id) -> bool:
     if not task_id:
@@ -2849,6 +2865,7 @@ class UserState(StatesGroup):
     waiting_for_support = State()
 
 class AdminState(StatesGroup):
+    waiting_tutorial_video = State()
     waiting_for_bulk_reject = State()
     waiting_for_reject_all_reason = State()
     waiting_for_task_reject_reason = State()
@@ -3065,6 +3082,7 @@ async def init_db():
                 value TEXT
             )
         ''')
+        await conn.execute("CREATE TABLE IF NOT EXISTS tutorial_prefs (user_id BIGINT PRIMARY KEY, lang TEXT NOT NULL)")
         await conn.execute('''
             CREATE TABLE IF NOT EXISTS worker_permissions (
                 worker_id BIGINT PRIMARY KEY,
@@ -3495,6 +3513,11 @@ async def load_settings_and_cache():
 
         tv_link = await conn.fetchval("SELECT value FROM bot_settings WHERE key='video_task_link'")
         TASK_VIDEO_LINK = tv_link if tv_link else None
+
+        for _r in await conn.fetch("SELECT key, value FROM bot_settings WHERE key LIKE 'tutvid\\_%'"):
+            _parts = _r['key'].split('_')          # tutvid_<kind>_<lang>
+            if len(_parts) == 3 and _r['value']:
+                TUTORIAL_VIDEOS[(_parts[1], _parts[2])] = _r['value']
 
         sv_link = await conn.fetchval("SELECT value FROM bot_settings WHERE key='video_sell_link'")
         SELL_VIDEO_LINK = sv_link if sv_link else None
@@ -5296,7 +5319,10 @@ def get_task_action_keyboard(task_id=None):
             style="danger"
         )
     ]]
-    if TASK_VIDEO_LINK:
+    if tut_langs_for("create"):
+        rows.append([InlineKeyboardButton(text="Tutorial Video", icon_custom_emoji_id="5282843764451195532",
+                                          callback_data=f"tut:pick:create:{int(task_id or 0)}")])
+    elif TASK_VIDEO_LINK:
         rows.append([InlineKeyboardButton(text="Tutorial Video", icon_custom_emoji_id="5282843764451195532", url=TASK_VIDEO_LINK)])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
@@ -25870,7 +25896,10 @@ async def _recovery_card_payload(user_id: int, row, header: str = None):
     kb.button(text="Done", icon_custom_emoji_id=TASK_DONE_ICON, callback_data=f"rec2_done:{tid}", style="success")
     kb.button(text="Cancel", icon_custom_emoji_id=TASK_CANCEL_ICON, callback_data=f"user_cancel_task:{tid}", style="danger")
     kb.button(text="How to Add?", icon_custom_emoji_id="5420323339723881652", callback_data="rec2_help", style="danger")
-    if TASK_VIDEO_LINK:
+    if tut_langs_for("recovery"):
+        kb.button(text="Tutorial Video", icon_custom_emoji_id="5282843764451195532", callback_data=f"tut:pick:recovery:{tid}")
+        kb.adjust(1, 2, 1, 1) if rec else kb.adjust(2, 1, 1)
+    elif TASK_VIDEO_LINK:
         kb.button(text="Tutorial Video", icon_custom_emoji_id="5282843764451195532", url=TASK_VIDEO_LINK)
         kb.adjust(1, 2, 1, 1) if rec else kb.adjust(2, 1, 1)
     else:
@@ -26051,6 +26080,7 @@ async def cb_task_type_confirm(call: CallbackQuery, state: FSMContext):
         row = await resolve_user_task(user_id, task_id=tid) or row
         await park_task_flow(user_id, call.message.chat.id, state, keep_task_id=tid)
         await _show_recovery_card(call.message, user_id, row)
+        tut_after_type(user_id, tid, "recovery")
         return
 
     # Enable 2FA
@@ -26065,11 +26095,233 @@ async def cb_task_type_confirm(call: CallbackQuery, state: FSMContext):
     row = await resolve_user_task(user_id, task_id=tid) or row
     base_text = await build_task_card_for_row(user_id, row)
     await _task_twofa_continue(call, state, row, email, password, base_text)
+    tut_after_type(user_id, tid, "twofa")
 
 @dp.callback_query(F.data == "rec2_help")
 async def cb_recovery_task_help(call: CallbackQuery):
     await call.answer()
     await send_recovery_help(call.from_user.id)
+
+# ============================================
+# TUTORIAL VIDEOS (admin uploads them with /tutorial; users pick a language)
+#   Task card "Tutorial Video" -> language picker -> "How to create account" video in that language.
+#   A user who asked for the tutorial on a task gets the 2FA / Recovery video automatically right after choosing
+#   that type (same language). The 2FA step and the recovery card also have a "Tutorial Video" button.
+# ============================================
+_TUT_WANTED = {}        # {(user_id, task_id): lang} - the user watched the tutorial on this task
+_TUT_MSGS = {}          # {chat_id: [message ids]} - tutorial videos / pickers in that chat (deleted after submission)
+
+
+def tut_langs_for(kind: str) -> list:
+    return [l for l in TUT_LANGS if TUTORIAL_VIDEOS.get((kind, l))]
+
+
+async def tut_get_lang(user_id: int):
+    try:
+        async with db_pool.acquire() as conn:
+            return await conn.fetchval("SELECT lang FROM tutorial_prefs WHERE user_id=$1", user_id)
+    except Exception:
+        return None
+
+
+async def tut_set_lang(user_id: int, lang: str):
+    try:
+        async with db_pool.acquire() as conn:
+            await conn.execute("INSERT INTO tutorial_prefs (user_id, lang) VALUES ($1, $2) "
+                               "ON CONFLICT (user_id) DO UPDATE SET lang = EXCLUDED.lang", user_id, lang)
+    except Exception as e:
+        print(f"[tutorial] save language error: {e}")
+
+
+async def tut_clear_chat(chat_id: int, keep=None):
+    for mid in _TUT_MSGS.pop(chat_id, []):
+        if mid != keep:
+            try:
+                await bot.delete_message(chat_id, mid)
+            except Exception:
+                pass
+
+
+async def tut_send(chat_id: int, kind: str, lang: str) -> bool:
+    """Sends one tutorial video (replacing any tutorial video already in the chat)."""
+    fid = TUTORIAL_VIDEOS.get((kind, lang))
+    if not fid:
+        return False
+    await tut_clear_chat(chat_id)
+    try:
+        m = await bot.send_video(chat_id, video=fid, caption=f"🎬 <b>{TUT_CAPTION[kind][lang]}</b>",
+                                 parse_mode=ParseMode.HTML, supports_streaming=True)
+    except Exception:
+        try:
+            m = await bot.send_document(chat_id, document=fid, caption=f"🎬 <b>{TUT_CAPTION[kind][lang]}</b>",
+                                        parse_mode=ParseMode.HTML)
+        except Exception as e:
+            print(f"[tutorial] send {kind}/{lang} failed: {e}")
+            return False
+    _TUT_MSGS.setdefault(chat_id, []).append(m.message_id)
+    return True
+
+
+def tut_lang_kb(kind: str, tid: int):
+    kb = InlineKeyboardBuilder()
+    for l in tut_langs_for(kind):
+        kb.button(text=TUT_LANGS[l], callback_data=f"tut:go:{kind}:{l}:{int(tid)}", style="primary")
+    kb.button(text="Close", icon_custom_emoji_id=TASK_CANCEL_ICON, callback_data="tut:close", style="danger")
+    kb.adjust(3, 1)
+    return kb.as_markup()
+
+
+def tut_after_type(user_id: int, tid: int, kind: str):
+    """The type was just confirmed: a user who asked for the tutorial on this task gets that type's video."""
+    lang = _TUT_WANTED.get((user_id, tid))
+    if not lang or (kind == "twofa" and not TWOFA_TASK_STATUS):    # 2FA step OFF -> the task is already submitted
+        return
+
+    async def _go():
+        await asyncio.sleep(0.6)
+        if not await tut_send(user_id, kind, lang):
+            langs = tut_langs_for(kind)
+            if langs:
+                await tut_clear_chat(user_id)
+                m = await bot.send_message(user_id, f"🎬 <b>{TUT_KINDS[kind]}</b>\nChoose the video language:",
+                                           parse_mode=ParseMode.HTML, reply_markup=tut_lang_kb(kind, tid))
+                _TUT_MSGS.setdefault(user_id, []).append(m.message_id)
+    asyncio.create_task(_go())
+
+
+@dp.callback_query(F.data.startswith("tut:pick:"))
+async def cb_tutorial_pick(call: CallbackQuery):
+    try:
+        _t, _p, kind, tid_s = call.data.split(":")
+        tid = int(tid_s)
+    except Exception:
+        await call.answer()
+        return
+    langs = tut_langs_for(kind)
+    if not langs:
+        await call.answer("No tutorial video yet.", show_alert=True)
+        return
+    await call.answer()
+    uid = call.from_user.id
+    if len(langs) == 1:
+        if tid:
+            _TUT_WANTED[(uid, tid)] = langs[0]
+        await tut_send(call.message.chat.id, kind, langs[0])
+        return
+    await tut_clear_chat(call.message.chat.id)
+    m = await call.message.answer(f"🎬 <b>{TUT_KINDS[kind]}</b>\nChoose the video language:",
+                                  parse_mode=ParseMode.HTML, reply_markup=tut_lang_kb(kind, tid))
+    _TUT_MSGS.setdefault(call.message.chat.id, []).append(m.message_id)
+
+
+@dp.callback_query(F.data.startswith("tut:go:"))
+async def cb_tutorial_go(call: CallbackQuery):
+    try:
+        _t, _g, kind, lang, tid_s = call.data.split(":")
+        tid = int(tid_s)
+    except Exception:
+        await call.answer()
+        return
+    if not TUTORIAL_VIDEOS.get((kind, lang)):
+        await call.answer("This video is not available.", show_alert=True)
+        return
+    await call.answer()
+    uid = call.from_user.id
+    await tut_set_lang(uid, lang)
+    if tid:
+        _TUT_WANTED[(uid, tid)] = lang
+    await tut_send(call.message.chat.id, kind, lang)      # also removes the language picker
+
+
+@dp.callback_query(F.data == "tut:close")
+async def cb_tutorial_close(call: CallbackQuery):
+    await call.answer()
+    try:
+        await call.message.delete()
+    except Exception:
+        pass
+
+
+def tut_admin_text() -> str:
+    lines = ["🎬 <b>Tutorial Videos</b>", "━━━━━━━━━━━━━━━━━━", ""]
+    for k, name in TUT_KINDS.items():
+        marks = "  ".join(f"{'✅' if TUTORIAL_VIDEOS.get((k, l)) else '❌'} {l.upper()}" for l in TUT_LANGS)
+        lines.append(f"<b>{name}</b>\n{marks}\n")
+    lines.append("<i>Tap a slot to upload (or replace) its video. Users see the Tutorial Video button once a "
+                 "language of that video is uploaded.</i>")
+    return "\n".join(lines)
+
+
+def tut_admin_kb():
+    kb = InlineKeyboardBuilder()
+    for k in TUT_KINDS:
+        for l in TUT_LANGS:
+            kb.button(text=f"{'✅' if TUTORIAL_VIDEOS.get((k, l)) else '➕'} {k.capitalize()} · {l.upper()}",
+                      callback_data=f"tutadm:up:{k}:{l}", style="success" if TUTORIAL_VIDEOS.get((k, l)) else "primary")
+    kb.adjust(3, 3, 3)
+    return kb.as_markup()
+
+
+@dp.message(Command("tutorial"), StateFilter("*"))
+async def admin_tutorial_cmd(message: Message, state: FSMContext):
+    """/tutorial -> upload the 9 tutorial videos (3 kinds x English / Hindi / Bangla)."""
+    if message.from_user.id != ADMIN_ID:
+        return
+    await state.clear()
+    await message.answer(tut_admin_text(), parse_mode=ParseMode.HTML, reply_markup=tut_admin_kb())
+
+
+@dp.callback_query(F.data.startswith("tutadm:"))
+async def cb_tutorial_admin(call: CallbackQuery, state: FSMContext):
+    if call.from_user.id != ADMIN_ID:
+        await call.answer()
+        return
+    parts = call.data.split(":")
+    await call.answer()
+    if parts[1] == "up" and len(parts) == 4 and parts[2] in TUT_KINDS and parts[3] in TUT_LANGS:
+        k, l = parts[2], parts[3]
+        await state.set_state(AdminState.waiting_tutorial_video)
+        await state.update_data(tut_kind=k, tut_lang=l)
+        kb = InlineKeyboardBuilder()
+        if TUTORIAL_VIDEOS.get((k, l)):
+            kb.button(text="Remove this video", callback_data=f"tutadm:del:{k}:{l}", style="danger")
+        kb.button(text="Back", icon_custom_emoji_id=ICON_BACK, callback_data="tutadm:back", style="primary")
+        kb.adjust(1)
+        await call.message.edit_text(
+            f"🎬 <b>{TUT_KINDS[k]} · {TUT_LANGS[l]}</b>\n\nSend the video now (as a video or a file).",
+            parse_mode=ParseMode.HTML, reply_markup=kb.as_markup())
+    elif parts[1] == "del" and len(parts) == 4:
+        k, l = parts[2], parts[3]
+        TUTORIAL_VIDEOS.pop((k, l), None)
+        async with db_pool.acquire() as conn:
+            await conn.execute("DELETE FROM bot_settings WHERE key=$1", f"tutvid_{k}_{l}")
+        await state.clear()
+        await call.message.edit_text(tut_admin_text(), parse_mode=ParseMode.HTML, reply_markup=tut_admin_kb())
+    else:
+        await state.clear()
+        await call.message.edit_text(tut_admin_text(), parse_mode=ParseMode.HTML, reply_markup=tut_admin_kb())
+
+
+@dp.message(AdminState.waiting_tutorial_video, F.video | F.document | F.animation)
+async def admin_tutorial_got_video(message: Message, state: FSMContext):
+    if message.from_user.id != ADMIN_ID:
+        return
+    data = await state.get_data()
+    k, l = data.get("tut_kind"), data.get("tut_lang")
+    if k not in TUT_KINDS or l not in TUT_LANGS:
+        await state.clear()
+        return
+    media = message.video or message.animation or message.document
+    if message.document and not str(message.document.mime_type or "").startswith("video/"):
+        await message.answer("❌ That file is not a video. Send an .mp4 video.")
+        return
+    TUTORIAL_VIDEOS[(k, l)] = media.file_id
+    async with db_pool.acquire() as conn:
+        await conn.execute("INSERT INTO bot_settings (key, value) VALUES ($1, $2) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+                           f"tutvid_{k}_{l}", media.file_id)
+    await state.clear()
+    await message.answer(f"{E_OK} <b>Saved:</b> {TUT_KINDS[k]} · {TUT_LANGS[l]}\n\n" + tut_admin_text(),
+                         parse_mode=ParseMode.HTML, reply_markup=tut_admin_kb())
 
 def rec_progress_text(pct: int, gmail: str, address: str) -> str:
     pct = max(0, min(100, int(pct)))
