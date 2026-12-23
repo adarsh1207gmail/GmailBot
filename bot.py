@@ -2736,22 +2736,8 @@ async def rec_message_text(rec: dict, msg: dict):
 
 _RX_REC_SETUP = re.compile(r"recovery email", re.I)
 
-def _rec_alert_copy_proves(text: str, rec_address: str, gmail_norm: str) -> bool:
-    """Google sometimes skips the 'Use NNNNNN to set up recovery email' mail. But every security alert of the account
-    (new sign-in, Authenticator added, ...) is copied to its recovery email, with the line
-    '<this mailbox> is the recovery email for this account'. Such a copy naming this Gmail proves the mailbox is set.
-    A copy that reports a password / recovery-email CHANGE is not used as proof (the auto-release check handles those)."""
-    if not text or not rec_address or not _rec_mentions_gmail(text, gmail_norm):
-        return False
-    flat = re.sub(r"\s+", " ", text).lower()
-    if f"{rec_address.strip().lower()} is the recovery email for this account" not in flat:
-        return False
-    return not (_RX_ALERT_PASS.search(text) or _RX_ALERT_RECOV.search(text))
-
 async def recovery_check_verify(rec: dict, gmail: str):
-    """Did Google confirm this recovery mailbox for this Gmail? Accepted proof (naming this Gmail):
-      * 'Use NNNNNN to set up recovery email', or
-      * a security-alert copy saying '<mailbox> is the recovery email for this account' (when Google skips the code mail)
+    """Did Google send 'Use NNNNNN to set up recovery email' naming this Gmail to the recovery inbox?
     -> (True, mail_datetime) | (False, None) | (None, None) when the inbox could not be read."""
     _asg_at = rec.get("assigned_at")
     _floor = (_asg_at - timedelta(minutes=2)) if _asg_at else None      # a mail older than the assignment cannot belong to this task
@@ -2768,13 +2754,7 @@ async def recovery_check_verify(rec: dict, gmail: str):
             continue
         blob = f"{m.get('subject') or ''}\n{m.get('intro') or ''}"
         if not _RX_REC_SETUP.search(blob):
-            # not the code mail: maybe a security-alert copy for this Gmail ("Security alert for <gmail>")
-            if not _rec_mentions_gmail(blob, g):
-                continue
-            text = await rec_message_text(rec, m)
-            if not _rec_alert_copy_proves(text, rec.get("address") or "", g):
-                continue
-            return True, (_when or datetime.utcnow())
+            continue
         if not _rec_mentions_gmail(blob, g):
             text = await rec_message_text(rec, m)
             if not text or not _rec_mentions_gmail(text, g):
