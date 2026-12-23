@@ -75,6 +75,7 @@ iframe{width:100%;height:560px;border:1px solid var(--line);border-radius:12px;b
 .sheet{position:fixed;left:0;right:0;bottom:0;z-index:6;max-width:620px;margin:0 auto;border-radius:22px 22px 0 0;background:#fff;padding:10px 16px calc(18px + env(safe-area-inset-bottom,0px));
   box-shadow:0 -10px 40px rgba(15,23,42,.18);transform:translateY(105%);transition:transform .28s cubic-bezier(.2,.9,.25,1)}
 .sheet.on{transform:none}
+.sheet:not(.on){visibility:hidden;transition:transform .28s cubic-bezier(.2,.9,.25,1),visibility 0s .28s}
 .grab{width:40px;height:5px;border-radius:9px;background:#e2e8f0;margin:0 auto 10px}
 .sheet h3{margin:0 0 10px;font-size:17px;font-weight:600;display:flex;align-items:center}
 .sheet h3 .x{margin-left:auto;width:32px;height:32px;border-radius:50%;border:0;background:#f1f5f9;color:#475569;font-size:18px;cursor:pointer}
