@@ -213,7 +213,9 @@ function poll(manual){
     S.sig = sig; S.first = false;
     if (grew){ toast("New message"); try { navigator.vibrate && navigator.vibrate(40); } catch(e){} }
     // read the newest few in the background so their codes show in the list
-    var todo = S.msgs.slice(0, 6).filter(function(m){ return !S.parsed[m.id]; });
+    var todo = S.msgs.slice(0, 6).filter(function(m){ return !S.parsed[m.id] || S.parsed[m.id].error; });   // failed ones are tried again
+    var open = Object.keys(S.open).filter(function(id){ return S.parsed[id] && S.parsed[id].error; });
+    todo = todo.concat(open.map(function(id){ return { id: id }; }));
     return Promise.all(todo.map(function(m){ return loadMsg(m.id); })).then(function(){ if (todo.length){ render(); fillFrames(); } });
   }).catch(function(e){
     $("upd").textContent = e === 404 ? "Link not found" : "Offline · retrying…";
