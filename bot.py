@@ -23527,6 +23527,46 @@ def miniapp_check_init(init_data: str):
     return user if isinstance(user, dict) and user.get("id") else None
 
 
+_WREF_M = 36 ** 5                 # 'W' + 5 base-36 characters  ->  e.g. WEI28E
+_WREF_A, _WREF_B = 102947, 13717421
+_WREF_DIGITS = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+
+
+def wref_code(wid) -> str:
+    """Public reference of a withdrawal (shown to users instead of the database id)."""
+    x = (int(wid) * _WREF_A + _WREF_B) % _WREF_M
+    out = ""
+    for _ in range(5):
+        x, r = divmod(x, 36)
+        out = _WREF_DIGITS[r] + out
+    return "W" + out
+
+
+def wref_to_id(code: str):
+    c = (code or "").strip().upper()
+    if not re.fullmatch(r"W[0-9A-Z]{5}", c):
+        return None
+    x = 0
+    for ch in c[1:]:
+        x = x * 36 + _WREF_DIGITS.index(ch)
+    return ((x - _WREF_B) * pow(_WREF_A, -1, _WREF_M)) % _WREF_M
+
+
+def _ma_ref_info(method_text, ref) -> dict:
+    """UTR / transaction link of a paid withdrawal, for the Mini App."""
+    key = method_key_from_db(method_text)
+    ref = (ref or "").strip()
+    if not ref or _wref_is_wallet(ref):
+        return {}
+    if key in ("upi", "bank"):
+        return {"kind": "utr", "value": ref}
+    if key in ("usdt", "ltc"):
+        return {"kind": "tx", "value": _short_hash(ref), "url": wallet_tx_url("bsc" if key == "usdt" else "ltc", ref)}
+    if key == "redeem":
+        return {"kind": "code"}
+    return {}
+
+
 _MA_BOT = {"t": 0.0, "name": "", "photo": ""}
 
 
@@ -23566,7 +23606,7 @@ async def miniapp_notify_received(uid: int, key: str, row) -> None:
     text = (
         f'{E_OK} <b>We received your withdrawal request</b>\n'
         '━━━━━━━━━━━━━━━━━━\n'
-        f'🧾 <b>Request:</b> #{row["id"]}\n'
+        f'🧾 <b>Reference:</b> <code>{wref_code(row["id"])}</code>\n'
         f'{emoji} <b>Method:</b> {method_pretty_label(row["method"])}\n'
         f'{addr_line}'
         f'{E_MONEY} <b>You receive:</b> {format_currency(float(row["amount"] or 0), curr)}\n'
@@ -23634,8 +23674,8 @@ async def miniapp_state(uid: int, tg_user: dict) -> dict:
     async with db_pool.acquire() as conn:
         pend = await conn.fetchrow("SELECT id, amount, method FROM withdrawals WHERE user_id=$1 AND status='pending' "
                                    "ORDER BY id DESC LIMIT 1", uid)
-        hist = await conn.fetch("SELECT id, amount, method, status, created_at FROM withdrawals WHERE user_id=$1 "
-                                "ORDER BY id DESC LIMIT 6", uid)
+        hist = await conn.fetch("SELECT id, amount, method, status, created_at, payout_ref FROM withdrawals WHERE user_id=$1 "
+                                "ORDER BY id DESC LIMIT 8", uid)
     methods = []
     for key in ("upi", "usdt", "ltc", "redeem", "ultra"):
         if key == "ultra" and not ULTRA_STATUS:
@@ -23657,13 +23697,14 @@ async def miniapp_state(uid: int, tg_user: dict) -> dict:
         "user": {"name": first[:24]},
         "balance": format_currency(bal, curr), "min": format_currency(MIN_WITHDRAWAL_AMT, curr),
         "enough": bal >= MIN_WITHDRAWAL_AMT, "withdrawals_on": bool(WITHDRAWAL_STATUS),
-        "pending": ({"id": pend['id'], "amount": format_currency(float(pend['amount'] or 0), curr),
+        "pending": ({"id": wref_code(pend['id']), "amount": format_currency(float(pend['amount'] or 0), curr),
                      "method": method_pretty_label(pend['method'])} if pend else None),
         "methods": methods,
-        "history": [{"id": h['id'], "method": method_pretty_label(h['method']),
+        "history": [{"id": wref_code(h['id']), "method": method_pretty_label(h['method']),
                      "amount": format_currency(float(h['amount'] or 0), curr),
                      "status": (h['status'] or "pending"),
-                     "date": h['created_at'].strftime("%d %b") if h['created_at'] else ""} for h in hist],
+                     "date": h['created_at'].strftime("%d %b") if h['created_at'] else "",
+                     "ref": _ma_ref_info(h['method'], h['payout_ref']) if h['status'] == 'paid' else {}} for h in hist],
     }}
 
 
@@ -23703,10 +23744,34 @@ async def miniapp_withdraw(uid: int, tg_user: dict, body: dict) -> dict:
             asyncio.create_task(miniapp_notify_received(uid, key, row))
         ud = await get_user_data(uid)
         curr = ((ud or {}).get('currency') or "USD")
-        return {"ok": True, "data": {"id": row['id'], "payout": format_currency(float(row['amount'] or 0), curr),
+        return {"ok": True, "data": {"id": wref_code(row['id']), "payout": format_currency(float(row['amount'] or 0), curr),
                                      "method": method_pretty_label(row['method']), "instant": row['status'] == 'paid'}}
     err = fake.alerts[-1] if fake.alerts else (fake.texts[-1] if fake.texts else "")
     return {"ok": False, "error": _ma_plain(err)}
+
+
+@dp.message(Command("wref"), StateFilter("*"))
+async def admin_wref_lookup(message: Message, command: CommandObject = None):
+    """/wref WEI28E -> the withdrawal behind a user's reference code."""
+    if message.from_user.id != ADMIN_ID:
+        return
+    code = ((command.args if command else "") or "").strip()
+    wid = wref_to_id(code)
+    if not wid:
+        await message.answer("Usage: <code>/wref WEI28E</code>", parse_mode=ParseMode.HTML)
+        return
+    async with db_pool.acquire() as conn:
+        w = await conn.fetchrow("SELECT id, user_id, amount, method, payment_address, status, created_at FROM withdrawals WHERE id=$1", wid)
+    if not w:
+        await message.answer(f"{E_NO} No withdrawal has the reference <code>{_esc(code.upper())}</code>.", parse_mode=ParseMode.HTML)
+        return
+    await message.answer(
+        f"🧾 <b>{_esc(code.upper())}</b> = withdrawal <b>#{w['id']}</b>\n"
+        f"👤 User: <code>{w['user_id']}</code>\n"
+        f"{method_emoji(w['method'])} {method_pretty_label(w['method'])}: <code>{_esc(w['payment_address'] or '')}</code>\n"
+        f"{E_MONEY} Payout: {money_usd(float(w['amount'] or 0))}\n"
+        f"📌 Status: <b>{_esc(w['status'] or '')}</b>",
+        parse_mode=ParseMode.HTML)
 
 
 async def miniapp_dispatch(op: str, init_data: str, body: dict) -> dict:

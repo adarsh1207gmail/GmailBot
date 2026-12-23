@@ -84,6 +84,17 @@ background:linear-gradient(180deg,#fff 30%,#c9d8ff);-webkit-background-clip:text
 .pill.paid{background:rgba(34,211,166,.16);color:#22d3a6}
 .pill.rejected{background:rgba(255,107,129,.16);color:#ff6b81}
 .empty{color:var(--faint);font-size:13px;text-align:center;padding:16px 0}
+.rf{display:inline-flex;align-items:center;gap:6px;margin-top:5px;font-size:12px;font-weight:600;padding:4px 9px;border-radius:9px;
+background:rgba(255,255,255,.07);border:1px solid rgba(255,255,255,.1);color:#cfe0ff;cursor:pointer;max-width:100%}
+.rf b{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-weight:600;color:#fff;letter-spacing:.2px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.rf svg{width:13px;height:13px;flex:0 0 13px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+.rf.tx{color:#9fd8ff}.rf.code{cursor:default;color:var(--muted)}
+.rf:active{transform:scale(.96)}
+.h .t{min-width:0}
+.code-ref{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;letter-spacing:.5px}
+.toast{position:fixed;left:50%;bottom:calc(28px + var(--safe-b));transform:translate(-50%,20px);opacity:0;z-index:10;padding:10px 16px;border-radius:999px;
+font-size:13px;font-weight:700;background:rgba(20,28,56,.92);border:1px solid var(--line);box-shadow:0 10px 30px rgba(0,0,0,.4);transition:all .3s cubic-bezier(.2,.8,.2,1)}
+.toast.on{opacity:1;transform:translate(-50%,0)}
 .scrim{position:fixed;inset:0;background:rgba(3,6,18,.55);backdrop-filter:blur(4px);-webkit-backdrop-filter:blur(4px);opacity:0;pointer-events:none;transition:opacity .25s;z-index:5}
 .scrim.on{opacity:1;pointer-events:auto}
 .sheet{position:fixed;left:0;right:0;bottom:0;z-index:6;max-width:520px;margin:0 auto;border-radius:30px 30px 0 0;padding:10px 18px calc(24px + var(--safe-b));
@@ -193,12 +204,12 @@ box-shadow:0 0 40px rgba(34,211,166,.45),inset 0 0 20px rgba(255,255,255,.25);an
 <div><h1>Withdraw</h1><p id="botname">Gmail Wallet</p></div>
 <div class="me glass hide" id="me"><div class="av" id="av">A</div><span id="uname"></span></div>
 <div class="ref glass" id="ref" title="Refresh"><svg viewBox="0 0 24 24"><path d="M20 11a8 8 0 0 0-14.3-4.9L4 8"/><path d="M4 3v5h5"/><path d="M4 13a8 8 0 0 0 14.3 4.9L20 16"/><path d="M20 21v-5h-5"/></svg></div>
-<div class="snd glass" id="snd" title="Sound"></div>
 </div>
 <div id="view"></div>
 </div>
 <div class="scrim" id="scrim"></div>
 <div class="sheet" id="sheet"><div class="grab"></div><div id="sheetBody"></div></div>
+<div class="toast" id="toast"></div>
 <div class="proc" id="proc"><div class="orb"><span class="coin">💸</span></div><b class="dots">Sending your request</b><span>Please keep this page open</span></div>
 <script>
 const ICONS = {
@@ -215,8 +226,7 @@ const UPI_LOGO = "https://upload.wikimedia.org/wikipedia/commons/6/6f/UPI_logo.s
 const tg = window.Telegram && window.Telegram.WebApp;
 const DEMO = new URLSearchParams(location.search).has("demo");
 let S = null, cur = null, busy = false;
-let AC = null, MUTED = false;
-try{ MUTED = localStorage.getItem("gw_mute") === "1"; }catch(e){}
+let AC = null; const MUTED = false;
 function audio(){ if(!AC){ try{ AC = new (window.AudioContext||window.webkitAudioContext)(); }catch(e){ return null; } }
 if(AC.state === "suspended") AC.resume().catch(()=>{}); return AC; }
 document.addEventListener("pointerdown", audio, {once:true, capture:true});
@@ -238,7 +248,6 @@ ok(){ [[1046.5,0],[1318.5,.09],[1568,.18],[2093,.29]].forEach(([f,s])=>tone(f, s
 err(){ tone(196, 0, 0.12, "square", 0.05); tone(165, 0.14, 0.18, "square", 0.05); }
 };
 function sfx(n){ try{ SFX[n] && SFX[n](); }catch(e){} }
-function paintSnd(){ const b = document.getElementById("snd"); if(b) b.innerHTML = MUTED ? ICONS.sndOff : ICONS.sndOn; }
 function esc(s){return String(s ?? "").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]))}
 function haptic(kind){try{ if(kind==="ok") sfx("ok"); else if(kind==="error") sfx("err"); else sfx("tap");
 if(!tg||!tg.HapticFeedback) return;
@@ -303,7 +312,7 @@ if(bt.name) document.getElementById("botname").textContent = bt.name;
 if(u.name){ document.getElementById("me").classList.remove("hide"); document.getElementById("uname").textContent = u.name; document.getElementById("av").textContent = (u.name[0]||"U").toUpperCase(); }
 let banner = "";
 if(!S.withdrawals_on) banner = `<div class="banner off glass"><div class="ic">⛔</div><div><b>Withdrawals are paused</b><span>Please check back a little later.</span></div></div>`;
-else if(S.pending) banner = `<div class="banner pending glass"><div class="ic">⏳</div><div><b>Withdrawal #${esc(S.pending.id)} is being processed</b><span>${esc(S.pending.amount)} via ${esc(S.pending.method)}. You can request a new one after it's paid.</span></div></div>`;
+else if(S.pending) banner = `<div class="banner pending glass"><div class="ic">⏳</div><div><b>Withdrawal ${esc(S.pending.id)} is being processed</b><span>${esc(S.pending.amount)} via ${esc(S.pending.method)}. You can request a new one after it's paid.</span></div></div>`;
 else if(!S.enough) banner = `<div class="banner off glass"><div class="ic">💡</div><div><b>Minimum withdrawal is ${esc(S.min)}</b><span>Complete more tasks to reach it.</span></div></div>`;
 const blocked = !S.withdrawals_on || !!S.pending || !S.enough;
 const methods = S.methods.map(m=>{
@@ -314,7 +323,7 @@ ${tile(m.key)}
 <div class="mr"><div class="get">${esc(m.payout)}</div><div class="fee ${m.fee_zero?"zero":""}">${m.fee_zero?"No fee":"Fee "+esc(m.fee)}</div></div>
 <div class="chev">›</div></div>`;
 }).join("");
-const hist = (S.history||[]).length ? S.history.map(h=>`<div class="h"><div class="t">${esc(h.method)}<small>#${esc(h.id)} · ${esc(h.date)}</small></div><div class="a">${esc(h.amount)}</div><span class="pill ${esc(h.status)}">${esc(h.status)}</span></div>`).join("") : `<div class="empty">No withdrawals yet</div>`;
+const hist = (S.history||[]).length ? S.history.map(h=>`<div class="h"><div class="t">${esc(h.method)}<small><span class="code-ref">${esc(h.id)}</span> · ${esc(h.date)}</small>${refChip(h.ref)}</div><div class="a">${esc(h.amount)}</div><span class="pill ${esc(h.status)}">${esc(h.status)}</span></div>`).join("") : `<div class="empty">No withdrawals yet</div>`;
 let k = 0; const d = () => `style="--d:${(k++)*55}ms"`;
 document.getElementById("view").innerHTML = `
 <div class="bal glass rise" ${d()}><div class="lbl">Available balance</div><div class="amt" id="amt">${esc(S.balance)}</div>
@@ -326,6 +335,27 @@ ${banner ? banner.replace('<div class="banner', `<div ${d()} class="rise banner`
 <div class="hist glass rise" ${d()}>${hist}</div>`;
 countUp(document.getElementById("amt"), S.balance);
 document.querySelectorAll(".m:not(.dis)").forEach(el=>el.onclick=()=>{ haptic("light"); openSheet(el.dataset.k); });
+document.querySelectorAll(".rf[data-copy]").forEach(el=>el.onclick=()=>copy(el.dataset.copy, "UTR copied"));
+document.querySelectorAll(".rf[data-url]").forEach(el=>el.onclick=()=>{ haptic("light"); const u = el.dataset.url;
+if(tg && tg.openLink) tg.openLink(u); else window.open(u, "_blank"); });
+}
+function refChip(r){
+if(!r || !r.kind) return "";
+const copyI = `<svg viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h8"/></svg>`;
+const linkI = `<svg viewBox="0 0 24 24"><path d="M14 4h6v6M20 4l-9 9M10 6H6a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-4"/></svg>`;
+if(r.kind === "utr") return `<span class="rf" data-copy="${esc(r.value)}">UTR <b>${esc(r.value)}</b>${copyI}</span>`;
+if(r.kind === "tx") return `<span class="rf tx" data-url="${esc(r.url)}">Tx <b>${esc(r.value)}</b>${linkI}</span>`;
+if(r.kind === "code") return `<span class="rf code">🎁 Code sent in the bot chat</span>`;
+return "";
+}
+let toastT = null;
+function toast(msg){ const t = document.getElementById("toast"); t.textContent = msg; t.classList.add("on");
+clearTimeout(toastT); toastT = setTimeout(()=>t.classList.remove("on"), 1600); }
+async function copy(text, msg){
+try{ await navigator.clipboard.writeText(text); }catch(e){
+const ta = document.createElement("textarea"); ta.value = text; document.body.appendChild(ta); ta.select();
+try{ document.execCommand("copy"); }catch(_){} ta.remove(); }
+haptic("ok"); toast(msg || "Copied");
 }
 function countUp(el, text){
 const m = String(text).match(/^(\D*?)([\d,]+(?:\.\d+)?)(.*)$/);
@@ -445,7 +475,7 @@ document.getElementById("view").innerHTML = `<div class="center">
 <div class="receipt glass rise" style="--d:250ms">
 <div class="row"><span>Amount</span><b>${esc(d.payout)}</b></div>
 <div class="row"><span>Method</span><b>${esc(d.method)}</b></div>
-<div class="row"><span>Withdrawal</span><b>#${esc(d.id)}</b></div>
+<div class="row"><span>Reference</span><b class="code-ref">${esc(d.id)}</b></div>
 </div>
 <button class="btn rise" id="done" style="max-width:360px;--d:380ms">Back to bot</button></div>`;
 document.getElementById("done").onclick = ()=>{ if(tg && tg.close) tg.close(); else load(); };
@@ -459,13 +489,11 @@ methods:[
 {key:"ltc",label:"Litecoin",fee:"₹20.00",fee_zero:false,payout:"₹1,220.50",ok:true,input:{label:"Litecoin address",placeholder:"ltc1… or L…",hint:"Crypto transfers can't be reversed",mono:true}},
 {key:"redeem",label:"Redeem Code",fee:"₹10.00",fee_zero:false,payout:"₹1,230.50",ok:true,note:"A Google Play redeem code in INR (₹). It's sent to you in the bot once approved."},
 {key:"ultra",label:"Ultra Gateway",fee:"₹0.00",fee_zero:true,payout:"₹1,240.50",ok:true,input:{label:"Ultra Gateway number",placeholder:"Your Ultra number",hint:"Get an account at ultra-pay.store"}}],
-history:[{id:1042,method:"UPI",amount:"₹980.00",status:"paid",date:"20 Dec"},{id:1017,method:"USDT BEP-20",amount:"₹1,450.00",status:"paid",date:"12 Dec"},{id:996,method:"Litecoin",amount:"₹610.00",status:"rejected",date:"3 Dec"}]}});
-else res({ok:true,data:{id:1043,payout:S.methods.find(m=>m.key===body.method).payout,method:S.methods.find(m=>m.key===body.method).label,instant:body.method==="ultra"}});
+history:[{id:"W03EIU",method:"UPI",amount:"₹980.00",status:"paid",date:"20 Dec",ref:{kind:"utr",value:"435812907761"}},{id:"WAQOOB",method:"USDT BEP-20",amount:"₹1,450.00",status:"paid",date:"12 Dec",ref:{kind:"tx",value:"0x8f3a…c41d",url:"https://bscscan.com/tx/0x8f3a"}},{id:"W8CMQE",method:"Redeem Code",amount:"₹500.00",status:"paid",date:"9 Dec",ref:{kind:"code"}},{id:"W887V4",method:"Litecoin",amount:"₹610.00",status:"rejected",date:"3 Dec"}]}});
+else res({ok:true,data:{id:"WHAYCQ",payout:S.methods.find(m=>m.key===body.method).payout,method:S.methods.find(m=>m.key===body.method).label,instant:body.method==="ultra"}});
 }, op==="state"?500:900));
 }
-paintSnd();
 document.getElementById("ref").onclick = refresh;
-document.getElementById("snd").onclick = ()=>{ MUTED = !MUTED; try{ localStorage.setItem("gw_mute", MUTED?"1":"0"); }catch(e){} paintSnd(); if(!MUTED) sfx("tap"); };
 if(tg){ try{ tg.ready(); tg.expand(); tg.setHeaderColor("#070b1a"); tg.setBackgroundColor("#070b1a"); if(tg.disableVerticalSwipes) tg.disableVerticalSwipes(); }catch(e){} }
 if(!DEMO && (!tg || !tg.initData)) stateScreen("🔒","Open from the bot","Tap the Withdraw button inside Gmail Wallet to open this page.");
 else load();
