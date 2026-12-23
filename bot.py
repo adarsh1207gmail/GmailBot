@@ -313,13 +313,14 @@ TASK_VIDEO_LINK = None
 # Tutorial videos uploaded by the admin with /tutorial: {(kind, lang): telegram file_id}
 #   kind: create (how to create the account) | twofa (Enable 2FA type) | recovery (Add recovery email type)
 TUTORIAL_VIDEOS = {}
-TUT_KINDS = {"create": "How to create account", "twofa": "2FA task", "recovery": "Recovery email task"}
+TUT_KINDS = {"create": "How to create account", "twofa": "2FA task", "recovery": "Recovery email task", "sell": "Sell Gmail"}
 TUT_LANGS = {"en": "English", "hi": "हिंदी", "bn": "বাংলা"}
 TUT_CAPTION = {
     "create": {"en": "How to create an account", "hi": "अकाउंट कैसे बनाएँ", "bn": "কীভাবে অ্যাকাউন্ট তৈরি করবেন"},
     "twofa": {"en": "2FA task - step by step", "hi": "2FA टास्क - स्टेप बाय स्टेप", "bn": "2FA টাস্ক - ধাপে ধাপে"},
     "recovery": {"en": "Recovery email task - step by step", "hi": "Recovery email टास्क - स्टेप बाय स्टेप",
                  "bn": "Recovery email টাস্ক - ধাপে ধাপে"},
+    "sell": {"en": "How to sell a Gmail", "hi": "Gmail कैसे बेचें", "bn": "কীভাবে Gmail বিক্রি করবেন"},
 }
 SELL_VIDEO_LINK = None
 HOWTO_VIDEO_LINK = None
@@ -8962,6 +8963,18 @@ async def cb_balance(call: CallbackQuery, state: FSMContext):
             await call.message.answer(text, parse_mode=ParseMode.HTML, reply_markup=get_balance_inline_keyboard())
     await state.update_data(last_menu_msg_id=call.message.message_id)
 
+def sell_tutorial_button(kb) -> bool:
+    """Adds the Sell 'Tutorial Video' button: the in-bot video (language choice) once one is uploaded with
+    /tutorial, otherwise the old Sell video link. Returns True when a button was added."""
+    if tut_langs_for("sell"):
+        kb.button(text="Tutorial Video", icon_custom_emoji_id="5282843764451195532", callback_data="tut:pick:sell:0")
+        return True
+    if SELL_VIDEO_LINK:
+        kb.button(text="Tutorial Video", icon_custom_emoji_id="5282843764451195532", url=SELL_VIDEO_LINK)
+        return True
+    return False
+
+
 @dp.callback_query(F.data == "menu_sell_gmail")
 async def cb_sell_gmail(call: CallbackQuery, state: FSMContext):
     """Entry point for Sell Gmail - now a chooser between Single Sell and Bulk Sell."""
@@ -8983,8 +8996,7 @@ async def cb_sell_gmail(call: CallbackQuery, state: FSMContext):
     sell_kb = InlineKeyboardBuilder()
     sell_kb.button(text="Single Sell", icon_custom_emoji_id="5377548235709619284", callback_data="sell_mode_single", style="primary")
     sell_kb.button(text="Bulk Sell", icon_custom_emoji_id="5472027899789843495", callback_data="sell_mode_bulk", style="success")
-    if SELL_VIDEO_LINK:
-        sell_kb.button(text="Tutorial Video", icon_custom_emoji_id="5282843764451195532", url=SELL_VIDEO_LINK)
+    if sell_tutorial_button(sell_kb):
         sell_kb.button(text="Back", icon_custom_emoji_id="5875082500023258804", callback_data="menu_back")
         sell_kb.adjust(2, 1, 1)
     else:
@@ -9015,8 +9027,7 @@ async def cb_sell_mode_single(call: CallbackQuery, state: FSMContext):
         + f'🤑 <b>Step 1/{flow_total_steps()}:</b> Please send the Gmail <b>Username</b> (e.g., <code>example@gmail.com</code>):'
     )
     sell_kb = InlineKeyboardBuilder()
-    if SELL_VIDEO_LINK:
-        sell_kb.button(text="Tutorial Video", icon_custom_emoji_id="5282843764451195532", url=SELL_VIDEO_LINK)
+    sell_tutorial_button(sell_kb)
     sell_kb.button(text="Back", icon_custom_emoji_id="5875082500023258804", callback_data="menu_sell_gmail")
     sell_kb.adjust(1)
     sell_markup = sell_kb.as_markup()
@@ -9058,8 +9069,7 @@ async def cb_sell_mode_bulk(call: CallbackQuery, state: FSMContext):
         f'✍️ <b>Send your list now:</b>'
     )
     bulk_kb = InlineKeyboardBuilder()
-    if SELL_VIDEO_LINK:
-        bulk_kb.button(text="Tutorial Video", icon_custom_emoji_id="5282843764451195532", url=SELL_VIDEO_LINK)
+    sell_tutorial_button(bulk_kb)
     bulk_kb.button(text="Back", icon_custom_emoji_id="5875082500023258804", callback_data="menu_sell_gmail")
     bulk_kb.adjust(1)
     bulk_markup = bulk_kb.as_markup()
@@ -26258,13 +26268,13 @@ def tut_admin_kb():
         for l in TUT_LANGS:
             kb.button(text=f"{'✅' if TUTORIAL_VIDEOS.get((k, l)) else '➕'} {k.capitalize()} · {l.upper()}",
                       callback_data=f"tutadm:up:{k}:{l}", style="success" if TUTORIAL_VIDEOS.get((k, l)) else "primary")
-    kb.adjust(3, 3, 3)
+    kb.adjust(3)
     return kb.as_markup()
 
 
 @dp.message(Command("tutorial"), StateFilter("*"))
 async def admin_tutorial_cmd(message: Message, state: FSMContext):
-    """/tutorial -> upload the 9 tutorial videos (3 kinds x English / Hindi / Bangla)."""
+    """/tutorial -> upload the tutorial videos (create / 2FA / recovery / sell x English / Hindi / Bangla)."""
     if message.from_user.id != ADMIN_ID:
         return
     await state.clear()
