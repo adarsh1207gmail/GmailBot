@@ -25903,9 +25903,9 @@ async def send_recovery_new_code_hint(chat_id: int):
     'Verify your recovery email' window with 'Send a new code' marked. The old hint photo is deleted first."""
     await clear_recovery_new_code_hint(chat_id)
     caption = (
-        f'{E_WARN} <b>Google did not send the code mail.</b>\n\n'
-        '1️⃣ On Google\'s <b>Verify your recovery email</b> window, tap <b>Send a new code</b> (marked in red)\n'
-        '2️⃣ You do <b>not</b> need to type the code - just come back here and tap <b>Done</b> again'
+        f'{E_WARN} <b>Send a new code</b>\n\n'
+        '1️⃣ Tap <b>Send a new code</b> (marked in red)\n'
+        '2️⃣ Come back here and tap <b>Done</b> again'
     )
     for photo in ([_REC_NEW_CODE_FILE_ID["id"]] if _REC_NEW_CODE_FILE_ID["id"] else []) + ["file"]:
         try:
@@ -26138,11 +26138,11 @@ async def cb_recovery_task_done(call: CallbackQuery, state: FSMContext):
 
     if not found:
         if api_errors >= REC_VERIFY_STEPS:
-            header = f"{E_WARN} <b>Could not check the inbox right now.</b> Please wait a minute and tap <b>Done</b> again."
+            header = f"{E_WARN} <b>Could not check right now.</b> Please wait a minute and tap <b>Done</b> again."
             help_needed = False
         else:
-            header = (f"{E_NO} <b>Verification failed.</b> We did not receive Google's recovery-email mail for this Gmail.\n"
-                      f"Add the recovery email <b>properly</b> (exactly as shown below), then tap <b>Done</b> again.")
+            header = (f"{E_NO} <b>Verification failed.</b>\n"
+                      f"Tap <b>Send a new code</b> on the recovery email page, then tap <b>Done</b> again.")
             help_needed = True
         text, kb = await _recovery_card_payload(user_id, fresh, header)
         await _flow_edit(chat_id, msg_id, text, kb)
