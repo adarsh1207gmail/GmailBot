@@ -275,6 +275,15 @@ SMTPDEV_TOKEN = os.getenv("SMTPDEV_TOKEN") or ""      # set SMTPDEV_TOKEN in the
 SMTPDEV_BASE = "https://api.smtp.dev"
 RECOVERY_DOMAIN = "nexabet.online"
 RECOVERY_POOL_SIZE = 50           # smtp.dev allows 50 accounts -> exactly this many mailboxes exist and are REUSED in a 1/1 queue
+# OWN DOMAIN (unlimited): Cloudflare Email Routing catch-all -> Worker (cloudflare/mail-worker.js) -> D1. Set all three in
+# the environment to switch: every task then gets its OWN new address @CFMAIL_DOMAIN (nothing to create, no limit).
+CFMAIL_URL = (os.getenv("CFMAIL_URL") or "").strip().rstrip("/")
+CFMAIL_TOKEN = (os.getenv("CFMAIL_TOKEN") or "").strip()
+CFMAIL_DOMAIN = (os.getenv("CFMAIL_DOMAIN") or "").strip().lower().lstrip("@")
+CFMAIL_ON = bool(CFMAIL_URL and CFMAIL_TOKEN and CFMAIL_DOMAIN)
+CFMAIL_STOCK = 200                # ready addresses kept in the database (they are just names - free and unlimited)
+if CFMAIL_ON:
+    RECOVERY_DOMAIN = CFMAIL_DOMAIN
 
 # GLOBAL DYNAMIC RATES & DEFAULTS
 DEFAULT_TASK_RATE = 0.52          # USD
@@ -2544,6 +2553,73 @@ async def _rec_inbox_id(account_id: str):
         await asyncio.sleep(0.6)
     return None
 
+def _rec_is_cf(rec: dict) -> bool:
+    """This mailbox lives on the own catch-all domain (read through the Cloudflare Worker)."""
+    return CFMAIL_ON and str((rec or {}).get("address") or "").strip().lower().endswith("@" + CFMAIL_DOMAIN)
+
+async def _cf_req(path: str, params=None, timeout: float = 20.0):
+    """Cloudflare mail Worker -> (http_status, json_or_None). Never raises; status 0 = network problem."""
+    session = HTTP_SESSION if HTTP_SESSION and not HTTP_SESSION.closed else None
+    own = session is None
+    if own:
+        session = aiohttp.ClientSession()
+    try:
+        async with session.get(CFMAIL_URL + path, params=params, timeout=aiohttp.ClientTimeout(total=timeout),
+                               headers={"Authorization": f"Bearer {CFMAIL_TOKEN}", "Accept": "application/json"}) as r:
+            try:
+                data = await r.json(content_type=None)
+            except Exception:
+                data = None
+            return r.status, data
+    except Exception as e:
+        print(f"[cfmail] GET {path} failed: {type(e).__name__}: {e}")
+        return 0, None
+    finally:
+        if own:
+            await session.close()
+
+def _cf_decode_header(v) -> str:
+    try:
+        import email.header
+        return str(email.header.make_header(email.header.decode_header(str(v or ""))))
+    except Exception:
+        return str(v or "")
+
+def _cf_mail_text(raw: str) -> str:
+    """Plain text of a raw MIME mail (text/plain preferred, else the HTML part without tags)."""
+    try:
+        import email
+        import email.policy
+        msg = email.message_from_string(raw or "", policy=email.policy.default)
+        part = msg.get_body(preferencelist=("plain",))
+        if part is not None:
+            return str(part.get_content() or "")
+        part = msg.get_body(preferencelist=("html",))
+        if part is not None:
+            return _rec_strip_html(str(part.get_content() or ""))
+    except Exception as e:
+        print(f"[cfmail] parse error: {e}")
+    return _rec_strip_html(raw or "")
+
+async def cfmail_refill() -> int:
+    """Own domain: keeps CFMAIL_STOCK ready (free) addresses in the database. No API call - the catch-all accepts any name."""
+    async with db_pool.acquire() as conn:
+        free = int(await conn.fetchval("SELECT COUNT(*) FROM recovery_emails WHERE status='free' AND address LIKE $1",
+                                       "%@" + CFMAIL_DOMAIN) or 0)
+        added = 0
+        for _ in range(max(0, CFMAIL_STOCK - free) * 3):
+            if added >= CFMAIL_STOCK - free:
+                break
+            address = f"{_rec_random_local()}{secrets.randbelow(10)}@{CFMAIL_DOMAIN}"
+            got = await conn.fetchval(
+                "INSERT INTO recovery_emails (address, password, account_id, mailbox_id, status) VALUES ($1, NULL, 'cf', 'cf', 'free') "
+                "ON CONFLICT (address) DO NOTHING RETURNING id", address)
+            if got:
+                added += 1
+    if added:
+        print(f"[recovery] own domain @{CFMAIL_DOMAIN}: +{added} ready addresses")
+    return added
+
 async def recovery_create_one() -> bool:
     """Creates ONE new mailbox on smtp.dev and stores it as 'free'. True = created."""
     for _ in range(6):
@@ -2614,6 +2690,9 @@ async def recovery_refill(force: bool = False) -> int:
         _REC_REFILL_LOCK = asyncio.Lock()
     if _REC_REFILL_LOCK.locked():
         return 0
+    if CFMAIL_ON:
+        async with _REC_REFILL_LOCK:
+            return await cfmail_refill()
     async with _REC_REFILL_LOCK:
         total = await recovery_total_count()
         if total >= RECOVERY_POOL_SIZE:
@@ -2663,6 +2742,24 @@ async def recovery_stock_worker():
 async def recovery_assign(conn, task_id: int, user_id: int, gmail: str):
     """Atomically gives the FRONT mailbox of the queue to a task (1/1: it is busy until the task is submitted or dropped).
     Returns the row (id, address) or None when every mailbox is busy."""
+    if CFMAIL_ON:
+        row = await conn.fetchrow(
+            "UPDATE recovery_emails SET status='assigned', task_id=$1, user_id=$2, gmail=$3, assigned_at=$4 "
+            "WHERE id = (SELECT id FROM recovery_emails WHERE status='free' AND address LIKE $5 "
+            "ORDER BY queue_at ASC, id ASC LIMIT 1 FOR UPDATE SKIP LOCKED) "
+            "RETURNING id, address", task_id, user_id, gmail, datetime.utcnow(), "%@" + CFMAIL_DOMAIN)
+        if row:
+            return row
+        # stock ran out for a moment: make a fresh address right here (the catch-all accepts any name)
+        for _ in range(5):
+            address = f"{_rec_random_local()}{secrets.randbelow(10)}@{CFMAIL_DOMAIN}"
+            row = await conn.fetchrow(
+                "INSERT INTO recovery_emails (address, password, account_id, mailbox_id, status, task_id, user_id, gmail, assigned_at) "
+                "VALUES ($1, NULL, 'cf', 'cf', 'assigned', $2, $3, $4, $5) ON CONFLICT (address) DO NOTHING RETURNING id, address",
+                address, task_id, user_id, gmail, datetime.utcnow())
+            if row:
+                return row
+        return None
     return await conn.fetchrow(
         "UPDATE recovery_emails SET status='assigned', task_id=$1, user_id=$2, gmail=$3, assigned_at=$4 "
         "WHERE id = (SELECT id FROM recovery_emails WHERE status='free' ORDER BY queue_at ASC, id ASC LIMIT 1 FOR UPDATE SKIP LOCKED) "
@@ -2681,8 +2778,10 @@ async def rec_release_task(conn, task_id) -> None:
 async def rec_mark_submitted(conn, rec_id) -> None:
     """The task was SUBMITTED with this mailbox: it counts as used once and goes to the END of the queue (free for the next task)."""
     await conn.execute(
-        "UPDATE recovery_emails SET status='free', uses=COALESCE(uses, 0) + 1, queue_at=$2, used_at=$2, "
-        "task_id=NULL, user_id=NULL, gmail=NULL, assigned_at=NULL WHERE id=$1", rec_id, datetime.utcnow())
+        "UPDATE recovery_emails SET status = CASE WHEN $3 <> '' AND address LIKE $3 THEN 'retired' ELSE 'free' END, "
+        "uses=COALESCE(uses, 0) + 1, queue_at=$2, used_at=$2, "
+        "task_id=NULL, user_id=NULL, gmail=NULL, assigned_at=NULL WHERE id=$1",
+        rec_id, datetime.utcnow(), ("%@" + CFMAIL_DOMAIN) if CFMAIL_ON else "")
 
 async def recovery_for_task(task_id: int):
     async with db_pool.acquire() as conn:
@@ -2698,6 +2797,8 @@ async def recovery_get(rec_id) -> Optional[dict]:
     return dict(r) if r else None
 
 async def _rec_ensure_mailbox(rec: dict):
+    if _rec_is_cf(rec):
+        return "cf"
     if rec.get("mailbox_id"):
         return rec["mailbox_id"]
     mbx = await _rec_inbox_id(rec["account_id"])
@@ -2713,6 +2814,20 @@ async def _rec_ensure_mailbox(rec: dict):
 async def rec_inbox_messages(rec: dict, pages: int = 2, stop_before=None):
     """Newest messages of the recovery inbox (list of dicts), or None when the inbox could not be read.
     stop_before (datetime): stop paging once a page ends with messages older than that."""
+    if _rec_is_cf(rec):
+        since_ms = int((stop_before - datetime(1970, 1, 1)).total_seconds() * 1000) if stop_before else 0
+        st, data = await _cf_req("/messages", params={"to": str(rec["address"]).strip().lower(),
+                                                      "since": str(max(0, since_ms)), "limit": str(min(300, 30 * pages))})
+        if st != 200 or not isinstance(data, dict):
+            return None
+        out = []
+        for m in data.get("messages") or []:
+            frm = _cf_decode_header(m.get("mail_from"))
+            mt = re.search(r"<([^>]+)>", frm)
+            when = datetime.utcfromtimestamp(int(m.get("received_at") or 0) / 1000).isoformat()
+            out.append({"id": m.get("id"), "from": {"address": (mt.group(1) if mt else frm).strip().lower()},
+                        "subject": _cf_decode_header(m.get("subject")), "intro": "", "date": when, "createdAt": when})
+        return out
     mbx = await _rec_ensure_mailbox(rec)
     if not mbx:
         return None
@@ -2738,9 +2853,18 @@ def _rec_strip_html(h: str) -> str:
 
 async def rec_message_text(rec: dict, msg: dict):
     """Full text of one message (cached). None when it could not be fetched."""
-    key = (rec["account_id"], str(msg.get("id")))
+    key = ("cf" if _rec_is_cf(rec) else rec["account_id"], str(msg.get("id")))
     if key in _REC_MSG_CACHE:
         return _REC_MSG_CACHE[key]
+    if _rec_is_cf(rec):
+        st, data = await _cf_req("/message", params={"id": str(msg.get("id"))})
+        if st != 200 or not isinstance(data, dict):
+            return None
+        text = f"{_cf_decode_header(data.get('subject'))}\n{_cf_mail_text(str(data.get('raw') or ''))}"
+        if len(_REC_MSG_CACHE) > 4000:
+            _REC_MSG_CACHE.clear()
+        _REC_MSG_CACHE[key] = text
+        return text
     mbx = await _rec_ensure_mailbox(rec)
     st, data = await _smtp_req("GET", f"/accounts/{rec['account_id']}/mailboxes/{mbx}/messages/{msg.get('id')}")
     if st != 200 or not isinstance(data, dict):
@@ -26803,8 +26927,11 @@ async def admin_recstock_cmd(message: Message, command: CommandObject):
     await message.answer(
         f'{tg(RECOVERY_ICON, "📬")} <b>Recovery Email Pool</b> <code>@{RECOVERY_DOMAIN}</code>\n'
         '━━━━━━━━━━━━━━━━━━\n'
-        f'📦 <b>Mailboxes:</b> <code>{total}</code> / <code>{RECOVERY_POOL_SIZE}</code> <i>(smtp.dev limit - reused 1/1)</i>\n'
-        f'🟢 <b>Free (in queue):</b> <code>{c.get("free", 0)}</code>\n'
+        + (f'🌐 <b>Own domain (catch-all):</b> unlimited - every task gets its own new address\n'
+           f'✅ <b>Used (one Gmail each):</b> <code>{c.get("retired", 0)}</code>\n'
+           if CFMAIL_ON else
+           f'📦 <b>Mailboxes:</b> <code>{total}</code> / <code>{RECOVERY_POOL_SIZE}</code> <i>(smtp.dev limit - reused 1/1)</i>\n')
+        + f'🟢 <b>Free (ready):</b> <code>{c.get("free", 0)}</code>\n'
         f'🟡 <b>Assigned (task running):</b> <code>{c.get("assigned", 0)}</code>\n'
         f'🔁 <b>Submitted tasks so far:</b> <code>{uses}</code> <i>(per mailbox: {int(mx["lo"])}-{int(mx["hi"])})</i>\n'
         + (f'⏭ <b>Next in queue:</b> <code>{_esc(nxt)}</code>\n' if nxt else '')
