@@ -45,6 +45,7 @@ from aiogram.types import (
     InputMediaPhoto,
     InputMediaVideo,
     BufferedInputFile,
+    FSInputFile,
     LinkPreviewOptions,
     Update,
     MessageEntity,
@@ -2764,9 +2765,11 @@ async def recovery_check_verify(rec: dict, gmail: str):
 
 _RX_ALERT_PASS = re.compile(r"your password was changed|password for your google account[^.]{0,120}was changed", re.I)
 _RX_ALERT_RECOV = re.compile(r"recovery email[^.\n]{0,80}was (?:changed|removed|deleted)", re.I)
+_RX_ALERT_AUTH = re.compile(r"authenticator app (?:was )?added", re.I)   # "Authenticator app added as sign-in step"
 
 async def recovery_scan_alerts(rec: dict, gmail: str, since=None):
-    """Auto-release check: did Google tell this recovery inbox that the Gmail's password / recovery email was changed?
+    """Auto-release check: did Google tell this recovery inbox that the Gmail's password / recovery email was changed,
+    or that an Authenticator app (2FA) was added?
     -> (reason | None, ok). ok=False means the inbox could not be read (nothing is proven either way)."""
     msgs = await rec_inbox_messages(rec, pages=10, stop_before=since)      # the inbox is shared by many Gmails
     if msgs is None:
@@ -2792,11 +2795,14 @@ async def recovery_scan_alerts(rec: dict, gmail: str, since=None):
             return AUTO_REJECT_REASON_CREDENTIALS, True
         if _RX_ALERT_RECOV.search(text):
             return AUTO_REJECT_REASON_RECOVERY, True
+        if _RX_ALERT_AUTH.search(text):
+            return AUTO_REJECT_REASON_AUTHENTICATOR, True     # a recovery task must not get 2FA before its release
     return None, ok
 
 async def holder_precheck_recovery(r) -> tuple:
     """Auto-release re-check of a RECOVERY-TASK hold. -> (errors, unverified)
-       Gmail gone -> 'Unavailable' | password / recovery-email change alert in the recovery inbox -> reject | else release."""
+       Gmail gone -> 'Unavailable' | password / recovery-email change or "Authenticator app added" alert in the
+       recovery inbox (from submission until the release) -> reject | else release."""
     email = normalize_gmail(r['email'])
     gstate = await holder_gmail_exists_state(email, [])
     if gstate is False:
@@ -11695,6 +11701,7 @@ async def holder_app_password_state(email: str, app_password: str, why: list = N
 AUTO_REJECT_REASON_UNAVAILABLE = "Unavailable"
 AUTO_REJECT_REASON_CREDENTIALS = "Credentials are changed"
 AUTO_REJECT_REASON_RECOVERY = "Recovery email is changed"
+AUTO_REJECT_REASON_AUTHENTICATOR = "2FA (Authenticator) is added"
 
 async def holder_precheck_detailed(email: str, app_password: str):
     """Re-validates a Holder item.
@@ -25879,6 +25886,43 @@ async def _show_recovery_card(msg: Message, user_id: int, row, header: str = Non
     except Exception:
         pass
 
+REC_NEW_CODE_IMG = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets", "rec_send_new_code.png")
+_REC_NEW_CODE_FILE_ID = {"id": None}     # Telegram file_id after the first upload (no re-upload every time)
+_REC_NEW_CODE_MSG = {}                   # {chat_id: message_id} - only one hint photo in a chat at a time
+
+async def clear_recovery_new_code_hint(chat_id: int):
+    mid = _REC_NEW_CODE_MSG.pop(chat_id, None)
+    if mid:
+        try:
+            await bot.delete_message(chat_id, mid)
+        except Exception:
+            pass
+
+async def send_recovery_new_code_hint(chat_id: int):
+    """Recovery verification failed (Google's code mail did not reach the mailbox): screenshot of Google's
+    'Verify your recovery email' window with 'Send a new code' marked. The old hint photo is deleted first."""
+    await clear_recovery_new_code_hint(chat_id)
+    caption = (
+        f'{E_WARN} <b>Google did not send the code mail.</b>\n\n'
+        '1️⃣ On Google\'s <b>Verify your recovery email</b> window, tap <b>Send a new code</b> (marked in red)\n'
+        '2️⃣ You do <b>not</b> need to type the code - just come back here and tap <b>Done</b> again'
+    )
+    for photo in ([_REC_NEW_CODE_FILE_ID["id"]] if _REC_NEW_CODE_FILE_ID["id"] else []) + ["file"]:
+        try:
+            if photo == "file":
+                if not os.path.exists(REC_NEW_CODE_IMG):
+                    break
+                photo = FSInputFile(REC_NEW_CODE_IMG)
+            m = await bot.send_photo(chat_id, photo=photo, caption=caption, parse_mode=ParseMode.HTML)
+            if m.photo:
+                _REC_NEW_CODE_FILE_ID["id"] = m.photo[-1].file_id
+            _REC_NEW_CODE_MSG[chat_id] = m.message_id
+            return
+        except Exception as e:
+            print(f"[recovery] new-code hint photo failed: {e}")
+            _REC_NEW_CODE_FILE_ID["id"] = None
+    await send_recovery_help(chat_id)        # image missing / Telegram refused it -> the text help
+
 async def send_recovery_help(chat_id: int):
     """The image / text the admin set with /set recoveryhelp (a short default text when nothing is set)."""
     if RECOVERY_HELP_TEXT or RECOVERY_HELP_MEDIA:
@@ -26103,10 +26147,11 @@ async def cb_recovery_task_done(call: CallbackQuery, state: FSMContext):
         text, kb = await _recovery_card_payload(user_id, fresh, header)
         await _flow_edit(chat_id, msg_id, text, kb)
         if help_needed:
-            await send_recovery_help(chat_id)
+            await send_recovery_new_code_hint(chat_id)
         return
 
     # ---- validated: submit the task (same result message as the 2FA tasks) ----
+    await clear_recovery_new_code_hint(chat_id)
     if user_id in ACTIVE_SUBMISSIONS:
         return
     ACTIVE_SUBMISSIONS.add(user_id)
