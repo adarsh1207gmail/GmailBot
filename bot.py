@@ -327,6 +327,8 @@ TUT_CAPTION = {
 }
 SELL_VIDEO_LINK = None
 HOWTO_VIDEO_LINK = None
+START_MSG_MEDIA = None     # "photo:<file_id>" / "animation:<file_id>" / "video:<file_id>" - the /start message media
+START_MSG_TEXT = None      # its text / caption as HTML (premium emojis + every formatting kept); {name} = first name
 LOGOUT_GUIDE_LINK = None   # 'How To Logout Gmail From Device' link (Videos panel); shown as a blue text-link in the submitted message
 
 # VALIDATOR CONFIGURATION
@@ -3374,6 +3376,7 @@ async def load_settings_and_cache():
     global TWOFA_TASK_STATUS, TWOFA_SELL_STATUS, HOLD_DAYS, SELL_MAX_AGE_DAYS
     global WITHDRAWAL_STATUS
     global TASK_VIDEO_LINK, SELL_VIDEO_LINK, HOWTO_VIDEO_LINK, LOGOUT_GUIDE_LINK
+    global START_MSG_MEDIA, START_MSG_TEXT
     global APP_PASS_NOT_FOUND_TEXT, APP_PASS_NOT_FOUND_MEDIA, TWOFA_NOT_VERIFIED_TEXT, TWOFA_NOT_VERIFIED_MEDIA
     global RECOVERY_EMAIL, RECOVERY_HOW_TEXT, RECOVERY_HOW_MEDIA, RECOVERY_EMAIL_ENABLED, UNIQUE_PASSWORD_CHECK, BULK_UNLIMITED
     global RECOVERY_TASK_RATE, RECOVERY_HELP_TEXT, RECOVERY_HELP_MEDIA
@@ -3517,6 +3520,9 @@ async def load_settings_and_cache():
 
         tv_link = await conn.fetchval("SELECT value FROM bot_settings WHERE key='video_task_link'")
         TASK_VIDEO_LINK = tv_link if tv_link else None
+
+        START_MSG_MEDIA = (await conn.fetchval("SELECT value FROM bot_settings WHERE key='start_msg_media'")) or None
+        START_MSG_TEXT = (await conn.fetchval("SELECT value FROM bot_settings WHERE key='start_msg_text'")) or None
 
         for _r in await conn.fetch("SELECT key, value FROM bot_settings WHERE key LIKE 'tutvid\\_%'"):
             _parts = _r['key'].split('_')          # tutvid_<kind>_<lang>
@@ -7755,6 +7761,50 @@ async def open_deep_link(action: str, message: Message, state: FSMContext) -> bo
 # START & GLOBAL CANCEL
 # ============================================
 
+async def send_start_message(chat_id: int, first_name: str = "") -> bool:
+    """Sends the admin's /start message (image / GIF / video + text with premium emojis and formatting).
+    Returns True when one was sent."""
+    if not (START_MSG_MEDIA or START_MSG_TEXT):
+        return False
+    text = (START_MSG_TEXT or "").replace("{name}", _esc(first_name or "there"))
+    kind, _, fid = (START_MSG_MEDIA or "").partition(":")
+    try:
+        if fid:
+            cap = text if len(text) <= 1024 else None
+            send = {"photo": bot.send_photo, "animation": bot.send_animation, "video": bot.send_video}.get(kind, bot.send_photo)
+            await send(chat_id, fid, caption=cap or None, parse_mode=ParseMode.HTML)
+            if text and cap is None:
+                await bot.send_message(chat_id, text, parse_mode=ParseMode.HTML, disable_web_page_preview=True)
+        elif text:
+            await bot.send_message(chat_id, text, parse_mode=ParseMode.HTML, disable_web_page_preview=True)
+        return True
+    except TelegramForbiddenError:
+        return False
+    except Exception as e:
+        print(f"[start message] {e}")
+        return False
+
+
+@dp.message(Command("home"), StateFilter("*"))
+async def cmd_home(message: Message, state: FSMContext):
+    """/home - just the normal main menu (no start message)."""
+    try:
+        await park_task_flow(message.from_user.id, message.chat.id, state)
+        data = await state.get_data()
+        last_msg_id = data.get("last_menu_msg_id")
+        if last_msg_id and not await _is_active_task_message(message.from_user.id, last_msg_id):
+            try:
+                await bot.delete_message(chat_id=message.chat.id, message_id=last_msg_id)
+            except Exception:
+                pass
+        await state.clear()
+        await ensure_user(message.from_user.id, None)
+        sent_msg = await message.answer(build_menu_text(), parse_mode=ParseMode.HTML, reply_markup=get_main_menu_keyboard())
+        await state.update_data(last_menu_msg_id=sent_msg.message_id)
+    except Exception as e:
+        print(f"Error in /home: {e}")
+
+
 @dp.message(CommandStart())
 async def start(message: Message, state: FSMContext, command: CommandObject = None):
     try:
@@ -7790,11 +7840,15 @@ async def start(message: Message, state: FSMContext, command: CommandObject = No
         text = build_welcome_text(is_new_user, message.from_user.first_name)
 
         if deep_action:
+            # a direct link (?start=sell, task, gift ...) opens its page straight away - no start message
             if is_new_user:
                 # Greet new users first (no keyboard - the requested page opens right below)
                 await message.answer(text, parse_mode=ParseMode.HTML)
             if await open_deep_link(deep_action, message, state):
                 return
+        elif await send_start_message(message.chat.id, message.from_user.first_name):
+            # plain /start or a referral link: the admin's start message, then the normal menu
+            text = build_menu_text()
 
         sent_msg = await message.answer(text, parse_mode=ParseMode.HTML, reply_markup=get_main_menu_keyboard())
         await state.update_data(last_menu_msg_id=sent_msg.message_id)
@@ -15792,6 +15846,7 @@ except ImportError:  # pragma: no cover
     InputProfilePhotoStatic = None
 
 class BotSettingsState(StatesGroup):
+    startmsg = State()
     name = State()
     about = State()
     description = State()
@@ -15875,6 +15930,7 @@ async def bs_panel() -> Tuple[str, InlineKeyboardMarkup]:
         f"🆔 <b>Bot ID:</b> {bot_id}\n\n"
         f"📝 <b>Bio (About):</b>\n{_esc(bs_trim(about, 120)) if about else none}\n\n"
         f"✍️ <b>Description:</b>\n{_esc(bs_trim(desc, 220)) if desc else none}\n\n"
+        f"🖼 <b>Start Message:</b> {('Set (' + (START_MSG_MEDIA or 'text').split(':')[0] + ')') if (START_MSG_MEDIA or START_MSG_TEXT) else none}\n"
         f"📋 <b>Commands:</b> "
         f"{(' '.join('/' + _esc(c) for c in cmd_list[:8]) + (' …' if len(cmd_list) > 8 else '')) if cmd_list else none}\n"
         "━━━━━━━━━━━━━━━━━━\n"
@@ -15883,7 +15939,8 @@ async def bs_panel() -> Tuple[str, InlineKeyboardMarkup]:
     kb = gkb(
         [bbtn("🏷", "Change Name", "bs_edit:name", "primary"), bbtn("📝", "Change Bio", "bs_edit:about", "primary")],
         [bbtn("✍️", "Description", "bs_edit:description", "primary"), bbtn("👁", "Profile Photo", "bs_edit:photo", "primary")],
-        [bbtn("📋", "Commands", "bs_edit:commands", "primary"), bbtn("🔄", "Refresh", "bs_home", "primary")],
+        [bbtn("📋", "Commands", "bs_edit:commands", "primary"), bbtn("🖼", "Start Message", "bs_startmsg", "primary")],
+        [bbtn("🔄", "Refresh", "bs_home", "primary")],
         [gback("back_admin_menu")],
     )
     return text, kb
@@ -16113,6 +16170,77 @@ async def bs_photo_input(message: Message, state: FSMContext):
 @dp.message(_ADMIN, StateFilter(BotSettingsState.photo), F.text, ~F.text.startswith("/"), ~F.text.in_(MENU_BUTTONS))
 async def bs_photo_wrong_input(message: Message, state: FSMContext):
     await message.answer("❌ Please send a <b>photo</b>.", parse_mode=ParseMode.HTML, reply_markup=bs_prompt_kb("photo"))
+
+
+# ---------- Start Message (sent on /start before the menu; not on direct links like ?start=sell) ----------
+def bs_startmsg_kb():
+    return gkb(
+        [bbtn("👁", "Preview", "bs_startmsg_view", "primary"), bbtn("🗑", "Remove", "bs_startmsg_clear", "danger")],
+        [bbtn("❌", "Cancel", "bs_home", "danger")],
+    )
+
+
+@dp.callback_query(_ADMIN, F.data == "bs_startmsg")
+async def cb_bs_startmsg(call: CallbackQuery, state: FSMContext):
+    await call.answer()
+    await state.set_state(BotSettingsState.startmsg)
+    cur = ("Set (" + (START_MSG_MEDIA or "text").split(":")[0] + ")") if (START_MSG_MEDIA or START_MSG_TEXT) else "<i>Not set</i>"
+    await call.message.answer(
+        "🖼 <b>Start Message</b>\n━━━━━━━━━━━━━━━━━━\n"
+        f"<b>Current:</b> {cur}\n\n"
+        "Send the new start message: an <b>image with a caption</b> (or a GIF / video with a caption, or just text).\n\n"
+        "• Premium emojis and all formatting (bold, italic, underline, strike, spoiler, quote, links, code) are kept.\n"
+        "• <code>{name}</code> is replaced by the user's first name.\n"
+        "• Users get it on <b>/start</b> (and referral links) before the menu. Direct links like "
+        "<code>?start=sell</code> and <b>/home</b> skip it.",
+        parse_mode=ParseMode.HTML, reply_markup=bs_startmsg_kb())
+
+
+@dp.message(_ADMIN, StateFilter(BotSettingsState.startmsg),
+            F.photo | F.animation | F.video | (F.text & ~F.text.startswith("/") & ~F.text.in_(MENU_BUTTONS)))
+async def bs_startmsg_input(message: Message, state: FSMContext):
+    global START_MSG_MEDIA, START_MSG_TEXT
+    if message.photo:
+        media = "photo:" + message.photo[-1].file_id
+    elif message.animation:
+        media = "animation:" + message.animation.file_id
+    elif message.video:
+        media = "video:" + message.video.file_id
+    else:
+        media = ""
+    text = message.html_text or ""          # keeps premium emojis + every formatting entity as HTML
+    if not media and not text.strip():
+        await message.answer("❌ Send an image with a caption, or a text.", reply_markup=bs_startmsg_kb())
+        return
+    async with db_pool.acquire() as conn:
+        for k, v in (("start_msg_media", media), ("start_msg_text", text)):
+            await conn.execute("INSERT INTO bot_settings (key, value) VALUES ($1, $2) "
+                               "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value", k, v)
+    START_MSG_MEDIA, START_MSG_TEXT = (media or None), (text or None)
+    await state.clear()
+    await message.answer("👁 <b>Preview</b> - this is what users get on /start:", parse_mode=ParseMode.HTML)
+    if not await send_start_message(message.chat.id, message.from_user.first_name):
+        await message.answer("⚠️ Saved, but the preview could not be sent - check the text formatting.")
+    await bs_done(message, state, "Start message saved")
+
+
+@dp.callback_query(_ADMIN, F.data == "bs_startmsg_view")
+async def cb_bs_startmsg_view(call: CallbackQuery, state: FSMContext):
+    if not (START_MSG_MEDIA or START_MSG_TEXT):
+        await call.answer("No start message is set.", show_alert=True)
+        return
+    await call.answer()
+    await send_start_message(call.message.chat.id, call.from_user.first_name)
+
+
+@dp.callback_query(_ADMIN, F.data == "bs_startmsg_clear")
+async def cb_bs_startmsg_clear(call: CallbackQuery, state: FSMContext):
+    global START_MSG_MEDIA, START_MSG_TEXT
+    await call.answer()
+    async with db_pool.acquire() as conn:
+        await conn.execute("DELETE FROM bot_settings WHERE key IN ('start_msg_media', 'start_msg_text')")
+    START_MSG_MEDIA = START_MSG_TEXT = None
+    await bs_done(call.message, state, "Start message removed - /start shows only the menu")
 
 
 # ============================================
