@@ -11,6 +11,7 @@ import string
 import hashlib
 import statistics as _statistics
 import hmac
+from types import SimpleNamespace
 import base64
 import struct
 import io
@@ -5408,11 +5409,16 @@ def get_balance_inline_keyboard(*_args, **_kwargs):
     """Balance screen: Withdraw (hidden while withdrawals are OFF) + Back (payment details are never saved)."""
     kb = InlineKeyboardBuilder()
     if WITHDRAWAL_STATUS:
-        kb.button(
-            text="Withdraw", icon_custom_emoji_id="5444856076954520455",
-            callback_data="choose_withdraw_method",
-            style="success"
-        )
+        if MINIAPP_ON and CURRENT_PARTNER.get() is None:
+            from aiogram.types import WebAppInfo
+            kb.button(text="Withdraw", icon_custom_emoji_id="5444856076954520455",
+                      web_app=WebAppInfo(url=MINIAPP_URL + "/"), style="success")
+        else:
+            kb.button(
+                text="Withdraw", icon_custom_emoji_id="5444856076954520455",
+                callback_data="choose_withdraw_method",
+                style="success"
+            )
     kb.button(
         text="Back", icon_custom_emoji_id="5875082500023258804",
         callback_data="menu_back"
@@ -23468,6 +23474,258 @@ async def choose_withdraw_method_handler(call: CallbackQuery):
         print(f"Error choosing withdraw method: {e}")
 
 # ============================================
+# WITHDRAW MINI APP  (Telegram Web App opened by the balance screen's Withdraw button)
+#   The page lives on Cloudflare (cloudflare/app-worker.js). This VPS is behind NAT, so the bot keeps ONE outgoing
+#   WebSocket to that Worker; the page's requests arrive over it. Every request carries Telegram's signed initData,
+#   which is checked here with the bot token. A withdrawal runs the SAME code as the chat flow
+#   (process_withdraw_request / perform_ultra_withdraw), so fees, limits, admin alerts and the payout channel stay identical.
+#   Env: MINIAPP_URL (https://...workers.dev) + MINIAPP_TOKEN (the Worker's RELAY_TOKEN secret).
+# ============================================
+MINIAPP_URL = (os.getenv("MINIAPP_URL") or "").strip().rstrip("/")
+MINIAPP_TOKEN = (os.getenv("MINIAPP_TOKEN") or "").strip()
+MINIAPP_ON = bool(MINIAPP_URL and MINIAPP_TOKEN)
+_MA_BUSY = set()            # user ids with a withdrawal being submitted from the Mini App
+_MA_STATE = {"connected": False}
+
+_MA_SPECS = {
+    "upi": {"label": "UPI", "input": {"label": "UPI ID", "placeholder": "username@upi", "mode": "email",
+            "hint": "Example: 9876543210@paytm", "pattern": r"^[A-Za-z0-9._\-]{2,64}@[A-Za-z0-9]{2,32}$",
+            "error": "That is not a valid UPI ID"}},
+    "usdt": {"label": "USDT", "input": {"label": "USDT BEP-20 address", "placeholder": "0x…", "mono": True,
+             "hint": "Starts with 0x · 42 characters · BNB Smart Chain only", "pattern": r"^0x[a-fA-F0-9]{40}$",
+             "error": "Not a valid BEP-20 address"}},
+    "ltc": {"label": "Litecoin", "input": {"label": "Litecoin address", "placeholder": "ltc1… or L…", "mono": True,
+            "hint": "Crypto transfers can't be reversed", "pattern": LTC_ADDRESS_RE.pattern,
+            "error": "Not a valid Litecoin address"}},
+    "redeem": {"label": "Redeem Code", "note": "Your code will be in INR (₹) and is sent to you here in the bot once it's approved."},
+    "ultra": {"label": "Ultra Gateway", "input": {"label": "Ultra Gateway number", "placeholder": "Your Ultra number",
+              "hint": "No account yet? Register at ultra-pay.store", "pattern": r"^[A-Za-z0-9+@._\-]{5,40}$",
+              "error": "That doesn't look like an Ultra number"}},
+}
+
+
+def miniapp_check_init(init_data: str):
+    """Telegram WebApp initData -> the user dict when the signature (made with this bot's token) is valid, else None."""
+    from urllib.parse import parse_qsl
+    try:
+        pairs = dict(parse_qsl(init_data or "", keep_blank_values=True, strict_parsing=True))
+    except Exception:
+        return None
+    got = pairs.pop("hash", None)
+    if not got or not BOT_TOKEN:
+        return None
+    check = "\n".join(f"{k}={pairs[k]}" for k in sorted(pairs))
+    secret = hmac.new(b"WebAppData", BOT_TOKEN.encode(), hashlib.sha256).digest()
+    if not hmac.compare_digest(hmac.new(secret, check.encode(), hashlib.sha256).hexdigest(), got):
+        return None
+    try:
+        if time.time() - int(pairs.get("auth_date") or 0) > 86400:
+            return None
+        user = json.loads(pairs.get("user") or "{}")
+    except Exception:
+        return None
+    return user if isinstance(user, dict) and user.get("id") else None
+
+
+def _ma_plain(text) -> str:
+    t = re.sub(r"<[^>]+>", "", str(text or ""))
+    t = html.unescape(t).strip()
+    return re.sub(r"^[❌⚠️⛔\s]+", "", t).strip() or "Couldn't submit. Please try again."
+
+
+class _MiniAppMsg:
+    def __init__(self, owner, chat_id: int):
+        self._owner = owner
+        self.chat = SimpleNamespace(id=chat_id)
+        self.message_id = 0
+
+    async def edit_text(self, text, **kwargs):
+        return await self.answer(text, **kwargs)
+
+    async def answer(self, text, **kwargs):
+        self._owner.texts.append(text)
+        try:
+            return await bot.send_message(self.chat.id, text, **kwargs)
+        except Exception as e:
+            print(f"[miniapp] chat message failed: {e}")
+
+
+class _MiniAppCall:
+    """Stand-in for a CallbackQuery so the normal withdraw code runs unchanged for the Mini App:
+    popups are collected (they become the error shown in the app), a message edit is sent to the user's chat."""
+    def __init__(self, tg_user: dict):
+        uid = int(tg_user["id"])
+        first, last = str(tg_user.get("first_name") or ""), str(tg_user.get("last_name") or "")
+        self.from_user = SimpleNamespace(id=uid, username=tg_user.get("username") or None, first_name=first,
+                                         last_name=last or None, full_name=(first + " " + last).strip() or str(uid))
+        self.data = None
+        self.alerts = []
+        self.texts = []
+        self.message = _MiniAppMsg(self, uid)
+
+    async def answer(self, text=None, show_alert=False, **kwargs):
+        if text and show_alert:
+            self.alerts.append(text)
+        return True
+
+
+async def miniapp_state(uid: int, tg_user: dict) -> dict:
+    ud = await get_user_data(uid)
+    if not ud:
+        return {"ok": False, "error": "Open the bot and send /start first."}
+    bal = float(ud['balance'] or 0)
+    curr = (ud['currency'] or "USD")
+    async with db_pool.acquire() as conn:
+        pend = await conn.fetchrow("SELECT id, amount, method FROM withdrawals WHERE user_id=$1 AND status='pending' "
+                                   "ORDER BY id DESC LIMIT 1", uid)
+        hist = await conn.fetch("SELECT id, amount, method, status, created_at FROM withdrawals WHERE user_id=$1 "
+                                "ORDER BY id DESC LIMIT 6", uid)
+    methods = []
+    for key in ("upi", "usdt", "ltc", "redeem", "ultra"):
+        if key == "ultra" and not ULTRA_STATUS:
+            continue
+        spec = _MA_SPECS[key]
+        fee = withdraw_flow_fee(key)
+        payout = bal - fee
+        m = {"key": key, "label": spec["label"], "fee": format_currency(fee, curr), "fee_zero": fee <= 0,
+             "payout": format_currency(max(payout, 0), curr), "ok": payout > 0,
+             "reason": "" if payout > 0 else "Balance doesn't cover the fee"}
+        if spec.get("input"):
+            m["input"] = spec["input"]
+        else:
+            m["note"] = spec.get("note", "")
+        methods.append(m)
+    first = str(tg_user.get("first_name") or "")
+    return {"ok": True, "data": {
+        "user": {"name": first[:24]},
+        "balance": format_currency(bal, curr), "min": format_currency(MIN_WITHDRAWAL_AMT, curr),
+        "enough": bal >= MIN_WITHDRAWAL_AMT, "withdrawals_on": bool(WITHDRAWAL_STATUS),
+        "pending": ({"id": pend['id'], "amount": format_currency(float(pend['amount'] or 0), curr),
+                     "method": method_pretty_label(pend['method'])} if pend else None),
+        "methods": methods,
+        "history": [{"id": h['id'], "method": method_pretty_label(h['method']),
+                     "amount": format_currency(float(h['amount'] or 0), curr),
+                     "status": (h['status'] or "pending"),
+                     "date": h['created_at'].strftime("%d %b") if h['created_at'] else ""} for h in hist],
+    }}
+
+
+async def miniapp_withdraw(uid: int, tg_user: dict, body: dict) -> dict:
+    key = str((body or {}).get("method") or "")
+    if key not in _MA_SPECS:
+        return {"ok": False, "error": "Choose a withdrawal method."}
+    if not WITHDRAWAL_STATUS:
+        return {"ok": False, "error": "Withdrawals are currently off."}
+    if key == "ultra" and not ULTRA_STATUS:
+        return {"ok": False, "error": "Ultra Gateway is currently disabled."}
+    if key == "redeem":
+        detail = WITHDRAW_FLOW_META["redeem"]["label"]
+    else:
+        ok, val = validate_withdraw_detail(key, str((body or {}).get("detail") or ""))
+        if not ok:
+            return {"ok": False, "error": _ma_plain(val)}
+        detail = val
+    if uid in _MA_BUSY:
+        return {"ok": False, "error": "Your request is already being submitted."}
+    _MA_BUSY.add(uid)
+    try:
+        async with db_pool.acquire() as conn:
+            before = int(await conn.fetchval("SELECT COALESCE(MAX(id), 0) FROM withdrawals WHERE user_id=$1", uid) or 0)
+        fake = _MiniAppCall(tg_user)
+        if key == "ultra":
+            await perform_ultra_withdraw(fake, detail)
+        else:
+            await process_withdraw_request(fake, key, detail)
+        async with db_pool.acquire() as conn:
+            row = await conn.fetchrow("SELECT id, amount, method, status FROM withdrawals WHERE user_id=$1 AND id>$2 "
+                                      "ORDER BY id DESC LIMIT 1", uid, before)
+    finally:
+        _MA_BUSY.discard(uid)
+    if row:
+        ud = await get_user_data(uid)
+        curr = ((ud or {}).get('currency') or "USD")
+        return {"ok": True, "data": {"id": row['id'], "payout": format_currency(float(row['amount'] or 0), curr),
+                                     "method": method_pretty_label(row['method']), "instant": row['status'] == 'paid'}}
+    err = fake.alerts[-1] if fake.alerts else (fake.texts[-1] if fake.texts else "")
+    return {"ok": False, "error": _ma_plain(err)}
+
+
+async def miniapp_dispatch(op: str, init_data: str, body: dict) -> dict:
+    user = miniapp_check_init(init_data)
+    if not user:
+        return {"ok": False, "error": "auth"}
+    uid = int(user["id"])
+    if uid in BANNED_USERS_CACHE:
+        return {"ok": False, "error": "Your account can't use this."}
+    if not BOT_STATUS and uid != ADMIN_ID:
+        return {"ok": False, "error": "The bot is under maintenance. Please try again later."}
+    try:
+        if op == "state":
+            return await miniapp_state(uid, user)
+        if op == "withdraw":
+            return await miniapp_withdraw(uid, user, body if isinstance(body, dict) else {})
+        return {"ok": False, "error": "Unknown request."}
+    except Exception as e:
+        print(f"[miniapp] {op} error: {type(e).__name__}: {e}")
+        traceback.print_exc()
+        return {"ok": False, "error": "Something went wrong. Please try again."}
+
+
+async def miniapp_relay_worker():
+    """Keeps the outgoing WebSocket to the Mini App Worker open (reconnects by itself)."""
+    if not MINIAPP_ON:
+        return
+    await asyncio.sleep(5)
+    url = re.sub(r"^http", "ws", MINIAPP_URL) + "/bot"
+    delay = 2
+    while True:
+        try:
+            async with aiohttp.ClientSession() as session:
+                async with session.ws_connect(url, headers={"Authorization": f"Bearer {MINIAPP_TOKEN}"},
+                                              heartbeat=None, max_msg_size=1 << 20) as ws:
+                    _MA_STATE["connected"] = True
+                    print("[miniapp] relay connected")
+                    delay = 2
+                    lock = asyncio.Lock()
+
+                    async def _pinger():
+                        while True:
+                            await asyncio.sleep(25)
+                            async with lock:
+                                await ws.send_str("ping")
+
+                    async def _handle(raw):
+                        try:
+                            m = json.loads(raw)
+                        except Exception:
+                            return
+                        res = await miniapp_dispatch(str(m.get("op") or ""), str(m.get("initData") or ""), m.get("body") or {})
+                        try:
+                            async with lock:
+                                await ws.send_str(json.dumps({"id": m.get("id"), "res": res}))
+                        except Exception as e:
+                            print(f"[miniapp] reply failed: {e}")
+
+                    pinger = asyncio.create_task(_pinger())
+                    try:
+                        async for msg in ws:
+                            if msg.type == aiohttp.WSMsgType.TEXT:
+                                if msg.data != "pong":
+                                    asyncio.create_task(_handle(msg.data))
+                            elif msg.type in (aiohttp.WSMsgType.CLOSED, aiohttp.WSMsgType.CLOSING, aiohttp.WSMsgType.ERROR):
+                                break
+                    finally:
+                        pinger.cancel()
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            print(f"[miniapp] relay error: {type(e).__name__}: {e}")
+        _MA_STATE["connected"] = False
+        await asyncio.sleep(delay)
+        delay = min(delay * 2, 60)
+
+
+# ============================================
 # PAYOUT CHANNEL (owner/admin-only withdrawal review channel)
 # ============================================
 
@@ -33757,6 +34015,7 @@ async def main():
     asyncio.create_task(am_farmer_send_worker())   # Automation Center: SendFarmer (paused while farmer tasks are generated)
     asyncio.create_task(gt_worker())           # Gtask: forwards G-Miner sales to the Gtask bot after the delay
     asyncio.create_task(auto_release_worker()) # Holder: auto release when the hold period completes
+    asyncio.create_task(miniapp_relay_worker())     # Withdraw Mini App: outgoing WebSocket to the Cloudflare relay
     asyncio.create_task(recovery_stock_worker())   # Recovery-email tasks: keeps the smtp.dev mailbox stock topped up
     asyncio.create_task(start_all_worker_bots())   # Worker bots added by the admin start running
     asyncio.create_task(worker_notify_loop())      # hourly "tasks available" notification to workers
