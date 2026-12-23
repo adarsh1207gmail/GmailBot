@@ -1,0 +1,243 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="referrer" content="no-referrer">
+<meta name="robots" content="noindex,nofollow">
+<title>Recovery inbox</title>
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Poppins:wght@400;500;600;700&display=swap" rel="stylesheet">
+<style>
+:root{--bg:#f4f6fb;--card:#fff;--text:#0f172a;--muted:#5b6b82;--faint:#94a3b8;--line:#e8ecf3;--accent:#0ea877;--shadow:0 1px 2px rgba(16,24,40,.04),0 6px 20px rgba(16,24,40,.06)}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+html,body{margin:0;background:var(--bg);color:var(--text);font:14.5px/1.5 "Poppins",-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,system-ui,sans-serif;-webkit-font-smoothing:antialiased}
+.wrap{max-width:720px;margin:0 auto;padding:18px 14px 40px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:18px;box-shadow:var(--shadow)}
+.top{display:flex;align-items:center;gap:12px;margin-bottom:14px}
+.ic{width:46px;height:46px;border-radius:14px;display:grid;place-items:center;font-size:22px;background:linear-gradient(135deg,#10b981,#2563eb);color:#fff;flex:0 0 46px}
+.top h1{margin:0;font-size:19px;font-weight:700;letter-spacing:-.2px}
+.top p{margin:0;color:var(--muted);font-size:12.5px;display:flex;align-items:center;gap:6px}
+.live{width:8px;height:8px;border-radius:50%;background:#10b981;box-shadow:0 0 0 0 rgba(16,185,129,.5);animation:pulse 2s infinite}
+@keyframes pulse{70%{box-shadow:0 0 0 7px rgba(16,185,129,0)}100%{box-shadow:0 0 0 0 rgba(16,185,129,0)}}
+.ref{margin-left:auto;width:40px;height:40px;border-radius:50%;border:1px solid var(--line);background:#fff;display:grid;place-items:center;cursor:pointer;box-shadow:var(--shadow);flex:0 0 40px}
+.ref svg{width:18px;height:18px;fill:none;stroke:#334155;stroke-width:2.2;stroke-linecap:round;stroke-linejoin:round}
+.ref.spin svg{animation:spin .8s linear infinite}@keyframes spin{to{transform:rotate(360deg)}}
+.addr{display:flex;align-items:center;gap:10px;padding:12px 14px;margin-bottom:16px}
+.addr .l{font-size:11.5px;font-weight:600;color:var(--faint);text-transform:uppercase;letter-spacing:.5px}
+.addr b{display:block;font-weight:600;font-size:15px;word-break:break-all}
+.btn{border:0;border-radius:11px;padding:8px 12px;font:600 12.5px "Poppins",system-ui,sans-serif;cursor:pointer;background:#eef2f7;color:#1e293b;white-space:nowrap}
+.btn.copy{margin-left:auto}
+.sec{display:flex;justify-content:space-between;align-items:center;margin:4px 4px 9px}
+.sec h2{margin:0;font-size:14.5px;font-weight:600}.sec small{color:var(--faint);font-size:12px}
+.list{display:flex;flex-direction:column;gap:10px}
+.m{overflow:hidden;animation:rise .35s cubic-bezier(.2,.8,.2,1) both}
+@keyframes rise{from{opacity:0;transform:translateY(8px)}to{opacity:1;transform:none}}
+.mh{display:flex;align-items:center;gap:12px;padding:13px 14px;cursor:pointer}
+.av{width:40px;height:40px;border-radius:50%;display:grid;place-items:center;font-weight:700;color:#fff;flex:0 0 40px;font-size:15px}
+.av.g{background:#fff;border:1px solid var(--line)}
+.av.g svg{width:20px;height:20px}
+.mi{flex:1;min-width:0}
+.mi .f{display:flex;justify-content:space-between;gap:8px;font-weight:600;font-size:14px}
+.mi .f span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.mi .f time{color:var(--faint);font-weight:500;font-size:12px;flex:0 0 auto}
+.mi .s{color:var(--muted);font-size:13px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.new{display:inline-block;margin-left:6px;font-size:10px;font-weight:600;padding:2px 7px;border-radius:999px;background:#dcfce7;color:#15803d;vertical-align:2px}
+.code{display:flex;align-items:center;gap:10px;margin:0 14px 12px;padding:10px 12px;border-radius:14px;background:#ecfdf5;border:1px solid #bbf7d0;cursor:pointer}
+.code .k{font-size:11.5px;font-weight:600;color:#047857}
+.code b{font:700 22px/1.1 ui-monospace,SFMono-Regular,Menlo,monospace;letter-spacing:3px;color:#065f46}
+.code .btn{margin-left:auto;background:#10b981;color:#fff}
+.body{border-top:1px solid #f1f4f8;padding:12px 14px 14px;display:none}
+.m.open .body{display:block}
+.meta{font-size:12px;color:var(--faint);margin-bottom:8px;overflow-wrap:anywhere}
+.txt{white-space:pre-wrap;word-break:break-word;font-size:13.5px;color:#1e293b;max-height:520px;overflow:auto}
+.txt a{color:#1d4ed8}
+.tabs{display:flex;gap:6px;margin-bottom:10px}
+.tabs .btn.on{background:#0f172a;color:#fff}
+iframe{width:100%;height:560px;border:1px solid var(--line);border-radius:12px;background:#fff}
+.empty{text-align:center;padding:38px 16px;color:var(--muted)}
+.empty .e{font-size:40px}
+.empty b{display:block;color:var(--text);font-size:15px;margin:6px 0 2px}
+.sk{height:64px;border-radius:18px;background:linear-gradient(90deg,#eef2f7,#e2e8f0,#eef2f7);background-size:200% 100%;animation:sk 1.2s infinite}
+@keyframes sk{to{background-position:-200% 0}}
+.foot{text-align:center;color:var(--faint);font-size:11.5px;margin-top:18px}
+.toast{position:fixed;left:50%;bottom:24px;transform:translate(-50%,16px);opacity:0;padding:9px 16px;border-radius:999px;font-size:12.5px;font-weight:600;color:#fff;background:#0f172a;transition:all .25s;pointer-events:none}
+.toast.on{opacity:1;transform:translate(-50%,0)}
+@media (prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="top">
+    <div class="ic">📬</div>
+    <div><h1>Recovery inbox</h1><p><span class="live"></span><span id="upd">Connecting…</span></p></div>
+    <div class="ref" id="ref" title="Refresh"><svg viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg></div>
+  </div>
+  <div class="card addr"><div style="min-width:0"><span class="l">Address</span><b id="addr">…</b></div><button class="btn copy" id="cpa">Copy</button></div>
+  <div class="sec"><h2>Messages</h2><small id="cnt"></small></div>
+  <div class="list" id="list"><div class="sk"></div><div class="sk"></div></div>
+  <div class="foot">New messages appear here by themselves · keep this link private</div>
+</div>
+<div class="toast" id="toast"></div>
+<script>
+(function(){
+"use strict";
+var base = location.pathname.replace(/\/+$/, "");
+var S = { address: "", msgs: [], first: true, parsed: {}, open: {}, loadTop: 0, sig: "" };
+var $ = function(id){ return document.getElementById(id); };
+var GLOGO = '<svg viewBox="0 0 48 48"><path fill="#FFC107" d="M43.6 20.5H42V20H24v8h11.3C33.7 32.7 29.2 36 24 36c-6.6 0-12-5.4-12-12s5.4-12 12-12c3.1 0 5.8 1.2 7.9 3.1l5.7-5.7C34 6.1 29.3 4 24 4 12.9 4 4 12.9 4 24s8.9 20 20 20 20-8.9 20-20c0-1.3-.1-2.4-.4-3.5z"/><path fill="#FF3D00" d="m6.3 14.7 6.6 4.8C14.7 15.1 19 12 24 12c3.1 0 5.8 1.2 7.9 3.1l5.7-5.7C34 6.1 29.3 4 24 4 16.3 4 9.7 8.3 6.3 14.7z"/><path fill="#4CAF50" d="M24 44c5.2 0 9.9-2 13.4-5.2l-6.2-5.2C29.2 35.1 26.7 36 24 36c-5.2 0-9.6-3.3-11.3-8l-6.5 5C9.5 39.6 16.2 44 24 44z"/><path fill="#1976D2" d="M43.6 20.5H42V20H24v8h11.3c-.8 2.2-2.2 4.2-4.1 5.6l6.2 5.2C37 39.2 44 34 44 24c0-1.3-.1-2.4-.4-3.5z"/></svg>';
+
+function esc(s){ return String(s == null ? "" : s).replace(/[&<>"']/g, function(c){ return {"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]; }); }
+function toast(t){ var e = $("toast"); e.textContent = t; e.classList.add("on"); clearTimeout(toast.t); toast.t = setTimeout(function(){ e.classList.remove("on"); }, 1600); }
+function copy(t, label){
+  var done = function(){ toast(label || "Copied"); };
+  if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(t).then(done, function(){ fallback(); });
+  else fallback();
+  function fallback(){ var a = document.createElement("textarea"); a.value = t; document.body.appendChild(a); a.select(); try { document.execCommand("copy"); done(); } catch(e){} a.remove(); }
+}
+
+/* ---------- small MIME reader ---------- */
+function bytesOfLatin(s){ var out = []; for (var i = 0; i < s.length; i++){ var c = s.charCodeAt(i); if (c < 256) out.push(c); else { var u = new TextEncoder().encode(s[i]); for (var j = 0; j < u.length; j++) out.push(u[j]); } } return new Uint8Array(out); }
+function decodeBytes(b, cs){ try { return new TextDecoder((cs || "utf-8").toLowerCase().replace(/^"|"$/g, "")).decode(b); } catch(e){ return new TextDecoder("utf-8").decode(b); } }
+function qp(s){ s = s.replace(/=\r?\n/g, ""); var out = []; for (var i = 0; i < s.length; i++){ if (s[i] === "=" && /^[0-9A-Fa-f]{2}$/.test(s.substr(i + 1, 2))){ out.push(parseInt(s.substr(i + 1, 2), 16)); i += 2; } else { var c = s.charCodeAt(i); if (c < 256) out.push(c); else { var u = new TextEncoder().encode(s[i]); for (var j = 0; j < u.length; j++) out.push(u[j]); } } } return new Uint8Array(out); }
+function b64(s){ try { var bin = atob(s.replace(/[^A-Za-z0-9+/=]/g, "")); var u = new Uint8Array(bin.length); for (var i = 0; i < bin.length; i++) u[i] = bin.charCodeAt(i); return u; } catch(e){ return new Uint8Array(0); } }
+function hdrWord(v){
+  return String(v || "").replace(/=\?([^?]+)\?([BbQq])\?([^?]*)\?=(\s+(?==\?))?/g, function(_, cs, enc, txt){
+    var b = /b/i.test(enc) ? b64(txt) : qp(txt.replace(/_/g, " "));
+    return decodeBytes(b, cs);
+  });
+}
+function split(raw){ var m = /\r?\n\r?\n/.exec(raw); if (!m) return [raw, ""]; return [raw.slice(0, m.index), raw.slice(m.index + m[0].length)]; }
+function headers(h){ var o = {}; h.replace(/\r?\n[ \t]+/g, " ").split(/\r?\n/).forEach(function(l){ var i = l.indexOf(":"); if (i > 0){ var k = l.slice(0, i).trim().toLowerCase(); if (!(k in o)) o[k] = l.slice(i + 1).trim(); } }); return o; }
+function param(v, name){ var m = new RegExp("(?:^|;)\\s*" + name + "\\s*=\\s*(\"([^\"]*)\"|[^;\\s]+)", "i").exec(v || ""); return m ? (m[2] != null ? m[2] : m[1]) : ""; }
+function walk(raw, out, depth){
+  var p = split(raw), h = headers(p[0]), body = p[1];
+  var ct = (h["content-type"] || "text/plain").toLowerCase(), disp = (h["content-disposition"] || "").toLowerCase();
+  if (depth === 0){ out.subject = hdrWord(h.subject); out.from = hdrWord(h.from); out.to = hdrWord(h.to); out.date = h.date || ""; }
+  if (ct.indexOf("multipart/") === 0){
+    var bd = param(h["content-type"], "boundary"); if (!bd || depth > 6) return;
+    var parts = body.split(new RegExp("\\r?\\n?--" + bd.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "(?:--)?[ \\t]*\\r?\\n?"));
+    for (var i = 1; i < parts.length; i++) if (parts[i].trim()) walk(parts[i], out, depth + 1);
+    return;
+  }
+  if (disp.indexOf("attachment") === 0) return;
+  var cte = (h["content-transfer-encoding"] || "").toLowerCase(), cs = param(h["content-type"], "charset");
+  var text = cte === "base64" ? decodeBytes(b64(body), cs) : cte === "quoted-printable" ? decodeBytes(qp(body), cs) : body;
+  if (ct.indexOf("text/plain") === 0 && out.text == null) out.text = text;
+  else if (ct.indexOf("text/html") === 0 && out.html == null) out.html = text;
+}
+function parseMail(raw){ var o = {}; walk(raw || "", o, 0); return o; }
+function htmlToText(h){
+  var d = new DOMParser().parseFromString(h, "text/html");
+  d.querySelectorAll("script,style,head,title").forEach(function(n){ n.remove(); });
+  d.querySelectorAll("br").forEach(function(n){ n.replaceWith("\n"); });
+  d.querySelectorAll("p,div,tr,li,h1,h2,h3,table").forEach(function(n){ n.append("\n"); });
+  return (d.body ? d.body.textContent : "").replace(/[ \t\u00a0]+/g, " ").replace(/\n\s*\n\s*\n+/g, "\n\n").trim();
+}
+function findCode(s){
+  s = String(s || "");
+  var m = /\bG-(\d{6})\b/.exec(s) || /(?:code|verify|verification|use)[^0-9]{0,40}\b(\d{6,8})\b/i.exec(s) || /\b(\d{6})\b/.exec(s);
+  return m ? m[1] : "";
+}
+function senderName(f){ f = String(f || ""); var m = /^\s*"?([^"<]*?)"?\s*<([^>]+)>/.exec(f); return m ? (m[1].trim() || m[2]) : f; }
+function senderAddr(f){ var m = /<([^>]+)>/.exec(String(f || "")); return (m ? m[1] : String(f || "")).trim().toLowerCase(); }
+function isGoogle(f){ return /@(accounts\.)?google\.com$/.test(senderAddr(f)); }
+function ago(ms, now){
+  var s = Math.max(0, Math.round((now - ms) / 1000));
+  if (s < 60) return "just now"; if (s < 3600) return Math.floor(s / 60) + " min ago"; if (s < 86400) return Math.floor(s / 3600) + " h ago";
+  return new Date(ms).toLocaleDateString(undefined, { day: "numeric", month: "short" });
+}
+function linkify(t){ return esc(t).replace(/(https?:\/\/[^\s<]+)/g, '<a href="$1" target="_blank" rel="noopener noreferrer">$1</a>'); }
+var COLORS = ["#6366f1", "#0ea5e9", "#f59e0b", "#ef4444", "#8b5cf6", "#14b8a6"];
+
+/* ---------- view ---------- */
+function render(){
+  var now = S.now || Date.now(), L = $("list");
+  $("cnt").textContent = S.msgs.length ? S.msgs.length + (S.msgs.length === 1 ? " message" : " messages") : "";
+  if (!S.msgs.length){
+    L.innerHTML = '<div class="card empty"><div class="e">📭</div><b>No messages yet</b>Waiting for mail — this page checks every few seconds.</div>';
+    return;
+  }
+  L.innerHTML = S.msgs.map(function(m){
+    var p = S.parsed[m.id], code = findCode(m.subject) || (p ? p.code : "");
+    var g = isGoogle(m.mail_from), name = senderName(m.mail_from) || "Unknown";
+    var av = g ? '<div class="av g">' + GLOGO + "</div>" : '<div class="av" style="background:' + COLORS[(name.charCodeAt(0) || 0) % COLORS.length] + '">' + esc((name[0] || "?").toUpperCase()) + "</div>";
+    var fresh = m.id > S.loadTop ? '<span class="new">New</span>' : "";
+    return '<div class="card m' + (S.open[m.id] ? " open" : "") + '" data-id="' + m.id + '">' +
+      '<div class="mh">' + av + '<div class="mi"><div class="f"><span>' + esc(name) + fresh + "</span><time>" + esc(ago(m.received_at, now)) + "</time></div>" +
+      '<div class="s">' + esc(m.subject || "(no subject)") + "</div></div></div>" +
+      (code ? '<div class="code" data-code="' + esc(code) + '"><div><div class="k">Code</div><b>' + esc(code) + '</b></div><button class="btn">Copy</button></div>' : "") +
+      '<div class="body">' + (S.open[m.id] ? bodyHtml(m) : "") + "</div></div>";
+  }).join("");
+}
+function bodyHtml(m){
+  var p = S.parsed[m.id];
+  if (!p) return '<div class="sk" style="height:90px"></div>';
+  if (p.error) return '<div class="meta">This message could not be loaded. Tap refresh to try again.</div>';
+  var tab = S.open[m.id] === "html" && p.html ? "html" : "text";
+  return '<div class="meta">From ' + esc(p.from || m.mail_from) + (p.date ? " · " + esc(new Date(p.date).toString() !== "Invalid Date" ? new Date(p.date).toLocaleString() : p.date) : "") + "</div>" +
+    (p.html ? '<div class="tabs"><button class="btn ' + (tab === "text" ? "on" : "") + '" data-tab="text">Text</button><button class="btn ' + (tab === "html" ? "on" : "") + '" data-tab="html">Original</button></div>' : "") +
+    (tab === "html" ? '<iframe sandbox="allow-popups allow-popups-to-escape-sandbox" referrerpolicy="no-referrer" data-html="' + m.id + '"></iframe>' : '<div class="txt">' + linkify(p.plain) + "</div>");
+}
+function fillFrames(){
+  document.querySelectorAll("iframe[data-html]").forEach(function(f){
+    var p = S.parsed[f.getAttribute("data-html")];
+    if (p && !f.srcdoc) f.srcdoc = '<!doctype html><meta charset="utf-8"><meta name="referrer" content="no-referrer"><base target="_blank">' + p.html;
+  });
+}
+function loadMsg(id){
+  if (S.parsed[id] && !S.parsed[id].error) return Promise.resolve();
+  return fetch(base + "/raw?id=" + id, { cache: "no-store" }).then(function(r){ if (!r.ok) throw 0; return r.text(); }).then(function(raw){
+    var p = parseMail(raw);
+    p.plain = (p.text && p.text.trim()) ? p.text.trim() : (p.html ? htmlToText(p.html) : "");
+    p.code = findCode((p.subject || "") + "\n" + p.plain);
+    S.parsed[id] = p;
+  }).catch(function(){ S.parsed[id] = { error: true }; });
+}
+function poll(manual){
+  var r = $("ref"); if (manual) r.classList.add("spin");
+  return fetch(base + "/list", { cache: "no-store" }).then(function(x){ if (!x.ok) throw x.status; return x.json(); }).then(function(d){
+    S.address = d.address; S.now = d.now; $("addr").textContent = d.address;
+    var before = S.msgs.length ? S.msgs[0].id : 0;
+    if (S.first) S.loadTop = d.messages.length ? d.messages[0].id : 0;
+    var grew = !S.first && d.messages.length && d.messages[0].id > before;
+    var sig = d.messages.map(function(m){ return m.id; }).join(",");
+    S.msgs = d.messages;
+    if (S.first && S.msgs.length) S.open[S.msgs[0].id] = "text";        // newest mail opens by itself
+    $("upd").textContent = "Live · updated " + new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+    if (S.first || sig !== S.sig) render();                             // only rebuild when the list changed
+    else document.querySelectorAll(".m").forEach(function(el){
+      var m = S.msgs.filter(function(x){ return String(x.id) === el.getAttribute("data-id"); })[0];
+      if (m) el.querySelector("time").textContent = ago(m.received_at, S.now);
+    });
+    S.sig = sig; S.first = false;
+    if (grew){ toast("New message"); try { navigator.vibrate && navigator.vibrate(40); } catch(e){} }
+    // read the newest few in the background so their codes show in the list
+    var todo = S.msgs.slice(0, 6).filter(function(m){ return !S.parsed[m.id]; });
+    return Promise.all(todo.map(function(m){ return loadMsg(m.id); })).then(function(){ if (todo.length){ render(); fillFrames(); } });
+  }).catch(function(e){
+    $("upd").textContent = e === 404 ? "Link not found" : "Offline · retrying…";
+  }).then(function(){ r.classList.remove("spin"); });
+}
+
+document.addEventListener("click", function(e){
+  var c = e.target.closest(".code"); if (c){ copy(c.getAttribute("data-code"), "Code copied"); return; }
+  var t = e.target.closest("[data-tab]");
+  if (t){ var mid = t.closest(".m").getAttribute("data-id"); S.open[mid] = t.getAttribute("data-tab"); render(); fillFrames(); return; }
+  var h = e.target.closest(".mh");
+  if (h){
+    var id = h.parentNode.getAttribute("data-id");
+    if (S.open[id]) delete S.open[id]; else S.open[id] = "text";
+    render();
+    if (S.open[id]) loadMsg(id).then(function(){ render(); fillFrames(); });
+  }
+});
+$("cpa").onclick = function(){ if (S.address) copy(S.address, "Address copied"); };
+$("ref").onclick = function(){ poll(true); };
+poll();
+setInterval(function(){ if (!document.hidden) poll(); }, 6000);
+document.addEventListener("visibilitychange", function(){ if (!document.hidden) poll(); });
+})();
+</script>
+</body>
+</html>

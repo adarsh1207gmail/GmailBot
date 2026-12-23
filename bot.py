@@ -2602,6 +2602,64 @@ def _cf_mail_text(raw: str) -> str:
         print(f"[cfmail] parse error: {e}")
     return _rec_strip_html(raw or "")
 
+_INBOX_LINKS = {}                # address -> private inbox URL (never changes for an address)
+_INBOX_ABC = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+
+def _inbox_token(address: str) -> str:
+    """Same 24-letter token the mail Worker makes: HMAC(CFMAIL_TOKEN, 'inbox:' + address)."""
+    sig = hmac.new(CFMAIL_TOKEN.encode(), ("inbox:" + address).encode(), hashlib.sha256).digest()
+    return "".join(_INBOX_ABC[b % 62] for b in sig[:24])
+
+def is_own_domain_address(address) -> bool:
+    return bool(CFMAIL_ON and str(address or "").strip().lower().endswith("@" + CFMAIL_DOMAIN))
+
+async def _cf_post(path: str, payload: dict, timeout: float = 25.0):
+    """POST JSON to the mail Worker -> (http_status, json_or_None). Never raises."""
+    session = HTTP_SESSION if HTTP_SESSION and not HTTP_SESSION.closed else None
+    own = session is None
+    if own:
+        session = aiohttp.ClientSession()
+    try:
+        async with session.post(CFMAIL_URL + path, json=payload, timeout=aiohttp.ClientTimeout(total=timeout),
+                                headers={"Authorization": f"Bearer {CFMAIL_TOKEN}", "Accept": "application/json"}) as r:
+            try:
+                data = await r.json(content_type=None)
+            except Exception:
+                data = None
+            return r.status, data
+    except Exception as e:
+        print(f"[cfmail] POST {path} failed: {type(e).__name__}: {e}")
+        return 0, None
+    finally:
+        if own:
+            await session.close()
+
+async def rec_inbox_links(addresses) -> dict:
+    """{address: private inbox page URL} for own-domain recovery addresses (others are left out).
+    Anyone with the link can read that ONE address's mails - give it only to whoever owns the Gmail."""
+    want = []
+    for a in addresses or []:
+        a = str(a or "").strip().lower()
+        if is_own_domain_address(a) and a not in want:
+            want.append(a)
+    out = {a: _INBOX_LINKS[a] for a in want if a in _INBOX_LINKS}
+    todo = [a for a in want if a not in out]
+    for i in range(0, len(todo), 500):
+        part = todo[i:i + 500]
+        st, data = await _cf_post("/links", {"to": part})
+        got = (data or {}).get("links") if st == 200 and isinstance(data, dict) else None
+        for a in part:
+            tok = (got or {}).get(a)
+            if not tok:
+                tok = _inbox_token(a)      # Worker unreachable: same token (the Worker saved it when the first mail came)
+            else:
+                _INBOX_LINKS[a] = f"{CFMAIL_URL}/i/{tok}"
+            out[a] = f"{CFMAIL_URL}/i/{tok}"
+    if len(_INBOX_LINKS) > 20000:
+        _INBOX_LINKS.clear()
+    return out
+
+
 async def cfmail_refill() -> int:
     """Own domain: keeps CFMAIL_STOCK ready (free) addresses in the database. No API call - the catch-all accepts any name."""
     async with db_pool.acquire() as conn:
@@ -10409,7 +10467,7 @@ async def admin_cmd_list_hidden_commands(message: Message, state: FSMContext):
         f"• <code>/clear all</code> — wipe every user's <b>main balance</b> to 0 (two confirmations required)\n"
         f"• <code>/file</code> — verifies the Holder's <b>Gmail + App Password</b>, rejects &amp; removes invalid ones, then <b>Confirm</b> → .xlsx (or <b>Cancel</b> to keep everything; run again to re-verify)\n"
         f"• <code>/text</code> — Holder + Pending Gmails as <code>gmail:password:2fakey:app-password</code> lines with a summary first (each Gmail only once)\n"
-        f"• <code>/give</code> — Gmails <b>currently in the Holder</b>: pick <b>2FA task | Recovery task | Sell Gmail</b>, output uses your own line format (<code>{{gmail}} {{password}} {{2fa}} {{app}} {{recovery}}</code>, change it with <b>Edit format</b>). Each Gmail only once\n"
+        f"• <code>/give</code> — Gmails <b>currently in the Holder</b>: pick <b>2FA task | Recovery task | Sell Gmail</b>, output uses your own line format (<code>{{gmail}} {{password}} {{2fa}} {{app}} {{recovery}} {{inbox}}</code>, change it with <b>Edit format</b>). Each Gmail only once\n"
         f"• <code>/paid</code> — same for <b>Released &amp; Paid</b> Gmails; never lists a Gmail that <code>/give</code> already gave\n"
         f"• <code>/all</code> — <b>every</b> Gmail (Released / Pending / Holder / Rejected) as <code>gmail / pass / 2fa / app pass</code> blocks; the Gmail + App Password are checked first and only <b>valid</b> ones are given\n\n"
         f"<b>🧰 Tools</b>\n"
@@ -22329,7 +22387,7 @@ GP_DEFAULT_FMT = {
     'paid': {'2fa': "{gmail}:{password}:{2fa}:{app}", 'rec': "{gmail}:{password}:{recovery}", 'sell': "{gmail}:{password}:{2fa}:{app}"},
 }
 GP_PLACEHOLDERS = ("gmail", "password", "2fa", "app", "recovery")
-_GP_PH_RE = re.compile(r"\{(gmail|password|pass|2fa|key|app|recovery)\}", re.I)
+_GP_PH_RE = re.compile(r"\{(gmail|password|pass|2fa|key|app|recovery|inbox)\}", re.I)
 _GP_ALIAS = {"pass": "password", "key": "2fa"}
 
 class GpState(StatesGroup):
@@ -22411,6 +22469,10 @@ async def gp_run(target: Message, cmd: str, ttype: str, mode: str):
             "app": str(r['app_password'] or "").replace(" ", "").strip(),
             "recovery": str(r['recovery_email'] or "").strip(),
         }))
+    if "{inbox}" in fmt.lower() and items:            # private recovery-inbox link of each Gmail
+        _links = await rec_inbox_links([it[1]["recovery"] for it in items])
+        for it in items:
+            it[1]["inbox"] = _links.get(it[1]["recovery"].lower(), "")
     label = GP_TYPES[ttype][0]
     if not items:
         await target.answer(f"{E_EMPTY} <b>No new {label} Gmail to give.</b>", parse_mode=ParseMode.HTML)
@@ -22551,7 +22613,8 @@ async def cb_gp_edit(call: CallbackQuery, state: FSMContext):
         f"✏️ <b>/{cmd} — {GP_TYPES[ttype][0]} format</b>\n━━━━━━━━━━━━━━━━━━\n"
         f"Current:\n<pre>{html.escape(cur, quote=False)}</pre>\n"
         f"Send the new format. Placeholders:\n"
-        f"<code>{{gmail}}</code> <code>{{password}}</code> <code>{{2fa}}</code> <code>{{app}}</code> <code>{{recovery}}</code>\n\n"
+        f"<code>{{gmail}}</code> <code>{{password}}</code> <code>{{2fa}}</code> <code>{{app}}</code> <code>{{recovery}}</code> <code>{{inbox}}</code>\n"
+        "<i>{{inbox}} = private web link to the recovery email's messages (own-domain recovery emails only)</i>\n\n"
         f"Example: <code>{{gmail}}:{{password}}:{{2fa}}</code>\n"
         f"A format with several lines is allowed (one blank line is put between Gmails).",
         parse_mode=ParseMode.HTML, reply_markup=kb.as_markup())
@@ -22577,7 +22640,7 @@ async def process_gp_format(message: Message, state: FSMContext):
         await state.clear()
         return
     if not _GP_PH_RE.search(fmt):
-        await message.answer(f"{E_WARN} The format needs at least one placeholder: <code>{{gmail}}</code> <code>{{password}}</code> <code>{{2fa}}</code> <code>{{app}}</code> <code>{{recovery}}</code>. Send it again.", parse_mode=ParseMode.HTML)
+        await message.answer(f"{E_WARN} The format needs at least one placeholder: <code>{{gmail}}</code> <code>{{password}}</code> <code>{{2fa}}</code> <code>{{app}}</code> <code>{{recovery}}</code> <code>{{inbox}}</code>. Send it again.", parse_mode=ParseMode.HTML)
         return
     await ss_set(f"gpfmt_{cmd}_{ttype}", fmt)
     await state.clear()
@@ -23786,6 +23849,52 @@ async def miniapp_withdraw(uid: int, tg_user: dict, body: dict) -> dict:
                                      "method": method_pretty_label(row['method']), "instant": row['status'] == 'paid'}}
     err = fake.alerts[-1] if fake.alerts else (fake.texts[-1] if fake.texts else "")
     return {"ok": False, "error": _ma_plain(err)}
+
+
+@dp.message(Command("inbox"), StateFilter("*"))
+async def admin_inbox_link(message: Message, command: CommandObject = None):
+    """/inbox <gmail or recovery address> -> private web link to that recovery inbox."""
+    if message.from_user.id != ADMIN_ID:
+        return
+    arg = ((command.args if command else "") or "").strip().split()
+    if not arg:
+        await message.answer("Usage: <code>/inbox someone@gmail.com</code> or <code>/inbox name123@" + _esc(CFMAIL_DOMAIN or "yourdomain") + "</code>\n"
+                             "Gives a private link where that recovery email's messages can be read.", parse_mode=ParseMode.HTML)
+        return
+    if not CFMAIL_ON:
+        await message.answer(f"{E_WARN} Own-domain recovery emails are not set up (CFMAIL_URL / CFMAIL_TOKEN / CFMAIL_DOMAIN).", parse_mode=ParseMode.HTML)
+        return
+    q = arg[0].strip().lower()
+    gmail, addresses = None, []
+    if q.endswith("@" + CFMAIL_DOMAIN):
+        addresses = [q]
+        async with db_pool.acquire() as conn:
+            gmail = await conn.fetchval(
+                "SELECT email FROM holds WHERE LOWER(recovery_email)=$1 ORDER BY id DESC LIMIT 1", q) or \
+                await conn.fetchval("SELECT gmail FROM recovery_emails WHERE LOWER(address)=$1", q)
+    else:
+        gmail = normalize_gmail(q) or q
+        async with db_pool.acquire() as conn:
+            rows = await conn.fetch(
+                "SELECT recovery_email AS a FROM holds WHERE LOWER(email)=$1 AND recovery_email IS NOT NULL ORDER BY id DESC", gmail)
+            rows += await conn.fetch(
+                "SELECT address AS a FROM recovery_emails WHERE LOWER(gmail)=$1 ORDER BY id DESC", gmail)
+        for r in rows:
+            a = str(r['a'] or "").strip().lower()
+            if a and a not in addresses:
+                addresses.append(a)
+    if not addresses:
+        await message.answer(f"{E_NO} No recovery email found for <code>{_esc(q)}</code>.", parse_mode=ParseMode.HTML)
+        return
+    links = await rec_inbox_links(addresses)
+    lines = [f"📬 <b>Recovery inbox</b>" + (f" of <code>{_esc(gmail)}</code>" if gmail else "")]
+    for a in addresses:
+        if a in links:
+            lines.append(f"\n<code>{_esc(a)}</code>\n🔗 {_esc(links[a])}")
+        else:
+            lines.append(f"\n<code>{_esc(a)}</code>\n<i>Old smtp.dev mailbox - no web link.</i>")
+    lines.append("\n<i>Anyone with the link can read this inbox. Share it only with the Gmail's owner.</i>")
+    await message.answer("\n".join(lines), parse_mode=ParseMode.HTML, disable_web_page_preview=True)
 
 
 @dp.message(Command("wref"), StateFilter("*"))
