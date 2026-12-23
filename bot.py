@@ -23497,7 +23497,7 @@ _MA_SPECS = {
     "ltc": {"label": "Litecoin", "input": {"label": "Litecoin address", "placeholder": "ltc1… or L…", "mono": True,
             "hint": "Crypto transfers can't be reversed", "pattern": LTC_ADDRESS_RE.pattern,
             "error": "Not a valid Litecoin address"}},
-    "redeem": {"label": "Redeem Code", "note": "Your code will be in INR (₹) and is sent to you here in the bot once it's approved."},
+    "redeem": {"label": "Redeem Code", "note": "A Google Play redeem code in INR (₹). It's sent to you here in the bot once approved."},
     "ultra": {"label": "Ultra Gateway", "input": {"label": "Ultra Gateway number", "placeholder": "Your Ultra number",
               "hint": "No account yet? Register at ultra-pay.store", "pattern": r"^[A-Za-z0-9+@._\-]{5,40}$",
               "error": "That doesn't look like an Ultra number"}},
@@ -23527,6 +23527,59 @@ def miniapp_check_init(init_data: str):
     return user if isinstance(user, dict) and user.get("id") else None
 
 
+_MA_BOT = {"t": 0.0, "name": "", "photo": ""}
+
+
+async def miniapp_bot_info() -> dict:
+    """The bot's name and profile photo (small JPEG as a data URL) for the Mini App header - cached for 6 hours."""
+    if time.time() - _MA_BOT["t"] < 6 * 3600 and _MA_BOT["name"]:
+        return {"name": _MA_BOT["name"], "photo": _MA_BOT["photo"]}
+    try:
+        me = await bot.get_me()
+        _MA_BOT["name"] = me.first_name or BOT_NAME
+        photos = await bot.get_user_profile_photos(user_id=me.id, limit=1)
+        if photos.total_count and photos.photos:
+            size = min(photos.photos[0], key=lambda p: abs((p.width or 0) - 160))
+            buf = await bot.download(size.file_id)
+            _MA_BOT["photo"] = "data:image/jpeg;base64," + base64.b64encode(buf.read()).decode()
+        else:
+            _MA_BOT["photo"] = ""
+    except Exception as e:
+        print(f"[miniapp] bot info: {e}")
+        _MA_BOT["name"] = _MA_BOT["name"] or BOT_NAME
+    _MA_BOT["t"] = time.time()
+    return {"name": _MA_BOT["name"], "photo": _MA_BOT["photo"]}
+
+
+async def miniapp_notify_received(uid: int, key: str, row) -> None:
+    """The chat message after a Mini App withdrawal: 'We received your withdrawal request' + the details."""
+    ud = await get_user_data(uid)
+    curr = ((ud or {}).get('currency') or "USD")
+    mk = method_key_from_db(row['method']) or key
+    meta = WITHDRAW_FLOW_META.get(mk) or WITHDRAW_FLOW_META.get(key) or {"icon": ICON_ULTRA_GW, "fb": "💳", "addr_label": "Details"}
+    emoji = tg(meta["icon"], meta["fb"])
+    if mk == "redeem":
+        addr_line = f'{tg(ICON_REDEEM, "🎁")} <i>Your Google Play code (INR) will be sent to you here.</i>\n'
+    else:
+        addr_line = f'{emoji} <b>{meta["addr_label"]}:</b> <code>{_esc(row["payment_address"] or "")}</code>\n'
+    fee = float(row['fee'] or 0)
+    text = (
+        f'{E_OK} <b>We received your withdrawal request</b>\n'
+        '━━━━━━━━━━━━━━━━━━\n'
+        f'🧾 <b>Request:</b> #{row["id"]}\n'
+        f'{emoji} <b>Method:</b> {method_pretty_label(row["method"])}\n'
+        f'{addr_line}'
+        f'{E_MONEY} <b>You receive:</b> {format_currency(float(row["amount"] or 0), curr)}\n'
+        f'{tg("5350387571199319521", "🏷")} <b>Fee:</b> {format_currency(fee, curr) if fee > 0 else "No fee"}\n'
+        f'{E_TIME} <b>Status:</b> Processing\n\n'
+        "<i>We'll message you here as soon as it's paid.</i>"
+    )
+    try:
+        await bot.send_message(uid, text, parse_mode=ParseMode.HTML, reply_markup=get_back_inline_keyboard())
+    except Exception as e:
+        print(f"[miniapp] received message failed: {e}")
+
+
 def _ma_plain(text) -> str:
     t = re.sub(r"<[^>]+>", "", str(text or ""))
     t = html.unescape(t).strip()
@@ -23534,8 +23587,9 @@ def _ma_plain(text) -> str:
 
 
 class _MiniAppMsg:
-    def __init__(self, owner, chat_id: int):
+    def __init__(self, owner, chat_id: int, quiet: bool = False):
         self._owner = owner
+        self._quiet = quiet
         self.chat = SimpleNamespace(id=chat_id)
         self.message_id = 0
 
@@ -23544,6 +23598,8 @@ class _MiniAppMsg:
 
     async def answer(self, text, **kwargs):
         self._owner.texts.append(text)
+        if self._quiet:
+            return None
         try:
             return await bot.send_message(self.chat.id, text, **kwargs)
         except Exception as e:
@@ -23553,7 +23609,7 @@ class _MiniAppMsg:
 class _MiniAppCall:
     """Stand-in for a CallbackQuery so the normal withdraw code runs unchanged for the Mini App:
     popups are collected (they become the error shown in the app), a message edit is sent to the user's chat."""
-    def __init__(self, tg_user: dict):
+    def __init__(self, tg_user: dict, quiet: bool = False):
         uid = int(tg_user["id"])
         first, last = str(tg_user.get("first_name") or ""), str(tg_user.get("last_name") or "")
         self.from_user = SimpleNamespace(id=uid, username=tg_user.get("username") or None, first_name=first,
@@ -23561,7 +23617,7 @@ class _MiniAppCall:
         self.data = None
         self.alerts = []
         self.texts = []
-        self.message = _MiniAppMsg(self, uid)
+        self.message = _MiniAppMsg(self, uid, quiet)
 
     async def answer(self, text=None, show_alert=False, **kwargs):
         if text and show_alert:
@@ -23597,6 +23653,7 @@ async def miniapp_state(uid: int, tg_user: dict) -> dict:
         methods.append(m)
     first = str(tg_user.get("first_name") or "")
     return {"ok": True, "data": {
+        "bot": await miniapp_bot_info(),
         "user": {"name": first[:24]},
         "balance": format_currency(bal, curr), "min": format_currency(MIN_WITHDRAWAL_AMT, curr),
         "enough": bal >= MIN_WITHDRAWAL_AMT, "withdrawals_on": bool(WITHDRAWAL_STATUS),
@@ -23631,17 +23688,19 @@ async def miniapp_withdraw(uid: int, tg_user: dict, body: dict) -> dict:
     try:
         async with db_pool.acquire() as conn:
             before = int(await conn.fetchval("SELECT COALESCE(MAX(id), 0) FROM withdrawals WHERE user_id=$1", uid) or 0)
-        fake = _MiniAppCall(tg_user)
+        fake = _MiniAppCall(tg_user, quiet=(key != "ultra"))     # Ultra keeps its own paid / failed messages
         if key == "ultra":
             await perform_ultra_withdraw(fake, detail)
         else:
             await process_withdraw_request(fake, key, detail)
         async with db_pool.acquire() as conn:
-            row = await conn.fetchrow("SELECT id, amount, method, status FROM withdrawals WHERE user_id=$1 AND id>$2 "
-                                      "ORDER BY id DESC LIMIT 1", uid, before)
+            row = await conn.fetchrow("SELECT id, amount, method, status, fee, payment_address FROM withdrawals "
+                                      "WHERE user_id=$1 AND id>$2 ORDER BY id DESC LIMIT 1", uid, before)
     finally:
         _MA_BUSY.discard(uid)
     if row:
+        if row['status'] != 'paid':
+            asyncio.create_task(miniapp_notify_received(uid, key, row))
         ud = await get_user_data(uid)
         curr = ((ud or {}).get('currency') or "USD")
         return {"ok": True, "data": {"id": row['id'], "payout": format_currency(float(row['amount'] or 0), curr),

@@ -130,39 +130,92 @@ background:linear-gradient(135deg,#34f0bf,#22d3a6 45%,#3b82f6);box-shadow:0 10px
 .sk{height:16px;border-radius:8px;background:linear-gradient(90deg,rgba(255,255,255,.06),rgba(255,255,255,.14),rgba(255,255,255,.06));background-size:200% 100%;animation:sk 1.2s infinite}
 @keyframes sk{to{background-position:-200% 0}}
 .hide{display:none!important}
+.logo img{width:100%;height:100%;border-radius:14px;object-fit:cover}
+.logo.pic{background:none;box-shadow:0 6px 20px rgba(0,0,0,.35)}
+.tile img.lg{width:38px;height:38px;object-fit:contain}
+.tile.upi img.lg{width:42px;height:auto}
+.snd{width:34px;height:34px;border-radius:50%;display:grid;place-items:center;cursor:pointer;margin-left:8px;flex:0 0 34px}
+.snd svg{width:17px;height:17px;fill:none;stroke:#e6ecff;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+.proc{position:fixed;inset:0;z-index:9;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:18px;
+background:rgba(5,9,24,.55);backdrop-filter:blur(14px) saturate(140%);-webkit-backdrop-filter:blur(14px) saturate(140%);opacity:0;pointer-events:none;transition:opacity .25s}
+.proc.on{opacity:1;pointer-events:auto}
+.orb{width:110px;height:110px;border-radius:50%;position:relative;display:grid;place-items:center}
+.orb:before{content:"";position:absolute;inset:0;border-radius:50%;padding:4px;background:conic-gradient(from 0deg,#22d3a6,#3b82f6,#8b5cf6,#22d3a6);
+-webkit-mask:linear-gradient(#000 0 0) content-box,linear-gradient(#000 0 0);-webkit-mask-composite:xor;mask-composite:exclude;animation:spin 1.1s linear infinite}
+.orb:after{content:"";position:absolute;inset:14px;border-radius:50%;background:radial-gradient(circle at 35% 30%,rgba(255,255,255,.55),rgba(34,211,166,.25) 45%,rgba(59,130,246,.12) 70%);
+box-shadow:0 0 40px rgba(34,211,166,.45),inset 0 0 20px rgba(255,255,255,.25);animation:breathe 1.6s ease-in-out infinite}
+.orb .coin{position:relative;z-index:1;font-size:30px;filter:drop-shadow(0 2px 6px rgba(0,0,0,.35))}
+@keyframes spin{to{transform:rotate(360deg)}}
+@keyframes breathe{0%,100%{transform:scale(.92);opacity:.85}50%{transform:scale(1.04);opacity:1}}
+.proc b{font-size:17px}
+.proc span{color:var(--muted);font-size:13px;margin-top:-10px}
+.dots:after{content:"";animation:dots 1.2s steps(4) infinite}
+@keyframes dots{0%{content:""}25%{content:"."}50%{content:".."}75%{content:"..."}}
 </style>
 </head>
 <body>
 <div class="bg"><div class="blob b1"></div><div class="blob b2"></div><div class="blob b3"></div></div>
 <div class="wrap" id="app">
 <div class="top">
-<div class="logo">GW</div>
-<div><h1>Withdraw</h1><p>Gmail Wallet</p></div>
+<div class="logo" id="botpic">GW</div>
+<div><h1>Withdraw</h1><p id="botname">Gmail Wallet</p></div>
 <div class="me glass hide" id="me"><div class="av" id="av">A</div><span id="uname"></span></div>
+<div class="snd glass" id="snd" title="Sound"></div>
 </div>
 <div id="view"></div>
 </div>
 <div class="scrim" id="scrim"></div>
 <div class="sheet" id="sheet"><div class="grab"></div><div id="sheetBody"></div></div>
+<div class="proc" id="proc"><div class="orb"><span class="coin">💸</span></div><b class="dots">Sending your request</b><span>Please keep this page open</span></div>
 <script>
 const ICONS = {
 usdt: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><g fill="none" fill-rule="evenodd"><circle cx="16" cy="16" r="16" fill="#26A17B"/><path fill="#FFF" d="M17.922 17.383v-.002c-.11.008-.677.042-1.942.042-1.01 0-1.721-.03-1.971-.042v.003c-3.888-.171-6.79-.848-6.79-1.658 0-.809 2.902-1.486 6.79-1.66v2.644c.254.018.982.061 1.988.061 1.207 0 1.812-.05 1.925-.06v-2.643c3.88.173 6.775.85 6.775 1.658 0 .81-2.895 1.485-6.775 1.657m0-3.59v-2.366h5.414V7.819H8.595v3.608h5.414v2.365c-4.4.202-7.709 1.074-7.709 2.118 0 1.044 3.309 1.915 7.709 2.118v7.582h3.913v-7.584c4.393-.202 7.694-1.073 7.694-2.116 0-1.043-3.301-1.914-7.694-2.117"/></g></svg>`, ltc: `<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32"><g fill="none" fill-rule="evenodd"><circle cx="16" cy="16" r="16" fill="#BFBBBB"/><path fill="#FFF" d="M10.427 19.214L9 19.768l.688-2.759 1.444-.58L13.213 8h5.129l-1.519 6.196 1.41-.571-.68 2.75-1.427.571-.848 3.483H23L22.127 24H9.252z"/></g></svg>`, bnb: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><g fill="none"><circle cx="16" cy="16" r="16" fill="#F3BA2F"/><path fill="#FFF" d="M12.116 14.404L16 10.52l3.886 3.886 2.26-2.26L16 6l-6.144 6.144 2.26 2.26zM6 16l2.26-2.26L10.52 16l-2.26 2.26L6 16zm6.116 1.596L16 21.48l3.886-3.886 2.26 2.259L16 26l-6.144-6.144-.003-.003 2.263-2.257zM21.48 16l2.26-2.26L26 16l-2.26 2.26L21.48 16zm-3.188-.002h.002V16L16 18.294l-2.291-2.29-.004-.004.004-.003.401-.402.195-.195L16 13.706l2.293 2.293z"/></g></svg>`,
 gpay: `<svg viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><path d="M3.963 7.235A3.963 3.963 0 00.422 9.419a3.963 3.963 0 000 3.559 3.963 3.963 0 003.541 2.184c1.07 0 1.97-.352 2.627-.957.748-.69 1.18-1.71 1.18-2.916a4.722 4.722 0 00-.07-.806H3.964v1.526h2.14a1.835 1.835 0 01-.79 1.205c-.356.241-.814.379-1.35.379-1.034 0-1.911-.697-2.225-1.636a2.375 2.375 0 010-1.517c.314-.94 1.191-1.636 2.225-1.636a2.152 2.152 0 011.52.594l1.132-1.13a3.808 3.808 0 00-2.652-1.033zm6.501.55v6.9h.886V11.89h1.465c.603 0 1.11-.196 1.522-.588a1.911 1.911 0 00.635-1.464 1.92 1.92 0 00-.635-1.456 2.125 2.125 0 00-1.522-.598zm2.427.85a1.156 1.156 0 01.823.365 1.176 1.176 0 010 1.686 1.171 1.171 0 01-.877.357H11.35V8.635h1.487a1.156 1.156 0 01.054 0zm4.124 1.175c-.842 0-1.477.308-1.907.925l.781.491c.288-.417.68-.626 1.175-.626a1.255 1.255 0 01.856.323 1.009 1.009 0 01.366.785v.202c-.34-.193-.774-.289-1.3-.289-.617 0-1.11.145-1.479.434-.37.288-.554.677-.554 1.165a1.476 1.476 0 00.525 1.156c.35.308.785.463 1.305.463.61 0 1.098-.27 1.465-.81h.038v.655h.848v-2.909c0-.61-.19-1.09-.568-1.44-.38-.35-.896-.525-1.551-.525zm2.263.154l1.946 4.422-1.098 2.38h.915L24 9.963h-.965l-1.368 3.391h-.02l-1.406-3.39zm-2.146 2.368c.494 0 .88.11 1.156.33 0 .372-.147.696-.44.973a1.413 1.413 0 01-.997.414 1.081 1.081 0 01-.69-.232.708.708 0 01-.293-.578c0-.257.12-.47.363-.647.24-.173.54-.26.9-.26Z"/></svg>`, phonepe: `<svg viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><path d="M10.206 9.941h2.949v4.692c-.402.201-.938.268-1.34.268-1.072 0-1.609-.536-1.609-1.743V9.941zm13.47 4.816c-1.523 6.449-7.985 10.442-14.433 8.919C2.794 22.154-1.199 15.691.324 9.243 1.847 2.794 8.309-1.199 14.757.324c6.449 1.523 10.442 7.985 8.919 14.433zm-6.231-5.888a.887.887 0 0 0-.871-.871h-1.609l-3.686-4.222c-.335-.402-.871-.536-1.407-.402l-1.274.401c-.201.067-.268.335-.134.469l4.021 3.82H6.386c-.201 0-.335.134-.335.335v.67c0 .469.402.871.871.871h.938v3.217c0 2.413 1.273 3.82 3.418 3.82.67 0 1.206-.067 1.877-.335v2.145c0 .603.469 1.072 1.072 1.072h.938a.432.432 0 0 0 .402-.402V9.874h1.542c.201 0 .335-.134.335-.335v-.67z"/></svg>`, paytm: `<svg viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><path d="M15.85 8.167a.204.204 0 0 0-.04.004c-.68.19-.543 1.148-1.781 1.23h-.12a.23.23 0 0 0-.052.005h-.001a.24.24 0 0 0-.184.235v1.09c0 .134.106.241.237.241h.645v4.623c0 .132.104.238.233.238h1.058a.236.236 0 0 0 .233-.238v-4.623h.6c.13 0 .236-.107.236-.241v-1.09a.239.239 0 0 0-.236-.24h-.612V8.386a.218.218 0 0 0-.216-.22zm4.225 1.17c-.398 0-.762.15-1.042.395v-.124a.238.238 0 0 0-.234-.224h-1.07a.24.24 0 0 0-.236.242v5.92a.24.24 0 0 0 .236.242h1.07c.12 0 .217-.091.233-.209v-4.25a.393.393 0 0 1 .371-.408h.196a.41.41 0 0 1 .226.09.405.405 0 0 1 .145.319v4.074l.004.155a.24.24 0 0 0 .237.241h1.07a.239.239 0 0 0 .235-.23l-.001-4.246c0-.14.062-.266.174-.34a.419.419 0 0 1 .196-.068h.198c.23.02.37.2.37.408.005 1.396.004 2.8.004 4.224a.24.24 0 0 0 .237.241h1.07c.13 0 .236-.108.236-.241v-4.543c0-.31-.034-.442-.08-.577a1.601 1.601 0 0 0-1.51-1.09h-.015a1.58 1.58 0 0 0-1.152.5c-.291-.308-.7-.5-1.153-.5zM.232 9.4A.234.234 0 0 0 0 9.636v5.924c0 .132.096.238.216.241h1.09c.13 0 .237-.107.237-.24l.004-1.658H2.57c.857 0 1.453-.605 1.453-1.481v-1.538c0-.877-.596-1.484-1.453-1.484H.232zm9.032 0a.239.239 0 0 0-.237.241v2.47c0 .94.657 1.608 1.579 1.608h.675s.016 0 .037.004a.253.253 0 0 1 .222.253c0 .13-.096.235-.219.251l-.018.004-.303.006H9.739a.239.239 0 0 0-.236.24v1.09a.24.24 0 0 0 .236.242h1.75c.92 0 1.577-.669 1.577-1.608v-4.56a.239.239 0 0 0-.236-.24h-1.07a.239.239 0 0 0-.236.24c-.005.787 0 1.525 0 2.255a.253.253 0 0 1-.25.25h-.449a.253.253 0 0 1-.25-.255c.005-.754-.005-1.5-.005-2.25a.239.239 0 0 0-.236-.24zm-4.004.006a.232.232 0 0 0-.238.226v1.023c0 .132.113.24.252.24h1.413c.112.017.2.1.213.23v.14c-.013.124-.1.214-.207.224h-.7c-.93 0-1.594.63-1.594 1.515v1.269c0 .88.57 1.506 1.495 1.506h1.94c.348 0 .63-.27.63-.6v-4.136c0-1.004-.508-1.637-1.72-1.637zm-3.713 1.572h.678c.139 0 .25.115.25.256v.836a.253.253 0 0 1-.25.256h-.1c-.192.002-.386 0-.578 0zm4.67 1.977h.445c.139 0 .252.108.252.24v.932a.23.23 0 0 1-.014.076.25.25 0 0 1-.238.164h-.445a.247.247 0 0 1-.252-.24v-.933c0-.132.113-.239.252-.239Z"/></svg>`,
 gift: `<svg viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="8" width="18" height="13" rx="2"/><path d="M3 12h18M12 8v13"/><path d="M12 8c-1.5-3-5-3.5-5-1.2C7 8 9.5 8 12 8zm0 0c1.5-3 5-3.5 5-1.2C17 8 14.5 8 12 8z"/></svg>`,
-bolt: `<svg viewBox="0 0 24 24" fill="#fff"><path d="M13.5 2 4 13.5h6.5L9 22l11-12.5h-6.8L13.5 2z"/></svg>`
+bolt: `<svg viewBox="0 0 24 24" fill="#fff"><path d="M13.5 2 4 13.5h6.5L9 22l11-12.5h-6.8L13.5 2z"/></svg>`,
+gplay: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 283"><path fill="#ea4335" d="M119.553 134.916L1.06 259.061a32.14 32.14 0 0 0 47.062 19.071l133.327-75.934z"/><path fill="#fbbc04" d="M239.37 113.814L181.715 80.79l-64.898 56.95l65.162 64.28l57.216-32.67a31.345 31.345 0 0 0 0-55.537z"/><path fill="#4285f4" d="M1.06 23.487A30.6 30.6 0 0 0 0 31.61v219.327a32.3 32.3 0 0 0 1.06 8.124l122.555-120.966z"/><path fill="#34a853" d="m120.436 141.274l61.278-60.483L48.564 4.503A32.85 32.85 0 0 0 32.051 0C17.644-.028 4.978 9.534 1.06 23.399z"/></svg>`,
+sndOn: `<svg viewBox="0 0 24 24"><path d="M11 5 6 9H3v6h3l5 4z"/><path d="M15.5 8.5a5 5 0 0 1 0 7M18.5 5.5a9 9 0 0 1 0 13"/></svg>`,
+sndOff: `<svg viewBox="0 0 24 24"><path d="M11 5 6 9H3v6h3l5 4z"/><path d="m16 9 5 6M21 9l-5 6"/></svg>`
 };
+// The official UPI logo (cloudflare/logos/upi.png in the repo). Until it is added, the text tile is shown.
+const UPI_LOGO = "https://raw.githubusercontent.com/adarsh1207gmail/gmailbot/main/cloudflare/logos/upi.png";
 const tg = window.Telegram && window.Telegram.WebApp;
 const DEMO = new URLSearchParams(location.search).has("demo");
 let S = null, cur = null, busy = false;
+let AC = null, MUTED = false;
+try{ MUTED = localStorage.getItem("gw_mute") === "1"; }catch(e){}
+function audio(){ if(!AC){ try{ AC = new (window.AudioContext||window.webkitAudioContext)(); }catch(e){ return null; } }
+if(AC.state === "suspended") AC.resume().catch(()=>{}); return AC; }
+document.addEventListener("pointerdown", audio, {once:true, capture:true});
+function tone(freq, start, dur, type, vol, slideTo){
+const a = audio(); if(!a || MUTED) return;
+const t = a.currentTime + start, o = a.createOscillator(), g = a.createGain();
+o.type = type || "sine"; o.frequency.setValueAtTime(freq, t);
+if(slideTo) o.frequency.exponentialRampToValueAtTime(slideTo, t + dur);
+g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(vol || 0.12, t + 0.012);
+g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+o.connect(g).connect(a.destination); o.start(t); o.stop(t + dur + 0.02);
+}
+const SFX = {
+tap(){ tone(1250, 0, 0.05, "sine", 0.05); },
+open(){ tone(420, 0, 0.12, "sine", 0.08, 760); },
+close(){ tone(700, 0, 0.1, "sine", 0.06, 380); },
+send(){ tone(520, 0, 0.09, "triangle", 0.07); tone(780, 0.07, 0.12, "triangle", 0.06); },
+ok(){ [[1046.5,0],[1318.5,.09],[1568,.18],[2093,.29]].forEach(([f,s])=>tone(f, s, 0.5, "triangle", 0.09)); tone(523.25, 0, .7, "sine", 0.05); },
+err(){ tone(196, 0, 0.12, "square", 0.05); tone(165, 0.14, 0.18, "square", 0.05); }
+};
+function sfx(n){ try{ SFX[n] && SFX[n](); }catch(e){} }
+function paintSnd(){ const b = document.getElementById("snd"); if(b) b.innerHTML = MUTED ? ICONS.sndOff : ICONS.sndOn; }
 function esc(s){return String(s ?? "").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]))}
-function haptic(kind){try{ if(!tg||!tg.HapticFeedback) return;
+function haptic(kind){try{ if(kind==="ok") sfx("ok"); else if(kind==="error") sfx("err"); else sfx("tap");
+if(!tg||!tg.HapticFeedback) return;
 if(kind==="ok"||kind==="error"||kind==="warning") tg.HapticFeedback.notificationOccurred(kind==="ok"?"success":kind);
 else tg.HapticFeedback.impactOccurred(kind||"light"); }catch(e){}}
 function tile(key){
-if(key==="upi") return `<div class="tile upi"><span class="w">UPI</span></div>`;
+if(key==="upi") return `<div class="tile upi"><img class="lg" src="${UPI_LOGO}" alt="UPI" onerror="this.outerHTML='<span class=&quot;w&quot;>UPI</span>'"></div>`;
 if(key==="usdt") return `<div class="tile">${ICONS.usdt}<span class="badge">${ICONS.bnb}</span></div>`;
 if(key==="ltc") return `<div class="tile">${ICONS.ltc}</div>`;
-if(key==="redeem") return `<div class="tile gift">${ICONS.gift}</div>`;
+if(key==="redeem") return `<div class="tile">${ICONS.gplay.replace("<svg",'<svg class="lg" style="width:30px;height:30px"')}</div>`;
 return `<div class="tile bolt">${ICONS.bolt}</div>`;
 }
 function upiApps(){
@@ -172,7 +225,7 @@ function sub(m){
 if(m.key==="upi") return `${upiApps()} Any UPI app`;
 if(m.key==="usdt") return `Tether · BNB Smart Chain`;
 if(m.key==="ltc") return `Litecoin network`;
-if(m.key==="redeem") return `INR code, sent in the bot`;
+if(m.key==="redeem") return `Google Play · INR code`;
 return `Instant payout`;
 }
 async function api(op, body){
@@ -203,7 +256,9 @@ return stateScreen("⚠️","Couldn't load",r.error||"Please try again.","Try ag
 S = r.data; render();
 }
 function render(){
-const u = S.user||{};
+const u = S.user||{}, bt = S.bot||{};
+if(bt.photo){ const b = document.getElementById("botpic"); b.classList.add("pic"); b.innerHTML = `<img src="${bt.photo}" alt="">`; }
+if(bt.name) document.getElementById("botname").textContent = bt.name;
 if(u.name){ document.getElementById("me").classList.remove("hide"); document.getElementById("uname").textContent = u.name; document.getElementById("av").textContent = (u.name[0]||"U").toUpperCase(); }
 let banner = "";
 if(!S.withdrawals_on) banner = `<div class="banner off glass"><div class="ic">⛔</div><div><b>Withdrawals are paused</b><span>Please check back a little later.</span></div></div>`;
@@ -233,7 +288,7 @@ function openSheet(key){
 cur = S.methods.find(m=>m.key===key); if(!cur) return;
 const needs = !!cur.input;
 document.getElementById("sheetBody").innerHTML = `
-<div class="sh">${tile(cur.key)}<div><h3>${esc(cur.label)}</h3><p>${cur.key==="upi"?"Paid to your UPI ID":cur.key==="redeem"?"Redeem code in INR":cur.key==="ultra"?"Instant payout":"Crypto transfer"}</p></div><button class="x" id="x">×</button></div>
+<div class="sh">${tile(cur.key)}<div><h3>${esc(cur.label)}</h3><p>${cur.key==="upi"?"Paid to your UPI ID":cur.key==="redeem"?"Google Play code in INR":cur.key==="ultra"?"Instant payout":"Crypto transfer"}</p></div><button class="x" id="x">×</button></div>
 ${needs?`<div class="field"><label>${esc(cur.input.label)}</label>
 <div class="inp" id="inpw"><input id="inp" class="${cur.input.mono?"mono":""}" placeholder="${esc(cur.input.placeholder)}" autocomplete="off" autocapitalize="off" spellcheck="false" inputmode="${cur.input.mode||"text"}"><button id="paste">Paste</button></div>
 <div class="err" id="err"></div><div class="hint">${esc(cur.input.hint)}</div></div>`
@@ -243,7 +298,7 @@ ${needs?`<div class="field"><label>${esc(cur.input.label)}</label>
 <div class="row total"><span>You receive</span><b>${esc(cur.payout)}</b></div></div>
 <div class="warn">Double-check your details · payments can't be reversed</div>
 <button class="btn" id="go">Withdraw ${esc(cur.payout)}</button>`;
-document.getElementById("scrim").classList.add("on"); document.getElementById("sheet").classList.add("on");
+document.getElementById("scrim").classList.add("on"); document.getElementById("sheet").classList.add("on"); sfx("open");
 document.getElementById("x").onclick = closeSheet;
 document.getElementById("go").onclick = submit;
 const inp = document.getElementById("inp");
@@ -257,6 +312,7 @@ setTimeout(()=>inp.focus(), 350);
 if(tg && tg.BackButton){ tg.BackButton.show(); tg.BackButton.onClick(closeSheet); }
 }
 function closeSheet(){
+if(document.getElementById("sheet").classList.contains("on")) sfx("close");
 document.getElementById("scrim").classList.remove("on"); document.getElementById("sheet").classList.remove("on");
 if(tg && tg.BackButton){ tg.BackButton.hide(); tg.BackButton.offClick(closeSheet); }
 }
@@ -277,7 +333,12 @@ if(!detail) return bad(`Enter your ${cur.input.label}`);
 if(cur.input.pattern && !(new RegExp(cur.input.pattern)).test(detail)) return bad(cur.input.error || "That doesn't look right");
 }
 busy = true; const go = document.getElementById("go"); go.disabled = true; go.textContent = "Submitting…";
+sfx("send"); haptic("medium");
+const proc = document.getElementById("proc"); proc.classList.add("on");
+const t0 = Date.now();
 const r = await api("withdraw", {method: cur.key, detail});
+const wait = 1100 - (Date.now() - t0); if(wait > 0) await new Promise(res=>setTimeout(res, wait));
+proc.classList.remove("on");
 busy = false;
 if(!r.ok){ go.disabled = false; go.textContent = `Withdraw ${cur.payout}`;
 if(r.error==="offline") return bad("The bot is restarting. Please try again in a few seconds.");
@@ -299,17 +360,19 @@ document.getElementById("done").onclick = ()=>{ if(tg && tg.close) tg.close(); e
 }
 function demoApi(op, body){
 return new Promise(res=>setTimeout(()=>{
-if(op==="state") res({ok:true,data:{user:{name:"Aarav"},balance:"₹1,240.50",min:"₹150.00",enough:true,withdrawals_on:true,pending:null,
+if(op==="state") res({ok:true,data:{bot:{name:"Gmail Wallet"},user:{name:"Aarav"},balance:"₹1,240.50",min:"₹150.00",enough:true,withdrawals_on:true,pending:null,
 methods:[
 {key:"upi",label:"UPI",fee:"₹5.00",fee_zero:false,payout:"₹1,235.50",ok:true,input:{label:"UPI ID",placeholder:"username@upi",hint:"Example: 9876543210@paytm",pattern:"^[A-Za-z0-9._\\-]{2,64}@[A-Za-z0-9]{2,32}$",error:"That is not a valid UPI ID"}},
 {key:"usdt",label:"USDT",fee:"₹40.00",fee_zero:false,payout:"₹1,200.50",ok:true,input:{label:"USDT BEP-20 address",placeholder:"0x…",hint:"Starts with 0x · 42 characters",mono:true,pattern:"^0x[a-fA-F0-9]{40}$",error:"Not a valid BEP-20 address"}},
 {key:"ltc",label:"Litecoin",fee:"₹20.00",fee_zero:false,payout:"₹1,220.50",ok:true,input:{label:"Litecoin address",placeholder:"ltc1… or L…",hint:"Crypto transfers can't be reversed",mono:true}},
-{key:"redeem",label:"Redeem Code",fee:"₹10.00",fee_zero:false,payout:"₹1,230.50",ok:true,note:"Your code will be in INR (₹) and is sent to you in the bot once it's approved."},
+{key:"redeem",label:"Redeem Code",fee:"₹10.00",fee_zero:false,payout:"₹1,230.50",ok:true,note:"A Google Play redeem code in INR (₹). It's sent to you in the bot once approved."},
 {key:"ultra",label:"Ultra Gateway",fee:"₹0.00",fee_zero:true,payout:"₹1,240.50",ok:true,input:{label:"Ultra Gateway number",placeholder:"Your Ultra number",hint:"Get an account at ultra-pay.store"}}],
 history:[{id:1042,method:"UPI",amount:"₹980.00",status:"paid",date:"20 Dec"},{id:1017,method:"USDT BEP-20",amount:"₹1,450.00",status:"paid",date:"12 Dec"},{id:996,method:"Litecoin",amount:"₹610.00",status:"rejected",date:"3 Dec"}]}});
 else res({ok:true,data:{id:1043,payout:S.methods.find(m=>m.key===body.method).payout,method:S.methods.find(m=>m.key===body.method).label,instant:body.method==="ultra"}});
 }, op==="state"?500:900));
 }
+paintSnd();
+document.getElementById("snd").onclick = ()=>{ MUTED = !MUTED; try{ localStorage.setItem("gw_mute", MUTED?"1":"0"); }catch(e){} paintSnd(); if(!MUTED) sfx("tap"); };
 if(tg){ try{ tg.ready(); tg.expand(); tg.setHeaderColor("#070b1a"); tg.setBackgroundColor("#070b1a"); if(tg.disableVerticalSwipes) tg.disableVerticalSwipes(); }catch(e){} }
 if(!DEMO && (!tg || !tg.initData)) stateScreen("🔒","Open from the bot","Tap the Withdraw button inside Gmail Wallet to open this page.");
 else load();
