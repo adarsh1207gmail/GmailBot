@@ -365,7 +365,8 @@ MENU_BUTTONS = {
     "Setter", "🔴 Bot Status: OFF", "🟢 Bot Status: ON", "🟢 Ref Status: ON", "🔴 Ref Status: OFF", "Validator", "Transfer Admin",
     "Manage Workers", "Manage Payers", "Dustbin", "Videos", "Holder", "Referral Panel", "Gift Codes", "Bot Settings", "Website Sync", "Automation",
     "Bot Status: ON", "Bot Status: OFF", "Ref Status: ON", "Ref Status: OFF", "Penaltize", "Bot Wallet",
-    "Notifications", "Prize Giveaway", "Partners"
+    "Notifications", "Prize Giveaway", "Partners",
+    "Task Manager", "Reviews", "Withdrawals", "Users", "Stats", "Workers", "Growth", "Settings", "Automation Center"
 }
 
 # ============================================
@@ -1006,8 +1007,8 @@ PREMIUM_EMOJI = {
     # --- Gift Code panel: paste premium ids here (send /emojiid, then send the premium emoji) ---
     # Until then the gift UI automatically uses 🎉 / 🔒 / 🔓 (which already have ids).
     "🎁": "5278467510604160626",
-    "⏸": "",
-    "▶️": "",
+    "⏸": "5846024087033353251",
+    "▶️": "5775981206319402773",
     # --- Prize Giveaway: paste premium ids here (send /emojiid, then send the premium emoji) ---
     "💎": "5039816072253932764",
     "🥇": "5440539497383087970",
@@ -1019,6 +1020,36 @@ PREMIUM_EMOJI = {
     "🎟": "5444856076954520455",
     "🔔": "5262844652964303985",
     "🎰": "5436386989857320953",
+    # --- added 2026-12-24 (sent by the admin) ---
+    "◀️": "5877536313623711363",
+    "⏭": "5832251986635920010",
+    "🔙": "5352759161945867747",
+    "↩️": "5875082500023258804",
+    "🧾": "5418077986656112171",
+    "📄": "5197269100878907942",
+    "🏧": "5193177581888755275",
+    "1⃣": "5794182096603847292",
+    "2⃣": "5794303034292968945",
+    "3⃣": "5794031944547178894",
+    "4⃣": "5793901252987330401",
+    "5⃣": "5794066823976592976",
+    "6⃣": "5794235255414069703",
+    "7⃣": "5794030595927448202",
+    "8⃣": "5794426162415409242",
+    "9⃣": "5793905801357695657",
+    "👇": "5470177992950946662",
+    "⏱": "5776213190387961618",
+    "🕒": "5776213190387961618",
+    "🌾": "5807512880521679546",
+    "🔁": "5224450179368767019",
+    "🤝": "5357080225463149588",
+    "⛔": "5260293700088511294",
+    "⚫": "5445267414562389170",
+    "🔘": "5341715473882955310",
+    "🧩": "5231012545799666522",
+    "📖": "5471930335312747865",
+    "📬": "5445221832074483553",
+    "📈": "5197503331215361533",
 }
 
 def _pe_norm(s: str) -> str:
@@ -2077,8 +2108,9 @@ def hold_has_2fa(h: dict) -> bool:
     return len(re.sub(r"[^A-Za-z2-7]", "", str(h.get('twofa_key') or ''))) >= 16
 
 
-def get_hold_card_keyboard(h: dict, live_code: str = None) -> InlineKeyboardMarkup:
-    """Admin hold card buttons. live_code: the 6-digit code shown (and copied) in place of 'Live Code' for ~30s."""
+def get_hold_card_keyboard(h: dict, live_code: str = None, pager=None) -> InlineKeyboardMarkup:
+    """Admin hold card buttons. live_code: the 6-digit code shown (and copied) in place of 'Live Code' for ~30s.
+    pager: (pager id, index, total) adds the ◀ 3/120 ▶ row and 'Show all at once' of the one-card-at-a-time view."""
     kb = InlineKeyboardBuilder()
     creds = hold_creds_text(h)
     if len(creds) <= 256:
@@ -2104,7 +2136,31 @@ def get_hold_card_keyboard(h: dict, live_code: str = None) -> InlineKeyboardMark
         kb.adjust(first_row, 2)
     else:
         kb.adjust(first_row)
+    if pager:
+        pid, idx, total = pager
+        nav = []
+        if idx > 0:
+            nav.append(InlineKeyboardButton(text="Prev", icon_custom_emoji_id=pe_id("◀️") or None, callback_data=f"hp:{pid}:{idx - 1}"))
+        nav.append(InlineKeyboardButton(text=f"{idx + 1}/{total}", callback_data="tm_noop"))
+        if idx < total - 1:
+            nav.append(InlineKeyboardButton(text="Next", icon_custom_emoji_id=pe_id("▶️") or None, callback_data=f"hp:{pid}:{idx + 1}"))
+        kb.row(*nav)
+        kb.row(InlineKeyboardButton(text=f"Show all {total} at once", icon_custom_emoji_id=pe_id("📋") or "5197269100878907942",
+                                    callback_data=f"hp_all:{pid}"))
     return kb.as_markup()
+
+
+HOLD_PAGERS = {}        # pager id -> {"ids": [hold ids], "made": time}
+HOLD_PAGER_MSG = {}     # (chat_id, message_id) -> (pager id, index)
+_HP_SEQ = [0]
+
+
+def hold_pager_of(chat_id: int, message_id: int):
+    """(pager id, index, total) when this admin message is a one-card-at-a-time view, else None."""
+    pg = HOLD_PAGER_MSG.get((chat_id, message_id))
+    if not pg or pg[0] not in HOLD_PAGERS:
+        return None
+    return pg[0], pg[1], len(HOLD_PAGERS[pg[0]]["ids"])
 
 async def refresh_hold_card_message(chat_id: int, message_id: int, hold_id: int):
     """Re-renders an admin hold card in place (after send / release / reject)."""
@@ -2114,7 +2170,7 @@ async def refresh_hold_card_message(chat_id: int, message_id: int, hold_id: int)
     try:
         await bot.edit_message_text(
             text=render_hold_card(h), chat_id=chat_id, message_id=message_id,
-            parse_mode=ParseMode.HTML, reply_markup=get_hold_card_keyboard(h)
+            parse_mode=ParseMode.HTML, reply_markup=get_hold_card_keyboard(h, pager=hold_pager_of(chat_id, message_id))
         )
     except Exception as e:
         if "message is not modified" not in str(e):
@@ -3117,6 +3173,9 @@ class AdminState(StatesGroup):
     waiting_for_unassign_user_id = State()
     waiting_for_clear_all_code = State()
     waiting_for_find_id_query = State()
+    waiting_for_tm_find = State()
+    waiting_for_user_lookup = State()
+    waiting_for_user_amount = State()
     waiting_for_validator_key = State()
     waiting_for_transfer_admin_id = State()
     waiting_for_support_reply = State()
@@ -5224,68 +5283,49 @@ def get_currency_keyboard():
     return kb.as_markup()
 
 def get_admin_menu_keyboard():
+    """The admin menu: 12 groups + Main Menu. Every older tool is inside one of the groups (old button texts still work)."""
     kb = ReplyKeyboardBuilder()
-
-    kb.button(text="Add Task", icon_custom_emoji_id="5397916757333654639", style="success")
-    kb.button(text="Tasks", icon_custom_emoji_id="5197269100878907942", style="primary")
-
-    kb.button(text="Available Tasks", icon_custom_emoji_id="5416081784641168838", style="primary")
-    kb.button(text="Pending Reviews", icon_custom_emoji_id="5395444784611480792", style="primary")
+    kb.button(text="Tasks", icon_custom_emoji_id="5197269100878907942", style="success")
+    kb.button(text="Reviews", icon_custom_emoji_id="5395444784611480792", style="primary")
     kb.button(text="Holder", icon_custom_emoji_id="5472027899789843495", style="primary")
-
-    kb.button(text="Pending Withdrawals", icon_custom_emoji_id="5444856076954520455", style="primary")
-    kb.button(text="Bot Wallet", icon_custom_emoji_id=pe_id("💼") or None, style="success")
-    kb.button(text="Chat", icon_custom_emoji_id="5265079444707486638", style="primary")
-
-    kb.button(text="Unassign Tasks", icon_custom_emoji_id="5262529363710060188", style="danger")
-    kb.button(text="Find ID", icon_custom_emoji_id="5307843983102204243", style="primary")
-
-    kb.button(text="Add Balance", icon_custom_emoji_id="5397916757333654639", style="success")
-    kb.button(text="Cut Balance", icon_custom_emoji_id="5240241223632954241", style="danger")
-    kb.button(text="Penaltize", icon_custom_emoji_id="5420323339723881652", style="danger")
-    kb.button(text="Check Balance", icon_custom_emoji_id="5215420556089776398", style="primary")
-    kb.button(text="Top Balances", icon_custom_emoji_id="6183525361637136222", style="primary")
-    kb.button(text="Ban User", icon_custom_emoji_id="5240241223632954241", style="danger")
-    kb.button(text="Unban User", icon_custom_emoji_id="6217663806110175239", style="success")
+    kb.button(text="Withdrawals", icon_custom_emoji_id="5444856076954520455", style="primary")
+    kb.button(text="Users", icon_custom_emoji_id="5870458774455587120", style="primary")
+    kb.button(text="Stats", icon_custom_emoji_id="5244837092042750681", style="primary")
     kb.button(text="Broadcast", icon_custom_emoji_id="5332724926216428039", style="primary")
-    kb.button(text="Change Values", icon_custom_emoji_id="5893161718179173515", style="primary")
-    kb.button(text="Remove Task", icon_custom_emoji_id="5262529363710060188", style="danger")
-    kb.button(text="Transactions", icon_custom_emoji_id="5445353829304387411", style="primary")
-    kb.button(text="View Stats", icon_custom_emoji_id="5244837092042750681", style="primary")
-
-    kb.button(text="Bot Status: ON" if BOT_STATUS else "Bot Status: OFF",
-              icon_custom_emoji_id=(pe_id("🟢") if BOT_STATUS else pe_id("🔴")) or None,
-              style="danger" if BOT_STATUS else "success")
-
-    kb.button(text="Ref Status: ON" if REF_STATUS else "Ref Status: OFF",
-              icon_custom_emoji_id=(pe_id("🟢") if REF_STATUS else pe_id("🔴")) or None,
-              style="success" if REF_STATUS else "danger")
-
-    kb.button(text="Notifications", icon_custom_emoji_id=ICON_NOTIF_ON, style="primary")
-
-    kb.button(text="Validator", icon_custom_emoji_id="5893161718179173515", style="primary")
-
-    kb.button(text="Dustbin", icon_custom_emoji_id="5309832892262654231", style="danger")
-    kb.button(text="Bulk Reject", icon_custom_emoji_id="5240241223632954241", style="danger")
-    kb.button(text="Videos", icon_custom_emoji_id="5305265301917549162", style="primary")
-
-    kb.button(text="Manage Workers", icon_custom_emoji_id="5264713049637409446", style="primary")
-    kb.button(text="Manage Payers", icon_custom_emoji_id=pe_id("💳") or pe_id("💸") or None, style="primary")
-    kb.button(text="Transfer Admin", icon_custom_emoji_id="5217822164362739968", style="danger")
-
-    kb.button(text="Referral Panel", icon_custom_emoji_id="5391292736647209211", style="success")
-    kb.button(text="Gift Codes", icon_custom_emoji_id=pe_id("🎁") or pe_id("🎉") or None, style="success")
-    kb.button(text="Bot Settings", icon_custom_emoji_id=pe_id("🤖") or None, style="primary")
-    kb.button(text="Website Sync", icon_custom_emoji_id=pe_id("🌐") or None, style="primary")
-    kb.button(text="Automation", icon_custom_emoji_id=pe_id("🤖") or pe_id("⚡") or None, style="success")
-    kb.button(text="Prize Giveaway", icon_custom_emoji_id=pe_id("🎁") or pe_id("🎉") or None, style="success")
-    kb.button(text="Partners", icon_custom_emoji_id=pe_id("🤝") or None, style="success")
-    kb.button(text="Help Center", icon_custom_emoji_id="5443038326535759644", style="success")
-    kb.button(text="Setter", icon_custom_emoji_id="5471960722206366390", style="primary")
+    kb.button(text="Workers", icon_custom_emoji_id="5264713049637409446", style="primary")
+    kb.button(text="Partners", icon_custom_emoji_id=pe_id("🤝") or None, style="primary")
+    kb.button(text="Growth", icon_custom_emoji_id=pe_id("🎁") or None, style="success")
+    kb.button(text="Automation", icon_custom_emoji_id=pe_id("🤖") or None, style="success")
+    kb.button(text="Settings", icon_custom_emoji_id="5893161718179173515", style="primary")
     kb.button(text="Main Menu", icon_custom_emoji_id="5416041192905265756", style="primary")
-
-    kb.adjust(*([3] * 12), 2, 2)
+    kb.adjust(3, 3, 3, 3, 1)
     return kb.as_markup(resize_keyboard=True)
+
+async def reviews_dashboard_view():
+    """Reviews: what is waiting + Bulk Reject / Penaltize (always shown, also when nothing is waiting)."""
+    async with db_pool.acquire() as conn:
+        task_count = await conn.fetchval("SELECT COUNT(*) FROM tasks WHERE status = 'pending_review'") or 0
+        rec_count = await conn.fetchval("SELECT COUNT(*) FROM holds WHERE kind='task' AND task_type='recovery' AND status='pending_review'") or 0
+        task_count = max(task_count - rec_count, 0)
+        sell_count = await conn.fetchval("SELECT COUNT(*) FROM pending_sells WHERE status = 'pending_review'") or 0
+    total = task_count + sell_count + rec_count
+    text = (
+        f"{tg('5395444784611480792', '📥')} <b>Reviews</b>\n━━━━━━━━━━━━━━━━━━\n"
+        f"<tg-emoji emoji-id=\"5377548235709619284\">📨</tg-emoji> <b>Sell Gmail:</b> <code>{sell_count}</code>\n"
+        f"<tg-emoji emoji-id=\"5197269100878907942\">✍️</tg-emoji> <b>Task Gmail (2FA):</b> <code>{task_count}</code>\n"
+        f"{tg('5310278924616356636', '📬')} <b>Recovery Gmail:</b> <code>{rec_count}</code>\n━━━━━━━━━━━━━━━━━━\n"
+        + ("<i>Open a list - cards come one at a time with Prev / Next.</i>" if total else f"{E_EMPTY} <i>Nothing is waiting for review.</i>")
+    )
+    kb = InlineKeyboardBuilder()
+    if total:
+        kb.button(text=f"Sell Gmail ({sell_count})", icon_custom_emoji_id="5377548235709619284", callback_data="admin_view_pending_sells", style="primary")
+        kb.button(text=f"Task Gmail ({task_count})", icon_custom_emoji_id="5197269100878907942", callback_data="admin_view_pending_tasks", style="primary")
+        kb.button(text=f"Recovery Gmail ({rec_count})", icon_custom_emoji_id="5310278924616356636", callback_data="admin_view_pending_recovery", style="primary")
+    kb.button(**bk("⛔", "Bulk Reject"), callback_data="grp_run:Bulk Reject", style="danger")
+    kb.button(text="Penaltize", icon_custom_emoji_id="5420323339723881652", callback_data="grp_run:Penaltize", style="danger")
+    kb.adjust(*( [2, 1, 2] if total else [2] ))
+    return text, kb.as_markup()
+
 
 def get_pending_reviews_inline_keyboard():
     kb = InlineKeyboardBuilder()
@@ -10511,29 +10551,48 @@ async def admin_btn_toggle_ref_status(message: Message, state: FSMContext):
     status_str = "<tg-emoji emoji-id=\"5416081784641168838\">🟢</tg-emoji> <b>Referral rewards are now ENABLED!</b>" if REF_STATUS else "<tg-emoji emoji-id=\"5411225014148014586\">🔴</tg-emoji> <b>Referral rewards are now SILENTLY DISABLED!</b> (Users won't receive bonuses upon approvals)"
     await message.answer(status_str, parse_mode=ParseMode.HTML, reply_markup=get_admin_menu_keyboard())
 
-def notif_panel_text() -> str:
+NOTIF_GROUPS = list(dict.fromkeys(t[2] for t in NOTIF_TYPES))
+
+
+def notif_panel_text(group: str = None) -> str:
     off_n = len(NOTIF_OFF)
+    if group:
+        items = [t for t in NOTIF_TYPES if t[2] == group]
+        on = sum(1 for t in items if notif_enabled(t[0]))
+        return (f"{tg('5458603043203327669', '🔔')} <b>{group}</b>\n━━━━━━━━━━━━━━━━━━\n"
+                f"🟢 <b>ON:</b> <code>{on}</code>   🔴 <b>OFF:</b> <code>{len(items) - on}</code>\n\n"
+                "<i>Tap ON / OFF to switch one. Tap the name to see what it does.</i>")
     return (
         f"{tg('5458603043203327669', '🔔')} <b>Notifications Control</b>\n"
         "━━━━━━━━━━━━━━━━━━\n\n"
-        "Every notification type has its own button. Tap <b>ON / OFF</b> to switch it - "
-        "tap the name to see what it does.\n\n"
+        "Pick a category to switch its notifications ON or OFF.\n\n"
         f"🟢 <b>ON:</b> <code>{len(NOTIF_TYPES) - off_n}</code>   🔴 <b>OFF:</b> <code>{off_n}</code>\n\n"
         "<i>Withdrawal payout results (incl. redeem codes), broadcasts and screens a user asks for are always delivered.</i>"
     )
 
-def get_notif_panel_keyboard():
+def get_notif_panel_keyboard(group: str = None):
     kb = InlineKeyboardBuilder()
-    last_group = None
-    for key, label, group, _desc in NOTIF_TYPES:
-        if group != last_group:
-            kb.row(InlineKeyboardButton(text=f"— {group} —", callback_data="ntf:noop"))
-            last_group = group
-        on = notif_enabled(key)
-        kb.row(
-            InlineKeyboardButton(text=label, callback_data=f"ntf:i:{key}"),
-            InlineKeyboardButton(text="🟢 ON" if on else "🔴 OFF", callback_data=f"ntf:t:{key}", style="success" if on else "danger"),
-        )
+    if group:
+        for key, label, grp, _desc in NOTIF_TYPES:
+            if grp != group:
+                continue
+            on = notif_enabled(key)
+            kb.row(
+                InlineKeyboardButton(text=label, callback_data=f"ntf:i:{key}"),
+                InlineKeyboardButton(text="🟢 ON" if on else "🔴 OFF", callback_data=f"ntf:t:{key}", style="success" if on else "danger"),
+            )
+        kb.row(InlineKeyboardButton(text="Back", icon_custom_emoji_id=ICON_BACK, callback_data="ntf:home"),
+               InlineKeyboardButton(text="Close", callback_data="ntf:close", style="primary"))
+        return kb.as_markup()
+    icons = {"User Notifications": "5870458774455587120", "Admin Alerts": "5217822164362739968",
+             "Worker Notifications": "5264713049637409446", "Payer Notifications": pe_id("💳") or pe_id("💸") or None}
+    for gi, grp in enumerate(NOTIF_GROUPS):
+        items = [t for t in NOTIF_TYPES if t[2] == grp]
+        on = sum(1 for t in items if notif_enabled(t[0]))
+        kw = {"text": f"{grp} · {on}/{len(items)} ON", "callback_data": f"ntf:g:{gi}"}
+        if icons.get(grp):
+            kw["icon_custom_emoji_id"] = icons[grp]
+        kb.row(InlineKeyboardButton(**kw, style="primary"))
     kb.row(
         InlineKeyboardButton(text="All ON", callback_data="ntf:all:on", style="success"),
         InlineKeyboardButton(text="All OFF", callback_data="ntf:all:off", style="danger"),
@@ -10564,6 +10623,17 @@ async def cb_notifications_panel(call: CallbackQuery):
     action = parts[1] if len(parts) > 1 else ""
     if action == "noop":
         await call.answer()
+        return
+    if action in ("g", "home"):
+        await call.answer()
+        grp = None
+        if action == "g" and len(parts) > 2 and parts[2].isdigit() and int(parts[2]) < len(NOTIF_GROUPS):
+            grp = NOTIF_GROUPS[int(parts[2])]
+        try:
+            await call.message.edit_text(notif_panel_text(grp), parse_mode=ParseMode.HTML, reply_markup=get_notif_panel_keyboard(grp))
+        except TelegramBadRequest as e:
+            if "message is not modified" not in str(e):
+                print(f"[notifications] page error: {e}")
         return
     if action == "close":
         await call.answer()
@@ -10597,8 +10667,11 @@ async def cb_notifications_panel(call: CallbackQuery):
         print(f"[notifications] save error: {e}")
         await call.answer("⚠️ Could not save. Try again.", show_alert=True)
         return
+    grp = None
+    if action == "t":
+        grp = next((t[2] for t in NOTIF_TYPES if t[0] == parts[2]), None)     # stay on the category page
     try:
-        await call.message.edit_text(notif_panel_text(), parse_mode=ParseMode.HTML, reply_markup=get_notif_panel_keyboard())
+        await call.message.edit_text(notif_panel_text(grp), parse_mode=ParseMode.HTML, reply_markup=get_notif_panel_keyboard(grp))
     except TelegramBadRequest as e:
         if "message is not modified" not in str(e):
             print(f"[notifications] panel refresh error: {e}")
@@ -10648,42 +10721,6 @@ async def process_bot_off_message(message: Message, state: FSMContext):
         reply_markup=get_admin_menu_keyboard()
     )
 
-@dp.message(F.text == "Tasks", StateFilter("*"))
-async def admin_btn_view_all_tasks_dashboard(message: Message, state: FSMContext):
-    if message.from_user.id != ADMIN_ID:
-        return
-    await state.clear()
-    text, reply_markup = await render_admin_all_tasks_page(page=1)
-    await message.answer(text, parse_mode=ParseMode.HTML, reply_markup=reply_markup)
-
-@dp.callback_query(F.data.startswith("adm_all_tasks_page:"))
-async def cb_admin_all_tasks_page(call: CallbackQuery):
-    await call.answer()
-    page = int(call.data.split(":")[1])
-    text, reply_markup = await render_admin_all_tasks_page(page=page)
-    try:
-        await call.message.edit_text(text, parse_mode=ParseMode.HTML, reply_markup=reply_markup)
-    except Exception:
-        pass
-
-@dp.message(F.text == "Available Tasks", StateFilter("*"))
-async def admin_btn_view_tasks_dashboard(message: Message, state: FSMContext):
-    if message.from_user.id != ADMIN_ID:
-        return
-    await state.clear()
-    text, reply_markup = await render_admin_tasks_page(page=1)
-    await message.answer(text, parse_mode=ParseMode.HTML, reply_markup=reply_markup)
-
-@dp.callback_query(F.data.startswith("adm_tasks_page:"))
-async def cb_admin_tasks_page(call: CallbackQuery):
-    await call.answer()
-    page = int(call.data.split(":")[1])
-    text, reply_markup = await render_admin_tasks_page(page=page)
-    try:
-        await call.message.edit_text(text, parse_mode=ParseMode.HTML, reply_markup=reply_markup)
-    except Exception:
-        pass
-
 def build_validator_menu_text() -> str:
     status_str = "<tg-emoji emoji-id=\"5416081784641168838\">🟢</tg-emoji> <b>Active</b>" if VALIDATOR_ENABLED else "<tg-emoji emoji-id=\"5411225014148014586\">🔴</tg-emoji> <b>Deactivated</b>"
     provider_name = get_provider_name()
@@ -10693,11 +10730,11 @@ def build_validator_menu_text() -> str:
         key_line = f"<tg-emoji emoji-id=\"6005570495603282482\">🔑</tg-emoji> <b>Current API Key:</b> <code>{EMAILABLE_API_KEY}</code>\n"
 
     return (
-        f"<tg-emoji emoji-id=\"5893161718179173515\">⚙️</tg-emoji> <b>Gmail Validator Management</b>\n\n"
+        f"<tg-emoji emoji-id=\"5893161718179173515\">⚙️</tg-emoji> <b>Gmail Validator</b>\n━━━━━━━━━━━━━━━━━━\n"
         f"<tg-emoji emoji-id=\"5447410659077661506\">🌐</tg-emoji> <b>Current Provider:</b> <code>{provider_name}</code>\n"
         f"{key_line}"
         f"<tg-emoji emoji-id=\"5237699328843200968\">📌</tg-emoji> <b>Validator Status:</b> {status_str}\n\n"
-        f"Use the buttons below to configure the email validator:"
+        f"━━━━━━━━━━━━━━━━━━\n<i>Checks that a Gmail exists before it is accepted.</i>"
     )
 
 @dp.message(F.text == "Validator", StateFilter("*"))
@@ -10881,14 +10918,18 @@ async def cb_admin_add_task_back(call: CallbackQuery, state: FSMContext):
 
 @dp.callback_query(F.data == "admin_add_task_single")
 async def cb_admin_add_task_single(call: CallbackQuery, state: FSMContext):
+    if call.from_user.id != ADMIN_ID:
+        await call.answer()
+        return
     await call.answer()
     await state.set_state(AdminState.waiting_for_add_task)
     await call.message.answer(
-        f"{E_MAIL} <b>Single Add</b>\n"
-        "━━━━━━━━━━━━━━━━━━\n\n"
-        "Send the email / username to add as a task:\n"
-        "<blockquote><code>example@gmail.com</code></blockquote>",
-        parse_mode=ParseMode.HTML
+        f"{E_MAIL} <b>Single Add</b>\n━━━━━━━━━━━━━━━━━━\n\n"
+        "Send the Gmail username to add as a task:\n"
+        "<blockquote><code>kavimora481</code>  or  <code>kavimora481@gmail.com</code></blockquote>\n"
+        "Optional: a fixed password after a space - <code>kavimora481 MyPass@12</code>\n\n"
+        "<i>The bot checks the format, every place the Gmail may already be, and that it does not exist at Google yet.</i>",
+        parse_mode=ParseMode.HTML, reply_markup=_tm_back_kb("admin_add_task_back", "Cancel")
     )
 
 # ---------- AUTO GENERATE (admin gives an amount -> the bot generates the Gmails with the taskadd.py logic) ----------
@@ -11064,18 +11105,36 @@ async def cb_admin_add_task_bulk(call: CallbackQuery, state: FSMContext):
 async def process_bulk_add_task_step(message: Message, state: FSMContext):
     await cleanup_last_menu(message, state)
     raw_text = message.text.strip()
-    raw_lines = re.split(r'[\n,\s]+', raw_text)
+    raw_lines = [x for x in re.split(r'[\n,\s]+', raw_text) if x.strip()]
 
-    usernames = []
-    for line in raw_lines:
-        item = line.strip()
-        if item:
-            formatted_email = normalize_gmail(item)
-            if formatted_email not in usernames:
-                usernames.append(formatted_email)
+    usernames, bad, dups, seen_now = [], [], [], set()
+    async with db_pool.acquire() as conn:
+        for item in raw_lines:
+            email, err = task_gmail_parse(item)
+            if err:
+                bad.append((item, err))
+                continue
+            if email in seen_now:
+                continue
+            seen_now.add(email)
+            where = await task_gmail_where(conn, email)
+            if where:
+                dups.append((email, where[0][1]))
+                continue
+            usernames.append(email)
+
+    if bad or dups:
+        lines = [f"{E_WARN} <b>Skipped {len(bad) + len(dups)} line(s)</b>"]
+        for it, why in bad[:10]:
+            lines.append(f"• <code>{_esc(it[:40])}</code> - {why}")
+        for em, where in dups[:10]:
+            lines.append(f"• <code>{_esc(em)}</code> - {where}")
+        if len(bad) + len(dups) > 20:
+            lines.append(f"<i>+{len(bad) + len(dups) - 20} more</i>")
+        await message.answer("\n".join(lines), parse_mode=ParseMode.HTML)
 
     if not usernames:
-        await message.answer("❌ No valid usernames found. Please try again.", reply_markup=get_admin_menu_keyboard())
+        await message.answer(f"{E_NO} <b>Nothing new to add.</b>", parse_mode=ParseMode.HTML, reply_markup=_tm_back_kb("admin_add_task_back"))
         await state.clear()
         return
 
@@ -11146,132 +11205,193 @@ async def process_bulk_add_passwords_step(message: Message, state: FSMContext):
             )
             return
 
-    added_count = 0
-    skipped_count = 0
-    specific_count = 0
+    await state.clear()
+    status_msg = await message.answer(f"{tg('5382194935057372936', '⏳')} <b>Checking {total_items} Gmail(s) at Google… 0/{total_items}</b>",
+                                      parse_mode=ParseMode.HTML)
+    sem = asyncio.Semaphore(TASK_AUTO_CHECK_CONCURRENCY)
+    progress = {"n": 0}
 
-    status_msg = await message.answer(f"<tg-emoji emoji-id=\"5382194935057372936\">⏳</tg-emoji> <b>Adding tasks in bulk... 0/{total_items}</b>", parse_mode=ParseMode.HTML)
+    async def probe(email):
+        async with sem:
+            st = await manual_gmail_state(email)
+            if st == GMAIL_UNKNOWN:
+                await asyncio.sleep(1)
+                st = await manual_gmail_state(email)
+        progress["n"] += 1
+        if progress["n"] % 5 == 0 or progress["n"] == total_items:
+            try:
+                await status_msg.edit_text(f"{tg('5382194935057372936', '⏳')} <b>Checking Gmails at Google… {progress['n']}/{total_items}</b>",
+                                           parse_mode=ParseMode.HTML)
+            except Exception:
+                pass
+        return st
 
-    async with db_pool.acquire() as conn:
-        for idx, (email, specific_pw) in enumerate(zip(usernames, passwords), start=1):
-            existing = await conn.fetchval(
-                f"SELECT id FROM tasks WHERE {SQL_NODOT_TITLE} ~ $1 OR {SQL_NODOT_DETAILS} ~ $1 LIMIT 1",
-                gmail_dedupe_regex(email)
-            )
-
-            if not existing:
-                shown_password = specific_pw if specific_pw else DEFAULT_TASK_PASS
-                default_reward = DEFAULT_TASK_RATE
-                title = f"Login to {email}"
-                details = f"Email: {email} | Pass: {shown_password}"
-
-                await conn.execute(
-                    "INSERT INTO tasks (title, details, reward, fixed_password) VALUES ($1, $2, $3, $4)",
-                    title, details, default_reward, specific_pw
-                )
-                added_count += 1
-                if specific_pw:
-                    specific_count += 1
-            else:
-                skipped_count += 1
-
-            if idx % 5 == 0 or idx == total_items:
-                try:
-                    await status_msg.edit_text(f"<tg-emoji emoji-id=\"5382194935057372936\">⏳</tg-emoji> <b>Bulk Adding Progress: {idx}/{total_items}</b>", parse_mode=ParseMode.HTML)
-                except Exception:
-                    pass
-
+    states = await asyncio.gather(*(probe(e) for e in usernames))
+    to_add, exists, unknown = [], [], []
+    for email, pw, st in zip(usernames, passwords, states):
+        if st == GMAIL_UNREGISTERED:
+            to_add.append((email, pw))
+        elif st in (GMAIL_LIVE, GMAIL_DISABLED):
+            exists.append(email)
+        else:
+            unknown.append((email, pw))
+    added, specific, dup_now = await _bulk_insert_tasks(to_add)
     try:
         await status_msg.delete()
     except Exception:
         pass
-    await message.answer(
-        f"{E_OK} <b>Bulk Task Addition Completed!</b>\n"
-        f"━━━━━━━━━━━━━━━━━━\n\n"
-        f"<blockquote>{E_STATS} <b>Total Processed:</b> <code>{total_items}</code>\n"
-        f"{E_GREEN} <b>Successfully Added:</b> <code>{added_count}</code>\n"
-        f"{E_KEY} <b>With Specific Password:</b> <code>{specific_count}</code>\n"
-        f"{E_WARN} <b>Skipped (Duplicates):</b> <code>{skipped_count}</code></blockquote>",
-        parse_mode=ParseMode.HTML,
-        reply_markup=get_admin_menu_keyboard()
+    text = (
+        f"{E_OK} <b>Bulk Add finished</b>\n━━━━━━━━━━━━━━━━━━\n"
+        f"<blockquote>{E_STATS} <b>Checked:</b> <code>{total_items}</code>\n"
+        f"{E_GREEN} <b>Added:</b> <code>{added}</code>" + (f"  <i>({specific} with a fixed password)</i>" if specific else "") + "\n"
+        f"{E_NO} <b>Already exist at Google:</b> <code>{len(exists)}</code>"
+        + (f"\n{E_WARN} <b>Added by someone else meanwhile:</b> <code>{dup_now}</code>" if dup_now else "")
+        + (f"\n❔ <b>Check didn't answer:</b> <code>{len(unknown)}</code>" if unknown else "") + "</blockquote>"
     )
-    await state.clear()
+    kb = InlineKeyboardBuilder()
+    if unknown:
+        await state.update_data(bulk_unknown=unknown)
+        text += "\n<i>The ones the check couldn't answer were not added. Add them anyway, or try again later.</i>"
+        kb.button(text=f"Add {len(unknown)} unchecked anyway", icon_custom_emoji_id=ICON_OK, callback_data="bulk_force", style="success")
+    kb.button(text="Task Manager", icon_custom_emoji_id="5197269100878907942", callback_data="tm_home")
+    kb.adjust(1)
+    await message.answer(text, parse_mode=ParseMode.HTML, reply_markup=kb.as_markup())
 
-@dp.message(AdminState.waiting_for_add_task, ~F.text.startswith("/"), ~F.text.in_(MENU_BUTTONS))
-async def process_add_task_step(message: Message, state: FSMContext):
-    await cleanup_last_menu(message, state)
-    username_input = message.text.strip()
-    username = normalize_gmail(username_input)
 
+async def _bulk_insert_tasks(items) -> tuple:
+    """Inserts (email, fixed_password) task rows that are still new. -> (added, with_fixed_password, already_known)."""
+    added = specific = dup = 0
     async with db_pool.acquire() as conn:
-        existing_task = await conn.fetchrow(
-            f"SELECT id, status FROM tasks WHERE {SQL_NODOT_TITLE} ~ $1 OR {SQL_NODOT_DETAILS} ~ $1 LIMIT 1",
-            gmail_dedupe_regex(username)
-        )
+        for email, pw in items:
+            if await task_gmail_where(conn, email):
+                dup += 1
+                continue
+            shown = pw if pw else DEFAULT_TASK_PASS
+            await conn.execute("INSERT INTO tasks (title, details, reward, fixed_password) VALUES ($1, $2, $3, $4)",
+                               f"Login to {email}", f"Email: {email} | Pass: {shown}", DEFAULT_TASK_RATE, pw)
+            await conn.execute("INSERT INTO generated_usernames (username) VALUES ($1) ON CONFLICT (username) DO NOTHING",
+                               email.split("@")[0])
+            added += 1
+            if pw:
+                specific += 1
+    return added, specific, dup
 
-    if existing_task:
-        await state.update_data(pending_add_username=username)
-        kb = InlineKeyboardBuilder()
-        kb.button(
-            text="Confirm", icon_custom_emoji_id="6217663806110175239",
-            callback_data="confirm_add_duplicate_task",
-            style="success"
-        )
-        kb.button(
-            text="Back", icon_custom_emoji_id="5875082500023258804",
-            callback_data="cancel_add_duplicate_task",
-            style="danger"
-        )
-        kb.adjust(2)
 
-        await message.answer(
-            f'<tg-emoji emoji-id=\"5420323339723881652\">⚠️</tg-emoji> <b>This task (<code>{username}</code>) already exists in database!</b>\n\n'
-            f'Would you like to add it anyway?',
-            parse_mode=ParseMode.HTML,
-            reply_markup=kb.as_markup()
-        )
+@dp.callback_query(F.data == "bulk_force")
+async def cb_bulk_force(call: CallbackQuery, state: FSMContext):
+    if call.from_user.id != ADMIN_ID:
+        await call.answer()
         return
-
-    await insert_new_task(message, username)
+    items = (await state.get_data()).get("bulk_unknown") or []
     await state.clear()
-
-async def insert_new_task(message: Message, username: str):
-    username = normalize_gmail(username)
-    password = DEFAULT_TASK_PASS
-    default_reward = DEFAULT_TASK_RATE
-    title = f"Login to {username}"
-    details = f"Email: {username} | Pass: {password}"
-
-    async with db_pool.acquire() as conn:
-        task_id = await conn.fetchval(
-            "INSERT INTO tasks (title, details, reward) VALUES ($1, $2, $3) RETURNING id",
-            title, details, default_reward
-        )
-
-    await message.answer(
-        f'{E_OK} <b>Task Added</b>\n'
-        f'━━━━━━━━━━━━━━━━━━\n\n'
-        f'🆔 <b>Task ID:</b> <code>#{task_id}</code>\n'
-        f'{E_MAIL} <b>Email:</b> <code>{html.escape(username)}</code>\n'
-        f'{E_KEY} <b>Password:</b> <code>{html.escape(password)}</code>\n'
-        f'{E_MONEY} <b>Reward:</b> ${to_usd(default_reward):.2f}\n\n'
-        f'<blockquote>{E_GREEN} Ready in the pool - the next user can take it.</blockquote>',
-        parse_mode=ParseMode.HTML,
-        reply_markup=get_admin_menu_keyboard()
-    )
-
-@dp.callback_query(F.data == "confirm_add_duplicate_task")
-async def cb_confirm_add_duplicate_task(call: CallbackQuery, state: FSMContext):
+    if not items:
+        await call.answer("This expired - run Bulk Add again.", show_alert=True)
+        return
     await call.answer()
-    data = await state.get_data()
-    username = data.get("pending_add_username")
-    if username:
-        try:
-            await call.message.delete()
-        except Exception:
-            pass
-        await insert_new_task(call.message, username)
+    added, specific, dup = await _bulk_insert_tasks([tuple(x) for x in items])
+    await _edit_or_send(call, f"{E_OK} <b>Added {added} unchecked Gmail(s)</b>" + (f"\n{E_WARN} {dup} were added meanwhile." if dup else ""),
+                        _tm_back_kb("tm_home", "Task Manager"))
+
+@dp.message(AdminState.waiting_for_add_task, F.text, ~F.text.startswith("/"), ~F.text.in_(MENU_BUTTONS))
+async def process_add_task_step(message: Message, state: FSMContext):
+    if message.from_user.id != ADMIN_ID:
+        return
+    await cleanup_last_menu(message, state)
+    parts = message.text.strip().split(None, 1)
+    raw = parts[0] if parts else ""
+    password = parts[1].strip() if len(parts) > 1 else None
+    email, err = task_gmail_parse(raw)
+    if err or (password and " | " in password):
+        why = err or "a password can't contain ' | '"
+        await message.answer(f"{E_NO} <b>Not added:</b> <code>{_esc(raw[:60])}</code>\n<i>{why}</i>\n\nSend another one, or tap Cancel.",
+                             parse_mode=ParseMode.HTML, reply_markup=_tm_back_kb("admin_add_task_back", "Cancel"))
+        return
+    async with db_pool.acquire() as conn:
+        where = await task_gmail_where(conn, email)
+    if where:
+        await state.clear()
+        kb = InlineKeyboardBuilder()
+        if any(w[0] == "dustbin" for w in where):
+            kb.button(text="Open Dustbin", icon_custom_emoji_id="5309832892262654231", callback_data="back_dustbin_menu")
+        kb.button(text="Add another", icon_custom_emoji_id="5397916757333654639", callback_data="admin_add_task_single", style="primary")
+        kb.adjust(1)
+        await message.answer(f"{E_WARN} <b>Not added:</b> <code>{_esc(email)}</code> <b>is already known</b>\n━━━━━━━━━━━━━━━━━━\n"
+                             + "\n".join(f"• {w[1]}" for w in where),
+                             parse_mode=ParseMode.HTML, reply_markup=kb.as_markup())
+        return
+    wait = await message.answer(f"{tg('5382194935057372936', '⏳')} <b>Checking</b> <code>{_esc(email)}</code> <b>at Google…</b>",
+                                parse_mode=ParseMode.HTML)
+    st = await manual_gmail_state(email)
+    if st == GMAIL_UNKNOWN:
+        await asyncio.sleep(1)
+        st = await manual_gmail_state(email)
+    try:
+        await wait.delete()
+    except Exception:
+        pass
+    if st in (GMAIL_LIVE, GMAIL_DISABLED):
+        await state.clear()
+        await message.answer(f"{E_NO} <b>Not added:</b> <code>{_esc(email)}</code> <b>already exists at Google</b>, so a user can't create it.",
+                             parse_mode=ParseMode.HTML, reply_markup=_tm_back_kb("admin_add_task_single", "Add another"))
+        return
+    if st == GMAIL_UNKNOWN:
+        await state.update_data(sa_email=email, sa_pw=password)
+        kb = InlineKeyboardBuilder()
+        kb.button(text="Add anyway", icon_custom_emoji_id=ICON_OK, callback_data="sa_force", style="success")
+        kb.button(text="Cancel", icon_custom_emoji_id=ICON_BACK, callback_data="admin_add_task_back")
+        kb.adjust(2)
+        await message.answer(f"{E_WARN} <b>The Gmail check didn't answer right now</b> for <code>{_esc(email)}</code>.\n"
+                             "<i>Add it anyway, or try again later.</i>", parse_mode=ParseMode.HTML, reply_markup=kb.as_markup())
+        return
     await state.clear()
+    await _single_add_insert(message, email, password)
+
+
+async def _single_add_insert(message: Message, email: str, password=None):
+    shown = password or DEFAULT_TASK_PASS
+    async with db_pool.acquire() as conn:
+        async with conn.transaction():
+            task_id = await conn.fetchval(
+                "INSERT INTO tasks (title, details, reward, fixed_password) VALUES ($1, $2, $3, $4) RETURNING id",
+                f"Login to {email}", f"Email: {email} | Pass: {shown}", DEFAULT_TASK_RATE, password)
+            await conn.execute("INSERT INTO generated_usernames (username) VALUES ($1) ON CONFLICT (username) DO NOTHING",
+                               email.split("@")[0])
+    kb = InlineKeyboardBuilder()
+    kb.button(text="Add another", icon_custom_emoji_id="5397916757333654639", callback_data="admin_add_task_single", style="primary")
+    kb.button(text="Task Manager", icon_custom_emoji_id="5197269100878907942", callback_data="tm_home")
+    kb.adjust(2)
+    await message.answer(
+        f'{E_OK} <b>Task Added</b>\n━━━━━━━━━━━━━━━━━━\n\n'
+        f'🆔 <b>Task ID:</b> <code>#{task_id}</code>\n'
+        f'{E_MAIL} <b>Email:</b> <code>{html.escape(email)}</code>\n'
+        f'{E_KEY} <b>Password:</b> <code>{html.escape(shown)}</code>' + (" <i>(fixed)</i>" if password else "") + '\n'
+        f'{E_MONEY} <b>Reward:</b> ${to_usd(DEFAULT_TASK_RATE):.2f}\n\n'
+        f'<blockquote>{E_GREEN} Checked and ready in the pool - the next user can take it.</blockquote>',
+        parse_mode=ParseMode.HTML, reply_markup=kb.as_markup())
+
+
+@dp.callback_query(F.data == "sa_force")
+async def cb_single_add_force(call: CallbackQuery, state: FSMContext):
+    if call.from_user.id != ADMIN_ID:
+        await call.answer()
+        return
+    data = await state.get_data()
+    email = data.get("sa_email")
+    await state.clear()
+    if not email:
+        await call.answer("This expired - add it again.", show_alert=True)
+        return
+    await call.answer()
+    async with db_pool.acquire() as conn:
+        if await task_gmail_where(conn, email):
+            await call.message.answer(f"{E_WARN} <code>{_esc(email)}</code> was added meanwhile - nothing to do.", parse_mode=ParseMode.HTML)
+            return
+    try:
+        await call.message.delete()
+    except Exception:
+        pass
+    await _single_add_insert(call.message, email, data.get("sa_pw"))
+
 
 @dp.callback_query(F.data == "cancel_add_duplicate_task")
 async def cb_cancel_add_duplicate_task(call: CallbackQuery, state: FSMContext):
@@ -11288,32 +11408,8 @@ async def admin_btn_pending_reviews(message: Message, state: FSMContext):
     if message.from_user.id != ADMIN_ID:
         return
     await state.clear()
-
-    async with db_pool.acquire() as conn:
-        task_count = await conn.fetchval("SELECT COUNT(*) FROM tasks WHERE status = 'pending_review'") or 0
-        rec_count = await conn.fetchval("SELECT COUNT(*) FROM holds WHERE kind='task' AND task_type='recovery' AND status='pending_review'") or 0
-        task_count = max(task_count - rec_count, 0)
-        sell_count = await conn.fetchval("SELECT COUNT(*) FROM pending_sells WHERE status = 'pending_review'") or 0
-
-    total_pending = task_count + sell_count + rec_count
-
-    if total_pending == 0:
-        await message.answer("<tg-emoji emoji-id=\"5262831879731555779\">📭</tg-emoji> <b>No pending reviews (tasks or sell requests) found!</b>", parse_mode=ParseMode.HTML, reply_markup=get_admin_menu_keyboard())
-        return
-
-    text = (
-        f"📥 <b>Pending Reviews Dashboard</b>\n\n"
-        f"<tg-emoji emoji-id=\"5377548235709619284\">📨</tg-emoji> <b>Pending Sell Gmail:</b> <code>{sell_count}</code>\n"
-        f"<tg-emoji emoji-id=\"5197269100878907942\">✍️</tg-emoji> <b>Pending Task Gmail (2FA):</b> <code>{task_count}</code>\n"
-        f"{tg('5310278924616356636', '📬')} <b>Pending Recovery Gmail:</b> <code>{rec_count}</code>\n\n"
-        f"Click an option below to view requests:"
-    )
-
-    await message.answer(
-        text,
-        parse_mode=ParseMode.HTML,
-        reply_markup=get_pending_reviews_inline_keyboard()
-    )
+    text, markup = await reviews_dashboard_view()
+    await message.answer(text, parse_mode=ParseMode.HTML, reply_markup=markup)
 
 @dp.callback_query(F.data == "back_pending_reviews")
 async def cb_back_pending_reviews(call: CallbackQuery, state: FSMContext):
@@ -11321,39 +11417,81 @@ async def cb_back_pending_reviews(call: CallbackQuery, state: FSMContext):
         return
     await call.answer()
     await state.clear()
-
-    async with db_pool.acquire() as conn:
-        task_count = await conn.fetchval("SELECT COUNT(*) FROM tasks WHERE status = 'pending_review'") or 0
-        rec_count = await conn.fetchval("SELECT COUNT(*) FROM holds WHERE kind='task' AND task_type='recovery' AND status='pending_review'") or 0
-        task_count = max(task_count - rec_count, 0)
-        sell_count = await conn.fetchval("SELECT COUNT(*) FROM pending_sells WHERE status = 'pending_review'") or 0
-
-    total_pending = task_count + sell_count + rec_count
-
-    if total_pending == 0:
-        text = "<tg-emoji emoji-id=\"5262831879731555779\">📭</tg-emoji> <b>No pending reviews (tasks or sell requests) found!</b>"
-        kb = get_back_inline_keyboard("back_admin_menu")
-    else:
-        text = (
-            f"📥 <b>Pending Reviews Dashboard</b>\n\n"
-            f"<tg-emoji emoji-id=\"5377548235709619284\">📨</tg-emoji> <b>Pending Sell Gmail:</b> <code>{sell_count}</code>\n"
-            f"<tg-emoji emoji-id=\"5197269100878907942\">✍️</tg-emoji> <b>Pending Task Gmail (2FA):</b> <code>{task_count}</code>\n"
-        f"{tg('5310278924616356636', '📬')} <b>Pending Recovery Gmail:</b> <code>{rec_count}</code>\n\n"
-            f"Click an option below to view requests:"
-        )
-        kb = get_pending_reviews_inline_keyboard()
-
-    try:
-        await call.message.edit_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
-    except TelegramBadRequest as e:
-        if "message is not modified" not in str(e):
-            await call.message.answer(text, parse_mode=ParseMode.HTML, reply_markup=kb)
+    text, markup = await reviews_dashboard_view()
+    await _edit_or_send(call, text, markup)
 
 async def _send_hold_cards(call: CallbackQuery, rows, header_text: str):
-    await call.message.answer(header_text, parse_mode=ParseMode.HTML)
-    for h in rows:
+    """Pending Reviews / Holder lists: ONE card at a time with ◀ ▶ (and 'Show all at once'), instead of a message per card."""
+    rows = [dict(r) for r in rows]
+    if len(rows) <= 1:
+        await call.message.answer(header_text, parse_mode=ParseMode.HTML)
+        for h in rows:
+            await call.message.answer(render_hold_card(h), parse_mode=ParseMode.HTML, reply_markup=get_hold_card_keyboard(h))
+        return
+    _HP_SEQ[0] += 1
+    pid = _HP_SEQ[0]
+    HOLD_PAGERS[pid] = {"ids": [r['id'] for r in rows], "made": time.time()}
+    if len(HOLD_PAGERS) > 200:
+        for k in sorted(HOLD_PAGERS)[:100]:
+            HOLD_PAGERS.pop(k, None)
+    await call.message.answer(header_text + "\n<i>One card at a time - use Prev / Next, or Show all at once.</i>", parse_mode=ParseMode.HTML)
+    msg = await call.message.answer(render_hold_card(rows[0]), parse_mode=ParseMode.HTML,
+                                    reply_markup=get_hold_card_keyboard(rows[0], pager=(pid, 0, len(rows))))
+    HOLD_PAGER_MSG[(msg.chat.id, msg.message_id)] = (pid, 0)
+    if len(HOLD_PAGER_MSG) > 2000:
+        for k in list(HOLD_PAGER_MSG)[:1000]:
+            HOLD_PAGER_MSG.pop(k, None)
+
+
+@dp.callback_query(F.data.startswith("hp:"))
+async def cb_hold_pager(call: CallbackQuery):
+    if call.from_user.id != ADMIN_ID:
+        await call.answer()
+        return
+    _, pid, idx = call.data.split(":")
+    pid, idx = int(pid), int(idx)
+    pg = HOLD_PAGERS.get(pid)
+    if not pg:
+        await call.answer("This list expired - open it again from Reviews / Holder.", show_alert=True)
+        return
+    idx = min(max(0, idx), len(pg["ids"]) - 1)
+    h = await get_hold(pg["ids"][idx])
+    if not h:
+        await call.answer("This request no longer exists.", show_alert=True)
+        return
+    await call.answer()
+    HOLD_PAGER_MSG[(call.message.chat.id, call.message.message_id)] = (pid, idx)
+    h = dict(h)
+    try:
+        await call.message.edit_text(render_hold_card(h), parse_mode=ParseMode.HTML,
+                                     reply_markup=get_hold_card_keyboard(h, pager=(pid, idx, len(pg["ids"]))))
+    except TelegramBadRequest as e:
+        if "message is not modified" not in str(e):
+            print(f"[hold pager] {e}")
+
+
+@dp.callback_query(F.data.startswith("hp_all:"))
+async def cb_hold_pager_all(call: CallbackQuery):
+    """'Show all at once': every card of the list as its own message (the old view)."""
+    if call.from_user.id != ADMIN_ID:
+        await call.answer()
+        return
+    pg = HOLD_PAGERS.get(int(call.data.split(":")[1]))
+    if not pg:
+        await call.answer("This list expired - open it again from Reviews / Holder.", show_alert=True)
+        return
+    await call.answer(f"Sending {len(pg['ids'])} cards…")
+    for hid in pg["ids"]:
+        h = await get_hold(hid)
+        if not h:
+            continue
         h = dict(h)
-        await call.message.answer(render_hold_card(h), parse_mode=ParseMode.HTML, reply_markup=get_hold_card_keyboard(h))
+        try:
+            await call.message.answer(render_hold_card(h), parse_mode=ParseMode.HTML, reply_markup=get_hold_card_keyboard(h))
+        except TelegramRetryAfter as e:
+            await asyncio.sleep(e.retry_after + 1)
+            await call.message.answer(render_hold_card(h), parse_mode=ParseMode.HTML, reply_markup=get_hold_card_keyboard(h))
+        await asyncio.sleep(0.05)
 
 @dp.callback_query(F.data == "admin_view_pending_sells")
 async def cb_admin_view_pending_sells(call: CallbackQuery):
@@ -11564,7 +11702,7 @@ async def _live_code_restore(chat_id: int, message_id: int, hold_id: int, tap: i
         return
     try:
         await bot.edit_message_reply_markup(chat_id=chat_id, message_id=message_id,
-                                            reply_markup=get_hold_card_keyboard(dict(h)))
+                                            reply_markup=get_hold_card_keyboard(dict(h), pager=hold_pager_of(chat_id, message_id)))
     except Exception as e:
         if "message is not modified" not in str(e) and "message to edit not found" not in str(e):
             print(f"[live code] restore failed: {e}")
@@ -11603,7 +11741,8 @@ async def cb_hold_live_code(call: CallbackQuery):
         for k in list(_LIVE_CODE_TAPS)[:1000]:
             _LIVE_CODE_TAPS.pop(k, None)
     try:
-        await call.message.edit_reply_markup(reply_markup=get_hold_card_keyboard(dict(h), live_code=code))
+        await call.message.edit_reply_markup(reply_markup=get_hold_card_keyboard(
+            dict(h), live_code=code, pager=hold_pager_of(call.message.chat.id, call.message.message_id)))
     except TelegramBadRequest as e:
         if "message is not modified" not in str(e):
             print(f"[live code] edit failed: {e}")
@@ -11946,11 +12085,11 @@ async def render_holder_dashboard():
                       "danger" if auto_on else "success")
 
     if t_count + s_count + r_count == 0:
-        text = f"{E_EMPTY} <b>The Holder is empty.</b>\n\nSend requests here from <b>Pending Reviews</b>.\n\n{auto_line}"
+        text = f"{E_HOLDER} <b>Holder</b>\n━━━━━━━━━━━━━━━━━━\n{E_EMPTY} <i>The Holder is empty - send requests here from <b>Reviews</b>.</i>\n\n{auto_line}"
         return text, InlineKeyboardMarkup(inline_keyboard=[[toggle_btn]])
 
     text = (
-        f"{E_HOLDER} <b>Holder Dashboard</b>\n\n"
+        f"{E_HOLDER} <b>Holder</b>\n━━━━━━━━━━━━━━━━━━\n"
         f"{E_BOX} <b>Sell Gmail in Holder:</b> <code>{s_count}</code>\n"
         f"{E_UP} <b>Task Gmail (2FA) in Holder:</b> <code>{t_count}</code>\n"
         f"{tg('5310278924616356636', '📬')} <b>Recovery Gmail in Holder:</b> <code>{r_count}</code>\n"
@@ -12377,7 +12516,7 @@ async def admin_btn_pending_withdrawals(message: Message, state: FSMContext):
 
     text, total_pending = await build_pending_withdrawals_dashboard()
     if total_pending == 0:
-        await message.answer("<tg-emoji emoji-id=\"5262831879731555779\">📭</tg-emoji> <b>No pending withdrawal requests found!</b>", parse_mode=ParseMode.HTML, reply_markup=get_admin_menu_keyboard())
+        await message.answer("<tg-emoji emoji-id=\"5262831879731555779\">📭</tg-emoji> <b>Withdrawals</b>\n━━━━━━━━━━━━━━━━━━\n<i>No withdrawal is waiting right now.</i>", parse_mode=ParseMode.HTML, reply_markup=get_admin_menu_keyboard())
         return
 
     await message.answer(text, parse_mode=ParseMode.HTML, reply_markup=get_pending_withdrawals_inline_keyboard())
@@ -12391,7 +12530,7 @@ async def cb_back_pending_withdrawals(call: CallbackQuery, state: FSMContext):
 
     text, total_pending = await build_pending_withdrawals_dashboard()
     if total_pending == 0:
-        text = "<tg-emoji emoji-id=\"5262831879731555779\">📭</tg-emoji> <b>No pending withdrawal requests found!</b>"
+        text = "<tg-emoji emoji-id=\"5262831879731555779\">📭</tg-emoji> <b>Withdrawals</b>\n━━━━━━━━━━━━━━━━━━\n<i>No withdrawal is waiting right now.</i>"
         kb = get_back_inline_keyboard("back_admin_menu")
     else:
         kb = get_pending_withdrawals_inline_keyboard()
@@ -12452,7 +12591,7 @@ async def admin_btn_chat(message: Message, state: FSMContext):
     if message.from_user.id != ADMIN_ID:
         return
     await state.set_state(AdminState.waiting_for_chat_user_id)
-    await message.answer("💬 Send the numeric <b>User ID</b> you want to message:", parse_mode=ParseMode.HTML)
+    await message.answer("💬 <b>Message a User</b>\n━━━━━━━━━━━━━━━━━━\nSend the numeric <b>User ID</b> you want to message:\n\n<i>Faster: <b>Users</b> → send the ID → use the buttons on the card.</i>", parse_mode=ParseMode.HTML)
 
 @dp.message(AdminState.waiting_for_chat_user_id, ~F.text.startswith("/"), ~F.text.in_(MENU_BUTTONS))
 async def process_chat_user_id_step(message: Message, state: FSMContext):
@@ -12489,151 +12628,1040 @@ async def process_chat_message_step(message: Message, state: FSMContext):
 
     await state.clear()
 
+# ============================================
+# ADMIN TASK TOOLS: checks for new task Gmails, taking tasks back from users, Task Manager, Unassign
+# ============================================
+TASK_STATUS_LABEL = {
+    'available': "🟢 Available", 'assigned': "🔵 Assigned", 'verifying': "🔵 Verifying",
+    'pending_review': "🟡 Under review", 'in_holder': "🟣 In Holder", 'completed': "✅ Completed",
+}
+DIV = "━━━━━━━━━━━━━━━━━━"
+
+
+def _ago(dt) -> str:
+    if not dt:
+        return ""
+    try:
+        sec = int((datetime.utcnow() - dt).total_seconds())
+    except Exception:
+        return ""
+    if sec < 60:
+        return "just now"
+    if sec < 3600:
+        return f"{sec // 60}m ago"
+    if sec < 86400:
+        return f"{sec // 3600}h ago"
+    return f"{sec // 86400}d ago"
+
+
+def task_gmail_parse(raw):
+    """-> (gmail, None) or (None, reason). A task Gmail must be a real Gmail username: 6-30 letters, numbers or dots."""
+    e = str(raw or "").strip().lower()
+    if not e:
+        return None, "empty"
+    if "@" in e:
+        local, _, domain = e.rpartition("@")
+        if domain not in ("gmail.com", "googlemail.com"):
+            return None, "not a @gmail.com address"
+    else:
+        local = e
+    local = local.split("+", 1)[0]
+    if not re.fullmatch(r"[a-z0-9.]+", local):
+        return None, "only letters, numbers and dots are allowed"
+    if local.startswith(".") or local.endswith(".") or ".." in local:
+        return None, "a dot at the start, at the end or twice in a row"
+    key = local.replace(".", "")
+    if not 6 <= len(key) <= 30:
+        return None, "a Gmail username must be 6-30 characters"
+    return f"{key}@gmail.com", None
+
+
+async def task_gmail_where(conn, email: str) -> list:
+    """Every place this Gmail already is: [(place, text, id)] - place = task / dustbin / hold."""
+    rx = gmail_dedupe_regex(email)
+    out = []
+    t = await conn.fetchrow(
+        f"SELECT id, status FROM tasks WHERE {SQL_NODOT_TITLE} ~ $1 OR {SQL_NODOT_DETAILS} ~ $1 ORDER BY id DESC LIMIT 1", rx)
+    if t:
+        out.append(("task", f"Task #{t['id']} · {TASK_STATUS_LABEL.get(t['status'], t['status'])}", t['id']))
+    d = await conn.fetchrow(
+        f"SELECT id FROM dustbin_tasks WHERE {SQL_NODOT_TITLE} ~ $1 OR {SQL_NODOT_DETAILS} ~ $1 ORDER BY id DESC LIMIT 1", rx)
+    if d:
+        out.append(("dustbin", f"In the Dustbin (#{d['id']})", d['id']))
+    h = await conn.fetchrow(
+        "SELECT id, kind, ref_id, status, user_id FROM holds WHERE replace(LOWER(email), '.', '') ~ $1 ORDER BY id DESC LIMIT 1", rx)
+    if h:
+        out.append(("hold", f"Already submitted by <code>{h['user_id']}</code> · {hold_kind_label(h['kind'])} #{h['ref_id']} "
+                            f"({str(h['status']).replace('_', ' ')})", h['id']))
+    return out
+
+
+async def _close_task_step(uid: int, task_id: int):
+    """Closes the 2FA / App Password step a user is in for this task (the task is gone)."""
+    try:
+        ctx = FSMContext(storage=dp.storage, key=StorageKey(bot_id=storage_bot_id(uid), chat_id=uid, user_id=uid))
+        data = await ctx.get_data()
+        if data.get('flow') == 'task' and str(data.get('task_id')) == str(task_id):
+            await ctx.clear()
+    except Exception as e:
+        print(f"[take back] could not close the step of {uid}: {e}")
+
+
+async def admin_take_back_tasks(task_ids, dest: str = "dustbin", reason: str = "Unassigned by the admin",
+                                allow_available: bool = False) -> dict:
+    """Takes tasks back from their users. dest: 'dustbin' (safe default) | 'pool' | 'delete'.
+    The user's task card is removed, a step he was in for that task is closed and he gets ONE short notice.
+    Returns {'done': [dict(id, email, user_id, msg)], 'skipped': [task_id]}."""
+    done, skipped = [], []
+    ok_status = ('assigned', 'verifying') + (('available',) if allow_available else ())
+    for tid in dict.fromkeys(int(t) for t in task_ids):
+        async with db_pool.acquire() as conn:
+            async with conn.transaction():
+                row = await conn.fetchrow(
+                    "SELECT id, title, details, reward, added_by, fixed_password, status FROM tasks WHERE id=$1 FOR UPDATE", tid)
+                if not row or row['status'] not in ok_status:
+                    skipped.append(tid)
+                    continue
+                asg = await conn.fetchrow("SELECT user_id, message_id FROM task_assignments WHERE task_id=$1", tid)
+                await conn.execute("DELETE FROM task_assignments WHERE task_id=$1", tid)
+                await rec_release_task(conn, tid)
+                email = extract_task_email(row['details'], row['title'])
+                if dest == "dustbin":
+                    await conn.execute(
+                        "INSERT INTO dustbin_tasks (title, details, reward, added_by, fixed_password, reason) VALUES ($1, $2, $3, $4, $5, $6)",
+                        row['title'], row['details'], row['reward'], row['added_by'], row['fixed_password'], (reason or "")[:300])
+                    await conn.execute("DELETE FROM tasks WHERE id=$1", tid)
+                elif dest == "delete":
+                    await conn.execute("DELETE FROM tasks WHERE id=$1", tid)
+                else:
+                    pw = row['fixed_password'] or (DEFAULT_TASK_PASS if DEFAULT_TASK_PASS_STATUS else None)
+                    if pw:
+                        await conn.execute("UPDATE tasks SET status='available', details=$1 WHERE id=$2",
+                                           f"Email: {email} | Pass: {pw}", tid)
+                    else:
+                        await conn.execute("UPDATE tasks SET status='available' WHERE id=$1", tid)
+        done.append({"id": tid, "email": email, "user_id": asg['user_id'] if asg else None,
+                     "msg": asg['message_id'] if asg else None})
+    by_user = {}
+    for d in done:
+        if d["user_id"]:
+            by_user.setdefault(d["user_id"], []).append(d)
+    for uid, items in by_user.items():
+        for d in items:
+            if d["msg"]:
+                try:
+                    await bot.delete_message(chat_id=uid, message_id=d["msg"])
+                except Exception:
+                    pass
+            await _close_task_step(uid, d["id"])
+        gm = "\n".join(f"{E_MAIL} <code>{_esc(d['email'])}</code>" for d in items[:20])
+        more = f"\n<i>+{len(items) - 20} more</i>" if len(items) > 20 else ""
+        head = "Task closed by the admin" if len(items) == 1 else f"{len(items)} tasks closed by the admin"
+        txt = (f"{E_WARN} <b>{head}</b>\n{DIV}\n{gm}{more}\n\n"
+               "<blockquote>You don't need to finish this registration. Tap <b>Register an account</b> to get a new one.</blockquote>")
+        asyncio.create_task(send_typed_notification("task_unassigned", uid, txt, parse_mode=ParseMode.HTML))
+    return {"done": done, "skipped": skipped}
+
+
+def _tm_back_kb(cb: str = "tm_home", label: str = "Back"):
+    kb = InlineKeyboardBuilder()
+    kb.button(text=label, icon_custom_emoji_id=ICON_BACK, callback_data=cb)
+    return kb.as_markup()
+
+
+# ---------- Task Manager ----------
+TM_PAGE = 10
+TM_FILTERS = {
+    "avail": ("🟢 Available tasks", "t.status = 'available'"),
+    "asg": ("🔵 Assigned tasks", "t.status IN ('assigned', 'verifying')"),
+    "review": ("🟡 Tasks under review", "t.status = 'pending_review'"),
+    "holder": ("🟣 Tasks in the Holder", "t.status = 'in_holder'"),
+    "done": ("✅ Completed tasks", "t.status = 'completed'"),
+    "all": ("📋 All tasks", "TRUE"),
+}
+
+
+async def tm_home_view():
+    async with db_pool.acquire() as conn:
+        rows = await conn.fetch("SELECT status, COUNT(*) AS n FROM tasks GROUP BY status")
+        users = await conn.fetchval(
+            "SELECT COUNT(DISTINCT ta.user_id) FROM task_assignments ta JOIN tasks t ON t.id = ta.task_id "
+            "WHERE t.status IN ('assigned', 'verifying')") or 0
+        dust = await conn.fetchval("SELECT COUNT(*) FROM dustbin_tasks") or 0
+    c = {r['status']: r['n'] for r in rows}
+    asg = c.get('assigned', 0) + c.get('verifying', 0)
+    total = sum(c.values())
+    text = (
+        f"{tg('5197269100878907942', '📋')} <b>Task Manager</b>\n{DIV}\n"
+        f"🟢 <b>Available:</b> <code>{c.get('available', 0)}</code>\n"
+        f"🔵 <b>Assigned:</b> <code>{asg}</code> <i>({users} user{'' if users == 1 else 's'})</i>\n"
+        f"🟡 <b>Under review:</b> <code>{c.get('pending_review', 0)}</code>    🟣 <b>Holder:</b> <code>{c.get('in_holder', 0)}</code>\n"
+        f"{E_OK} <b>Completed:</b> <code>{c.get('completed', 0)}</code>    🗑 <b>Dustbin:</b> <code>{dust}</code>\n"
+        f"{DIV}\n<i>Open a list, or find a task by its Gmail or ID. Tap any task to Unassign, move it to the Dustbin or delete it.</i>"
+    )
+    kb = InlineKeyboardBuilder()
+    kb.button(text="Add Tasks", icon_custom_emoji_id="5397916757333654639", callback_data="admin_add_task_back", style="success")
+    kb.button(**bk("🔍", "Find Gmail / ID"), callback_data="tm_find", style="primary")
+    kb.button(text=f"Available ({c.get('available', 0)})", icon_custom_emoji_id="5416081784641168838", callback_data="tm_list:avail:1", style="primary")
+    kb.button(**bk("🔵", f"Assigned ({asg})"), callback_data="tm_list:asg:1", style="primary")
+    kb.button(**bk("🟡", f"Under review ({c.get('pending_review', 0)})"), callback_data="tm_list:review:1")
+    kb.button(text=f"All tasks ({total})", icon_custom_emoji_id="5197269100878907942", callback_data="tm_list:all:1")
+    kb.button(**bk("↩️", "Unassign"), callback_data="tm_unassign", style="danger")
+    kb.button(text="Remove Task", icon_custom_emoji_id="5262529363710060188", callback_data="tm_remove", style="danger")
+    kb.button(text=f"Dustbin ({dust})", icon_custom_emoji_id="5309832892262654231", callback_data="back_dustbin_menu")
+    kb.adjust(2, 2, 2, 2, 1)
+    return text, kb.as_markup()
+
+
+async def tm_list_view(flt: str, page: int):
+    title, where = TM_FILTERS.get(flt, TM_FILTERS["all"])
+    async with db_pool.acquire() as conn:
+        total = await conn.fetchval(f"SELECT COUNT(*) FROM tasks t WHERE {where}") or 0
+        pages = max(1, -(-total // TM_PAGE))
+        page = min(max(1, page), pages)
+        rows = await conn.fetch(
+            f"SELECT t.id, t.title, t.details, t.status, ta.user_id, ta.assigned_at FROM tasks t "
+            f"LEFT JOIN task_assignments ta ON ta.task_id = t.id WHERE {where} ORDER BY t.id DESC LIMIT $1 OFFSET $2",
+            TM_PAGE, (page - 1) * TM_PAGE)
+    lines = [f"<b>{title}</b>", DIV]
+    if not rows:
+        lines.append(f"{E_EMPTY} <i>Nothing here.</i>")
+    kb = InlineKeyboardBuilder()
+    for i, r in enumerate(rows, start=(page - 1) * TM_PAGE + 1):
+        email = extract_task_email(r['details'], r['title'])
+        extra = ""
+        if r['user_id'] and r['status'] in ('assigned', 'verifying'):
+            extra = f" · 👤 <code>{r['user_id']}</code> · {_ago(r['assigned_at'])}"
+        elif flt == "all":
+            extra = f" · {TASK_STATUS_LABEL.get(r['status'], r['status'])}"
+        lines.append(f"<b>{i}.</b> <code>{_esc(email)}</code>{extra}")
+        kb.button(text=f"#{r['id']} {email.split('@')[0][:20]}", callback_data=f"tm_task:{r['id']}:l.{flt}.{page}")
+    lines += [DIV, f"📄 Page <b>{page}</b>/{pages} · {total} task(s) · <i>tap a task to open it</i>"]
+    kb.adjust(2)
+    nav = []
+    if page > 1:
+        nav.append(InlineKeyboardButton(text="Prev", icon_custom_emoji_id=pe_id("◀️") or None, callback_data=f"tm_list:{flt}:{page - 1}"))
+    nav.append(InlineKeyboardButton(text=f"{page}/{pages}", callback_data="tm_noop"))
+    if page < pages:
+        nav.append(InlineKeyboardButton(text="Next", icon_custom_emoji_id=pe_id("▶️") or None, callback_data=f"tm_list:{flt}:{page + 1}"))
+    kb.row(*nav)
+    kb.row(InlineKeyboardButton(text="Back", icon_custom_emoji_id=ICON_BACK, callback_data="tm_home"))
+    return "\n".join(lines), kb.as_markup()
+
+
+def _tm_back_cb(back: str) -> str:
+    if back and back.startswith("l."):
+        _, flt, page = (back.split(".") + ["all", "1"])[:3]
+        return f"tm_list:{flt}:{page}"
+    return "tm_home"
+
+
+async def tm_task_view(task_id: int, back: str = "h"):
+    async with db_pool.acquire() as conn:
+        r = await conn.fetchrow(
+            "SELECT t.*, ta.user_id, ta.assigned_at, ta.task_type FROM tasks t "
+            "LEFT JOIN task_assignments ta ON ta.task_id = t.id WHERE t.id = $1", task_id)
+    if not r:
+        return (f"{E_EMPTY} <b>Task #{task_id} was not found</b> - it may have been removed or moved to the Dustbin.",
+                _tm_back_kb(_tm_back_cb(back)))
+    email, pw = _task_creds(r)
+    st = r['status']
+    lines = [
+        f"{tg('5197269100878907942', '📋')} <b>Task #{r['id']}</b>", DIV,
+        f"{E_MAIL} <b>Gmail:</b> <code>{_esc(email)}</code>",
+        f"{E_KEY} <b>Password:</b> <code>{_esc(pw)}</code>" + (" <i>(fixed)</i>" if r['fixed_password'] else ""),
+        f"{E_MONEY} <b>Reward:</b> ${to_usd(float(r['reward'] or 0)):.2f}",
+        f"📍 <b>Status:</b> {TASK_STATUS_LABEL.get(st, st)}",
+    ]
+    if r['user_id'] and st in ('assigned', 'verifying'):
+        lines.append(f"{E_USER} <b>User:</b> <code>{r['user_id']}</code> · taken {_ago(r['assigned_at'])}")
+        if r['task_type']:
+            lines.append(f"🧩 <b>Type:</b> {'Add recovery email' if r['task_type'] == 'recovery' else 'Enable 2FA'}")
+    if r.get('created_at'):
+        lines.append(f"{E_CAL} <b>Added:</b> {fmt_dt(r['created_at'])} IST")
+    kb = InlineKeyboardBuilder()
+    if st in ('assigned', 'verifying'):
+        lines.append(f"\n<blockquote>{E_WARN} The user is working on it. If you take it back, his task card is removed and he gets a short notice.</blockquote>")
+        kb.button(**bk("🗑", "Unassign → Dustbin"), callback_data=f"tm_do:{task_id}:dust:{back}", style="danger")
+        kb.button(**bk("↩️", "Unassign → Pool"), callback_data=f"tm_do:{task_id}:pool:{back}", style="primary")
+        kb.button(text="Delete forever", icon_custom_emoji_id=ICON_CANCEL, callback_data=f"tm_do:{task_id}:del:{back}", style="danger")
+    elif st == 'available':
+        kb.button(**bk("🗑", "Move to Dustbin"), callback_data=f"tm_do:{task_id}:dust:{back}", style="primary")
+        kb.button(text="Delete forever", icon_custom_emoji_id=ICON_CANCEL, callback_data=f"tm_do:{task_id}:del:{back}", style="danger")
+    elif st in ('pending_review', 'in_holder'):
+        lines.append(f"\n<blockquote>{E_HOLD} Submitted - handle it from <b>Reviews</b> / <b>Holder</b>.</blockquote>")
+    elif st == 'completed':
+        kb.button(text="Remove from the list", icon_custom_emoji_id=ICON_CANCEL, callback_data=f"tm_do:{task_id}:del:{back}", style="danger")
+    kb.adjust(2, 1)
+    kb.row(InlineKeyboardButton(text="Back", icon_custom_emoji_id=ICON_BACK, callback_data=_tm_back_cb(back)))
+    return "\n".join(lines), kb.as_markup()
+
+
+TM_ACT_TEXT = {
+    "dust": ("Move to the Dustbin", "It can be restored later from the Dustbin."),
+    "pool": ("Put back in the pool", "The next user can take it. Only do this if the user did NOT create the Gmail yet."),
+    "del": ("Delete forever", "This can't be undone."),
+}
+
+
+async def tm_lookup(query: str):
+    """Gmail or task ID -> (text, markup) of the task card, or a 'not found' card that says where else the Gmail is."""
+    q = (query or "").strip()
+    if q.lstrip("#").isdigit():
+        return await tm_task_view(int(q.lstrip("#")), "h")
+    email, err = task_gmail_parse(q)
+    if err:
+        return (f"{E_NO} <b>Not a task ID or Gmail:</b> <code>{_esc(q[:60])}</code>\n<i>{err}</i>", _tm_back_kb())
+    async with db_pool.acquire() as conn:
+        where = await task_gmail_where(conn, email)
+    task = next((w for w in where if w[0] == "task"), None)
+    if task:
+        text, markup = await tm_task_view(task[2], "h")
+        others = [w[1] for w in where if w[0] != "task"]
+        if others:
+            text += "\n\n<b>Also found:</b>\n" + "\n".join(f"• {o}" for o in others)
+        return text, markup
+    if where:
+        return (f"{E_MAIL} <code>{_esc(email)}</code> <b>is not a live task</b>\n{DIV}\n" + "\n".join(f"• {w[1]}" for w in where),
+                _tm_back_kb())
+    return (f"{E_EMPTY} <b>No task, Dustbin entry or submission found for</b> <code>{_esc(email)}</code>", _tm_back_kb())
+
+
+@dp.message(F.text.in_({"Tasks", "Task Manager"}), StateFilter("*"))
+async def admin_btn_task_manager(message: Message, state: FSMContext):
+    if message.from_user.id != ADMIN_ID:
+        return
+    await state.clear()
+    text, markup = await tm_home_view()
+    await message.answer(text, parse_mode=ParseMode.HTML, reply_markup=markup)
+
+
+@dp.message(F.text == "Available Tasks", StateFilter("*"))
+async def admin_btn_available_tasks(message: Message, state: FSMContext):
+    if message.from_user.id != ADMIN_ID:
+        return
+    await state.clear()
+    text, markup = await tm_list_view("avail", 1)
+    await message.answer(text, parse_mode=ParseMode.HTML, reply_markup=markup)
+
+
+@dp.callback_query(F.data == "tm_home")
+async def cb_tm_home(call: CallbackQuery, state: FSMContext):
+    if call.from_user.id != ADMIN_ID:
+        await call.answer()
+        return
+    await call.answer()
+    await state.clear()
+    text, markup = await tm_home_view()
+    await _edit_or_send(call, text, markup)
+
+
+@dp.callback_query(F.data == "tm_noop")
+async def cb_tm_noop(call: CallbackQuery):
+    await call.answer()
+
+
+@dp.callback_query(F.data.startswith("tm_list:") | F.data.startswith("adm_all_tasks_page:") | F.data.startswith("adm_tasks_page:"))
+async def cb_tm_list(call: CallbackQuery):
+    if call.from_user.id != ADMIN_ID:
+        await call.answer()
+        return
+    await call.answer()
+    parts = call.data.split(":")
+    if parts[0] == "tm_list":
+        flt, page = parts[1], int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 1
+    else:                                       # buttons on old list messages
+        flt = "all" if parts[0] == "adm_all_tasks_page" else "avail"
+        page = int(parts[1]) if parts[1].isdigit() else 1
+    text, markup = await tm_list_view(flt, page)
+    await _edit_or_send(call, text, markup)
+
+
+@dp.callback_query(F.data.startswith("tm_task:"))
+async def cb_tm_task(call: CallbackQuery):
+    if call.from_user.id != ADMIN_ID:
+        await call.answer()
+        return
+    await call.answer()
+    parts = call.data.split(":")
+    text, markup = await tm_task_view(int(parts[1]), parts[2] if len(parts) > 2 else "h")
+    await _edit_or_send(call, text, markup)
+
+
+@dp.callback_query(F.data.startswith("tm_do:"))
+async def cb_tm_do(call: CallbackQuery):
+    """Step 1: asks to confirm the action."""
+    if call.from_user.id != ADMIN_ID:
+        await call.answer()
+        return
+    _, tid, act, back = (call.data.split(":") + ["h"])[:4]
+    if act not in TM_ACT_TEXT:
+        await call.answer()
+        return
+    await call.answer()
+    text, _m = await tm_task_view(int(tid), back)
+    title, note = TM_ACT_TEXT[act]
+    text += f"\n\n{E_WARN} <b>{title}?</b>\n<i>{note}</i>"
+    kb = InlineKeyboardBuilder()
+    kb.button(text=f"Yes, {title.lower()}", icon_custom_emoji_id=ICON_OK, callback_data=f"tm_ok:{tid}:{act}:{back}",
+              style="danger" if act == "del" else "success")
+    kb.button(text="Back", icon_custom_emoji_id=ICON_BACK, callback_data=f"tm_task:{tid}:{back}")
+    kb.adjust(1)
+    await _edit_or_send(call, text, kb.as_markup())
+
+
+@dp.callback_query(F.data.startswith("tm_ok:"))
+async def cb_tm_ok(call: CallbackQuery):
+    if call.from_user.id != ADMIN_ID:
+        await call.answer()
+        return
+    _, tid, act, back = (call.data.split(":") + ["h"])[:4]
+    tid = int(tid)
+    async with db_pool.acquire() as conn:
+        st = await conn.fetchval("SELECT status FROM tasks WHERE id=$1", tid)
+    if st is None:
+        await call.answer("This task is already gone.", show_alert=True)
+        text, markup = await tm_task_view(tid, back)
+        await _edit_or_send(call, text, markup)
+        return
+    if act == "del" and st == "completed":
+        async with db_pool.acquire() as conn:
+            await conn.execute("DELETE FROM tasks WHERE id=$1 AND status='completed'", tid)
+        res = {"done": [{"id": tid}], "skipped": []}
+    elif act == "pool":
+        res = await admin_take_back_tasks([tid], "pool", "Unassigned by the admin")
+    else:
+        res = await admin_take_back_tasks([tid], "dustbin" if act == "dust" else "delete",
+                                          "Removed by the admin", allow_available=True)
+    if not res["done"]:
+        await call.answer("⚠️ The task changed meanwhile (it may have been submitted). Nothing was done.", show_alert=True)
+        text, markup = await tm_task_view(tid, back)
+        await _edit_or_send(call, text, markup)
+        return
+    await call.answer("Done")
+    d = res["done"][0]
+    who = f"\n{E_USER} User <code>{d['user_id']}</code> was told and his task card was removed." if d.get("user_id") else ""
+    result = {"dust": "moved to the Dustbin", "pool": "put back in the pool", "del": "deleted"}[act]
+    text = f"{E_OK} <b>Task #{tid} {result}.</b>{who}"
+    kb = InlineKeyboardBuilder()
+    if back.startswith("l."):
+        kb.button(text="Back to the list", icon_custom_emoji_id=ICON_BACK, callback_data=_tm_back_cb(back))
+    kb.button(text="Task Manager", icon_custom_emoji_id="5197269100878907942", callback_data="tm_home")
+    kb.adjust(1)
+    await _edit_or_send(call, text, kb.as_markup())
+
+
+@dp.callback_query(F.data.in_({"tm_find", "tm_remove"}))
+async def cb_tm_find(call: CallbackQuery, state: FSMContext):
+    if call.from_user.id != ADMIN_ID:
+        await call.answer()
+        return
+    await call.answer()
+    remove = call.data == "tm_remove"
+    await state.set_state(AdminState.waiting_for_remove_task if remove else AdminState.waiting_for_tm_find)
+    await call.message.answer(_tm_find_prompt(remove), parse_mode=ParseMode.HTML, reply_markup=_tm_back_kb("tm_home", "Cancel"))
+
+
+def _tm_find_prompt(remove: bool) -> str:
+    if remove:
+        return (f"{tg('5262529363710060188', '🗑')} <b>Remove Task</b>\n{DIV}\n"
+                "Send the <b>Gmail</b> or the <b>Task ID</b>:\n<blockquote><code>kavimora481@gmail.com</code>  or  <code>1234</code></blockquote>\n"
+                "<i>You'll see the task first, then choose Dustbin or Delete.</i>")
+    return (f"{tg(pe_id('🔍'), '🔍')} <b>Find a task</b>\n{DIV}\n"
+            "Send the <b>Gmail</b> or the <b>Task ID</b>:\n<blockquote><code>kavimora481</code>  or  <code>1234</code></blockquote>\n"
+            "<i>Tasks, the Dustbin and submitted Gmails are all searched.</i>")
+
+
+@dp.message(F.text == "Find ID", StateFilter("*"))
+async def admin_btn_find_id_tm(message: Message, state: FSMContext):
+    if message.from_user.id != ADMIN_ID:
+        return
+    await state.set_state(AdminState.waiting_for_tm_find)
+    await message.answer(_tm_find_prompt(False), parse_mode=ParseMode.HTML, reply_markup=_tm_back_kb("tm_home", "Cancel"))
+
+
+@dp.message(F.text == "Remove Task", StateFilter("*"))
+async def admin_btn_remove_task(message: Message, state: FSMContext):
+    if message.from_user.id != ADMIN_ID:
+        return
+    await state.set_state(AdminState.waiting_for_remove_task)
+    await message.answer(_tm_find_prompt(True), parse_mode=ParseMode.HTML, reply_markup=_tm_back_kb("tm_home", "Cancel"))
+
+
+@dp.message(StateFilter(AdminState.waiting_for_tm_find, AdminState.waiting_for_remove_task),
+            F.text, ~F.text.startswith("/"), ~F.text.in_(MENU_BUTTONS))
+async def process_tm_find(message: Message, state: FSMContext):
+    if message.from_user.id != ADMIN_ID:
+        return
+    await cleanup_last_menu(message, state)
+    await state.clear()
+    text, markup = await tm_lookup(message.text)
+    await message.answer(text, parse_mode=ParseMode.HTML, reply_markup=markup, disable_web_page_preview=True)
+
+
+# ---------- Unassign ----------
+async def ua_home_view():
+    async with db_pool.acquire() as conn:
+        n = await conn.fetchval("SELECT COUNT(*) FROM tasks WHERE status IN ('assigned', 'verifying')") or 0
+        users = await conn.fetchval(
+            "SELECT COUNT(DISTINCT ta.user_id) FROM task_assignments ta JOIN tasks t ON t.id = ta.task_id "
+            "WHERE t.status IN ('assigned', 'verifying')") or 0
+    text = (
+        f"{tg('5262529363710060188', '🗑')} <b>Unassign Tasks</b>\n{DIV}\n"
+        f"🔵 <b>Active tasks:</b> <code>{n}</code>    {E_USER} <b>Users:</b> <code>{users}</code>\n\n"
+        "<blockquote>Takes tasks back from users. Their task cards are removed and they get a short notice.\n"
+        "🗑 <b>Dustbin</b> is the safe choice: the user may already have created that Gmail, so it should not go to the next user.</blockquote>"
+    )
+    kb = InlineKeyboardBuilder()
+    kb.button(text="One user", icon_custom_emoji_id="5870458774455587120", callback_data="ua_user", style="primary")
+    kb.button(**bk("👥", f"All users ({n})"), callback_data="ua_all", style="danger")
+    kb.button(text="Back", icon_custom_emoji_id=ICON_BACK, callback_data="tm_home")
+    kb.adjust(2, 1)
+    return text, kb.as_markup()
+
+
 @dp.message(F.text == "Unassign Tasks", StateFilter("*"))
 async def admin_btn_unassign_tasks(message: Message, state: FSMContext):
     if message.from_user.id != ADMIN_ID:
         return
     await state.clear()
-    await message.answer(
-        UNASSIGN_MENU_TEXT,
-        parse_mode=ParseMode.HTML,
-        reply_markup=get_unassign_inline_keyboard()
-    )
+    text, markup = await ua_home_view()
+    await message.answer(text, parse_mode=ParseMode.HTML, reply_markup=markup)
 
-@dp.callback_query(F.data == "back_unassign_menu")
-async def cb_back_unassign_menu(call: CallbackQuery, state: FSMContext):
+
+@dp.callback_query(F.data.in_({"tm_unassign", "back_unassign_menu"}))
+async def cb_ua_home(call: CallbackQuery, state: FSMContext):
     if call.from_user.id != ADMIN_ID:
+        await call.answer()
         return
     await call.answer()
     await state.clear()
-    try:
-        await call.message.edit_text(UNASSIGN_MENU_TEXT, parse_mode=ParseMode.HTML, reply_markup=get_unassign_inline_keyboard())
-    except TelegramBadRequest as e:
-        if "message is not modified" not in str(e):
-            await call.message.answer(UNASSIGN_MENU_TEXT, parse_mode=ParseMode.HTML, reply_markup=get_unassign_inline_keyboard())
+    text, markup = await ua_home_view()
+    await _edit_or_send(call, text, markup)
 
-@dp.callback_query(F.data == "unassign_by_user_id")
-async def start_unassign_user_id(call: CallbackQuery, state: FSMContext):
-    await call.answer()
+
+@dp.callback_query(F.data.in_({"ua_user", "unassign_by_user_id"}))
+async def cb_ua_user(call: CallbackQuery, state: FSMContext):
     if call.from_user.id != ADMIN_ID:
+        await call.answer()
         return
+    await call.answer()
     await state.set_state(AdminState.waiting_for_unassign_user_id)
-    await call.message.answer("<tg-emoji emoji-id=\"5870458774455587120\">👤</tg-emoji> Send the numeric <b>User ID</b> whose task you want to unassign:", parse_mode=ParseMode.HTML)
+    await call.message.answer(
+        f"{E_USER} <b>Unassign one user</b>\n{DIV}\nSend the user's <b>ID</b>, or a <b>Gmail</b> he is working on:",
+        parse_mode=ParseMode.HTML, reply_markup=_tm_back_kb("tm_unassign", "Cancel"))
 
-@dp.callback_query(F.data == "unassign_all_users")
-async def start_unassign_all_users(call: CallbackQuery, state: FSMContext):
-    await call.answer()
-    if call.from_user.id != ADMIN_ID:
+
+async def _ua_user_tasks(uid: int):
+    async with db_pool.acquire() as conn:
+        return await conn.fetch(
+            "SELECT t.id, t.title, t.details, ta.assigned_at FROM task_assignments ta JOIN tasks t ON t.id = ta.task_id "
+            "WHERE ta.user_id=$1 AND t.status IN ('assigned', 'verifying') ORDER BY ta.assigned_at", uid)
+
+
+@dp.message(AdminState.waiting_for_unassign_user_id, F.text, ~F.text.startswith("/"), ~F.text.in_(MENU_BUTTONS))
+async def process_unassign_user_id_step(message: Message, state: FSMContext):
+    if message.from_user.id != ADMIN_ID:
+        return
+    await cleanup_last_menu(message, state)
+    q = message.text.strip()
+    uid = None
+    if q.isdigit():
+        uid = int(q)
+    else:
+        email, err = task_gmail_parse(q)
+        if email:
+            async with db_pool.acquire() as conn:
+                uid = await conn.fetchval(
+                    f"SELECT ta.user_id FROM tasks t JOIN task_assignments ta ON ta.task_id = t.id "
+                    f"WHERE t.status IN ('assigned', 'verifying') AND ({SQL_NODOT_TITLE.replace('title', 't.title')} ~ $1 "
+                    f"OR {SQL_NODOT_DETAILS.replace('details', 't.details')} ~ $1) LIMIT 1", gmail_dedupe_regex(email))
+    if not uid:
+        await message.answer(f"{E_NO} <b>No user found for</b> <code>{_esc(q[:60])}</code>. Send a user ID, or a Gmail he is working on.",
+                             parse_mode=ParseMode.HTML, reply_markup=_tm_back_kb("tm_unassign", "Cancel"))
         return
     await state.clear()
+    text, markup = await ua_user_view(uid)
+    await message.answer(text, parse_mode=ParseMode.HTML, reply_markup=markup)
 
+
+async def ua_user_view(uid: int):
+    """The active tasks of one user with 'All → Dustbin' / 'All → Pool' (each task can also be opened alone)."""
+    rows = await _ua_user_tasks(uid)
+    if not rows:
+        return (f"{E_EMPTY} User <code>{uid}</code> has no active task.", _tm_back_kb(f"usr_card:{uid}", "Back"))
+    lines = [f"{E_USER} <b>User</b> <code>{uid}</code> <b>has {len(rows)} active task{'s' if len(rows) != 1 else ''}</b>", DIV]
+    for i, r in enumerate(rows[:30], start=1):
+        lines.append(f"<b>{i}.</b> <code>{_esc(extract_task_email(r['details'], r['title']))}</code> · {_ago(r['assigned_at'])}")
+    if len(rows) > 30:
+        lines.append(f"<i>+{len(rows) - 30} more</i>")
+    lines.append(f"\n<i>Open one task to take back only that one.</i>")
+    kb = InlineKeyboardBuilder()
+    for r in rows[:10]:
+        kb.button(text=f"#{r['id']} {extract_task_email(r['details'], r['title']).split('@')[0][:18]}", callback_data=f"tm_task:{r['id']}:h")
+    kb.adjust(2)
+    kb.row(InlineKeyboardButton(text=f"All {len(rows)} → Dustbin", icon_custom_emoji_id=pe_id("🗑") or None,
+                                callback_data=f"ua_u:{uid}:dust", style="danger"),
+           InlineKeyboardButton(text=f"All {len(rows)} → Pool", icon_custom_emoji_id=pe_id("↩️") or None,
+                                callback_data=f"ua_u:{uid}:pool", style="primary"))
+    kb.row(InlineKeyboardButton(text="Back", icon_custom_emoji_id=ICON_BACK, callback_data="tm_unassign"))
+    return "\n".join(lines), kb.as_markup()
+
+
+@dp.callback_query(F.data.startswith("ua_u:"))
+async def cb_ua_user_do(call: CallbackQuery):
+    if call.from_user.id != ADMIN_ID:
+        await call.answer()
+        return
+    _, uid, dest = call.data.split(":")
+    uid = int(uid)
+    ids = [r['id'] for r in await _ua_user_tasks(uid)]
+    if not ids:
+        await call.answer("This user has no active task any more.", show_alert=True)
+        return
+    await call.answer("Working…")
+    res = await admin_take_back_tasks(ids, "dustbin" if dest == "dust" else "pool", "Unassigned by the admin")
+    where = "moved to the Dustbin" if dest == "dust" else "put back in the pool"
+    text = (f"{E_OK} <b>Unassigned {len(res['done'])} task(s) from</b> <code>{uid}</code>\n{DIV}\n"
+            f"🗂 They were {where}. The user was told and his task cards were removed.")
+    if res["skipped"]:
+        text += f"\n{E_WARN} Skipped {len(res['skipped'])} (submitted meanwhile)."
+    await _edit_or_send(call, text, _tm_back_kb("tm_unassign"))
+
+
+@dp.callback_query(F.data.in_({"ua_all", "unassign_all_users"}))
+async def cb_ua_all(call: CallbackQuery):
+    if call.from_user.id != ADMIN_ID:
+        await call.answer()
+        return
+    await call.answer()
     async with db_pool.acquire() as conn:
-        active_assignments = await conn.fetch('''
-            SELECT ta.task_id, ta.user_id, ta.message_id, t.title, t.details
-            FROM task_assignments ta
-            JOIN tasks t ON ta.task_id = t.id
-            WHERE t.status != 'pending_review'
-        ''')
+        n = await conn.fetchval("SELECT COUNT(*) FROM tasks WHERE status IN ('assigned', 'verifying')") or 0
+    if not n:
+        await _edit_or_send(call, f"{E_EMPTY} <b>No active tasks to unassign.</b>", _tm_back_kb("tm_unassign"))
+        return
+    kb = InlineKeyboardBuilder()
+    kb.button(**bk("🗑", f"All {n} → Dustbin"), callback_data="ua_all_do:dust", style="danger")
+    kb.button(**bk("↩️", f"All {n} → Pool"), callback_data="ua_all_do:pool", style="primary")
+    kb.button(text="Back", icon_custom_emoji_id=ICON_BACK, callback_data="tm_unassign")
+    kb.adjust(2, 1)
+    await _edit_or_send(call, f"{E_WARN} <b>Unassign all {n} active task(s) from every user?</b>\n{DIV}\n"
+                              "<i>Every user gets a short notice and his task cards are removed.</i>", kb.as_markup())
 
-        if not active_assignments:
-            try:
-                await call.message.edit_text("<tg-emoji emoji-id=\"5262831879731555779\">📭</tg-emoji> <b>No active assigned tasks found to unassign.</b>", parse_mode=ParseMode.HTML, reply_markup=get_back_inline_keyboard("back_unassign_menu"))
-            except TelegramBadRequest as e:
-                if "message is not modified" not in str(e):
-                    await call.message.answer("<tg-emoji emoji-id=\"5262831879731555779\">📭</tg-emoji> <b>No active assigned tasks found to unassign.</b>", parse_mode=ParseMode.HTML, reply_markup=get_back_inline_keyboard("back_unassign_menu"))
-            return
 
-        task_ids = [r['task_id'] for r in active_assignments]
+@dp.callback_query(F.data.startswith("ua_all_do:"))
+async def cb_ua_all_do(call: CallbackQuery):
+    if call.from_user.id != ADMIN_ID:
+        await call.answer()
+        return
+    dest = call.data.split(":")[1]
+    async with db_pool.acquire() as conn:
+        ids = [r['id'] for r in await conn.fetch("SELECT id FROM tasks WHERE status IN ('assigned', 'verifying') ORDER BY id")]
+    if not ids:
+        await call.answer("No active tasks.", show_alert=True)
+        return
+    await call.answer("Working…")
+    res = await admin_take_back_tasks(ids, "dustbin" if dest == "dust" else "pool", "Unassigned by the admin (all users)")
+    users = len({d['user_id'] for d in res['done'] if d['user_id']})
+    where = "moved to the Dustbin" if dest == "dust" else "put back in the pool"
+    text = (f"{E_OK} <b>Unassigned {len(res['done'])} task(s) from {users} user(s)</b>\n{DIV}\n"
+            f"🗂 They were {where}. Every user was told and his task cards were removed.")
+    if res["skipped"]:
+        text += f"\n{E_WARN} Skipped {len(res['skipped'])} (submitted meanwhile)."
+    await _edit_or_send(call, text, _tm_back_kb("tm_unassign"))
 
-        async with conn.transaction():
-            await conn.execute("DELETE FROM task_assignments WHERE task_id = ANY($1::int[])", task_ids)
-            for _rt in task_ids:
-                await rec_release_task(conn, _rt)
-            for r in active_assignments:
-                tid = r['task_id']
-                if DEFAULT_TASK_PASS_STATUS:
-                    try:
-                        email_clean = r['details'].split(" | ")[0].replace("Email: ", "").strip()
-                    except Exception:
-                        email_clean = r['title'].replace("Login to ", "").strip()
-                    reset_details = f"Email: {email_clean} | Pass: {DEFAULT_TASK_PASS}"
-                    await conn.execute("UPDATE tasks SET status='available', details=$1 WHERE id=$2", reset_details, tid)
-                else:
-                    await conn.execute("UPDATE tasks SET status='available' WHERE id=$1", tid)
+# ============================================
+# ADMIN MENU GROUPS: each group button opens a small screen whose buttons run the older tools
+# ============================================
+async def run_admin_button(call: CallbackQuery, label: str):
+    """Runs an admin tool exactly as if its old menu button had been pressed (same handler, same checks)."""
+    from aiogram.types import Update
+    upd = Update.model_validate({
+        "update_id": 0,
+        "message": {"message_id": call.message.message_id, "date": int(time.time()),
+                    "chat": {"id": call.message.chat.id, "type": "private"},
+                    "from": {"id": call.from_user.id, "is_bot": False, "first_name": call.from_user.first_name or "Admin"},
+                    "text": label},
+    }, context={"bot": main_bot})
+    await dp.feed_update(main_bot, upd)
 
-    count = len(task_ids)
-    try:
-        await call.message.edit_text(f"<tg-emoji emoji-id=\"6217663806110175239\">✅</tg-emoji> <b>Successfully unassigned {count} active task(s) from all users, removed active task messages, and returned them to the pool.</b>", parse_mode=ParseMode.HTML, reply_markup=get_back_inline_keyboard("back_unassign_menu"))
-    except TelegramBadRequest as e:
-        if "message is not modified" not in str(e):
-            await call.message.answer(f"<tg-emoji emoji-id=\"6217663806110175239\">✅</tg-emoji> <b>Successfully unassigned {count} active task(s) from all users, removed active task messages, and returned them to the pool.</b>", parse_mode=ParseMode.HTML, reply_markup=get_back_inline_keyboard("back_unassign_menu"))
 
-    for r in active_assignments:
-        uid = r['user_id']
-        mid = r['message_id']
-        if mid:
-            try:
-                await bot.delete_message(chat_id=uid, message_id=mid)
-            except Exception:
-                pass
+def _group_kb(items, cols=2, back=None):
+    kb = InlineKeyboardBuilder()
+    for label, icon, style in items:
+        kw = {"text": label, "callback_data": f"grp_run:{label}"}
+        if icon:
+            kw["icon_custom_emoji_id"] = icon
+        if style:
+            kw["style"] = style
+        kb.button(**kw)
+    kb.adjust(cols)
+    if back:
+        kb.row(InlineKeyboardButton(text="Back", icon_custom_emoji_id=ICON_BACK, callback_data=back))
+    return kb.as_markup()
 
-        asyncio.create_task(send_typed_notification("task_unassigned", 
-            uid,
-            '<tg-emoji emoji-id=\"5420323339723881652\">⚠️</tg-emoji> <b>Your active task has been unassigned by the admin and returned to the pool.</b>\n\nChoose an option from the menu below:',
-            reply_markup=get_main_menu_keyboard(),
-            parse_mode=ParseMode.HTML
-        ))
 
-@dp.message(AdminState.waiting_for_unassign_user_id, ~F.text.startswith("/"), ~F.text.in_(MENU_BUTTONS))
-async def process_unassign_user_id_step(message: Message, state: FSMContext):
-    await cleanup_last_menu(message, state)
-    try:
-        target_id = int(message.text.strip())
-        async with db_pool.acquire() as conn:
-            assigned = await conn.fetchrow('''
-                SELECT ta.task_id, ta.message_id, t.title, t.details
-                FROM task_assignments ta
-                JOIN tasks t ON ta.task_id = t.id
-                WHERE ta.user_id=$1 AND t.status IN ('assigned', 'verifying')
-            ''', target_id)
-            if not assigned:
-                await message.answer(f"<tg-emoji emoji-id=\"5262831879731555779\">📭</tg-emoji> User <code>{target_id}</code> does not have any active task assigned.", parse_mode=ParseMode.HTML, reply_markup=get_admin_menu_keyboard())
-                await state.clear()
-                return
+# labels the group buttons may run (anything else is refused)
+GROUP_TOOLS = {
+    "Pending Withdrawals", "Bot Wallet", "Manage Payers", "Top Balances",
+    "Referral Panel", "Gift Codes", "Prize Giveaway",
+    "Automation Center", "Website Sync", "Validator",
+    "Change Values", "Bot Settings", "Setter", "Notifications", "Help Center", "Videos", "Transfer Admin",
+    "Bot Status: ON", "Bot Status: OFF", "Ref Status: ON", "Ref Status: OFF",
+    "Bulk Reject", "Penaltize", "Pending Reviews", "View Stats", "Manage Workers",
+}
 
-            task_id = assigned['task_id']
-            task_msg_id = assigned['message_id']
 
-            async with conn.transaction():
-                await conn.execute("DELETE FROM task_assignments WHERE task_id=$1", task_id)
-                await rec_release_task(conn, task_id)
-                if DEFAULT_TASK_PASS_STATUS:
-                    try:
-                        email_clean = assigned['details'].split(" | ")[0].replace("Email: ", "").strip()
-                    except Exception:
-                        email_clean = assigned['title'].replace("Login to ", "").strip()
-                    reset_details = f"Email: {email_clean} | Pass: {DEFAULT_TASK_PASS}"
-                    await conn.execute("UPDATE tasks SET status='available', details=$1 WHERE id=$2", reset_details, task_id)
-                else:
-                    await conn.execute("UPDATE tasks SET status='available' WHERE id=$1", task_id)
+@dp.callback_query(F.data.startswith("grp_run:"))
+async def cb_group_run(call: CallbackQuery):
+    if call.from_user.id != ADMIN_ID:
+        await call.answer()
+        return
+    label = call.data.split(":", 1)[1]
+    if label not in GROUP_TOOLS:
+        await call.answer()
+        return
+    await call.answer()
+    await run_admin_button(call, label)
+    if label.startswith(("Bot Status", "Ref Status")):          # refresh the Settings screen so the toggle shows the new state
+        text, markup = settings_group_view()
+        await _edit_or_send(call, text, markup)
 
-        if task_msg_id:
-            try:
-                await bot.delete_message(chat_id=target_id, message_id=task_msg_id)
-            except Exception:
-                pass
 
-        await message.answer(f"<tg-emoji emoji-id=\"6217663806110175239\">✅</tg-emoji> <b>Successfully unassigned Task #{task_id} from User <code>{target_id}</code>, removed task message, and returned it to pool.</b>", parse_mode=ParseMode.HTML, reply_markup=get_admin_menu_keyboard())
+async def withdrawals_group_view():
+    async with db_pool.acquire() as conn:
+        n = await conn.fetchval("SELECT COUNT(*) FROM withdrawals WHERE status='pending'") or 0
+        amt = await conn.fetchval("SELECT COALESCE(SUM(amount), 0) FROM withdrawals WHERE status='pending'") or 0
+    text = (f"{tg('5444856076954520455', '💸')} <b>Withdrawals</b>\n{DIV}\n"
+            f"⏳ <b>Waiting:</b> <code>{n}</code> request{'' if n == 1 else 's'} · <b>${to_usd(float(amt)):.2f}</b>\n{DIV}\n"
+            "<i>Pay requests, check the bot's crypto wallet, or manage the payers who pay UPI withdrawals.</i>")
+    return text, _group_kb([(f"Pending Withdrawals", "5444856076954520455", "success"),
+                            ("Bot Wallet", pe_id("💼") or None, "primary"),
+                            ("Manage Payers", pe_id("💳") or pe_id("💸") or None, "primary")], cols=1)
 
-        asyncio.create_task(send_typed_notification("task_unassigned", 
-            target_id,
-            '<tg-emoji emoji-id=\"5420323339723881652\">⚠️</tg-emoji> <b>Your active task has been unassigned by the admin and returned to the pool.</b>\n\nChoose an option from the menu below:',
-            reply_markup=get_main_menu_keyboard(),
-            parse_mode=ParseMode.HTML
-        ))
-    except ValueError:
-        await message.answer("❌ Invalid User ID.", reply_markup=get_admin_menu_keyboard())
+
+def growth_group_view():
+    text = (f"{tg(pe_id('🎁') or '5278467510604160626', '🎁')} <b>Growth</b>\n{DIV}\n"
+            "<i>Referrals, gift codes and prize giveaways - everything that brings users in.</i>")
+    return text, _group_kb([("Referral Panel", "5391292736647209211", "success"),
+                            ("Gift Codes", pe_id("🎁") or None, "primary"),
+                            ("Prize Giveaway", pe_id("🎉") or pe_id("🎁") or None, "primary")], cols=1)
+
+
+def automation_group_view():
+    text = (f"{tg(pe_id('🤖') or '5309832892262654231', '🤖')} <b>Automation</b>\n{DIV}\n"
+            "<i>Auto-selling, the website sync and the Gmail validator.</i>")
+    return text, _group_kb([("Automation Center", pe_id("⚡") or pe_id("🤖") or None, "success"),
+                            ("Website Sync", pe_id("🌐") or None, "primary"),
+                            ("Validator", "5893161718179173515", "primary")], cols=1)
+
+
+def settings_group_view():
+    text = (f"{tg('5893161718179173515', '⚙️')} <b>Settings</b>\n{DIV}\n"
+            f"🤖 <b>Bot:</b> {'🟢 ON' if BOT_STATUS else '🔴 OFF'}    👥 <b>Referrals:</b> {'🟢 ON' if REF_STATUS else '🔴 OFF'}\n{DIV}\n"
+            "<i>Rates & limits, the bot's profile, channels, notifications, help answers and videos.</i>")
+    items = [("Change Values", "5893161718179173515", "primary"),
+             ("Bot Settings", pe_id("🤖") or None, "primary"),
+             ("Setter", "5471960722206366390", "primary"),
+             ("Notifications", ICON_NOTIF_ON, "primary"),
+             ("Help Center", "5443038326535759644", "primary"),
+             ("Videos", "5305265301917549162", "primary"),
+             ("Bot Status: ON" if BOT_STATUS else "Bot Status: OFF", (pe_id("🟢") if BOT_STATUS else pe_id("🔴")) or None,
+              "danger" if BOT_STATUS else "success"),
+             ("Ref Status: ON" if REF_STATUS else "Ref Status: OFF", (pe_id("🟢") if REF_STATUS else pe_id("🔴")) or None,
+              "success" if REF_STATUS else "danger"),
+             ("Transfer Admin", "5217822164362739968", "danger")]
+    return text, _group_kb(items, cols=2)
+
+
+@dp.message(F.text.in_({"Withdrawals", "Growth", "Automation", "Settings"}), StateFilter("*"))
+async def admin_btn_group(message: Message, state: FSMContext):
+    if message.from_user.id != ADMIN_ID:
+        return
     await state.clear()
+    if message.text == "Withdrawals":
+        text, markup = await withdrawals_group_view()
+    elif message.text == "Growth":
+        text, markup = growth_group_view()
+    elif message.text == "Automation":
+        text, markup = automation_group_view()
+    else:
+        text, markup = settings_group_view()
+    await message.answer(text, parse_mode=ParseMode.HTML, reply_markup=markup)
+
+
+@dp.message(F.text.in_({"Reviews", "Stats", "Workers"}), StateFilter("*"))
+async def admin_btn_direct(message: Message, state: FSMContext):
+    """Group buttons that open one tool straight away."""
+    if message.from_user.id != ADMIN_ID:
+        return
+    label = {"Reviews": "Pending Reviews", "Stats": "View Stats", "Workers": "Manage Workers"}[message.text]
+    from aiogram.types import Update
+    upd = Update.model_validate({"update_id": 0, "message": {
+        "message_id": message.message_id, "date": int(time.time()), "chat": {"id": message.chat.id, "type": "private"},
+        "from": {"id": message.from_user.id, "is_bot": False, "first_name": message.from_user.first_name or "Admin"},
+        "text": label}}, context={"bot": main_bot})
+    await dp.feed_update(main_bot, upd)
+
+
+# ---------- Users: one profile card instead of 8 "send the User ID" tools ----------
+async def admin_add_balance(uid: int, amount: float):
+    await ensure_user(uid)
+    async with db_pool.acquire() as conn:
+        async with conn.transaction():
+            await conn.execute("UPDATE users SET balance = balance + $1 WHERE user_id=$2", amount, uid)
+            await conn.execute("INSERT INTO transactions (user_id, type, amount, note) VALUES ($1, $2, $3, $4)",
+                               uid, "admin_add", amount, "Added by admin")
+    invalidate_user_cache(uid)
+    _tu = await get_user_data(uid)
+    asyncio.create_task(send_typed_notification("balance_added", uid,
+        f"<tg-emoji emoji-id=\"5417924076503062111\">💰</tg-emoji> <b>Admin credited your balance!</b>\n"
+        f"+{format_currency(amount, _tu['currency'] if _tu else 'USD')} added to your account.", parse_mode=ParseMode.HTML))
+
+
+async def admin_cut_balance(uid: int, amount: float):
+    await ensure_user(uid)
+    async with db_pool.acquire() as conn:
+        async with conn.transaction():
+            new_bal = await conn.fetchval("UPDATE users SET balance = balance - $1 WHERE user_id=$2 RETURNING balance", amount, uid)
+            await conn.execute("INSERT INTO transactions (user_id, type, amount, note) VALUES ($1, $2, $3, $4)",
+                               uid, "admin_deduct", -amount, "Deducted by admin")
+    invalidate_user_cache(uid)
+    if new_bal is not None and float(new_bal) < 0:
+        asyncio.create_task(notify_admin_negative_balance([(uid, float(new_bal), "Cut Balance")], "Cut Balance"))
+    _tu = await get_user_data(uid)
+    asyncio.create_task(send_typed_notification("balance_cut", uid,
+        f"<tg-emoji emoji-id=\"5420323339723881652\">⚠️</tg-emoji> <b>Admin deducted from your balance!</b>\n"
+        f"-{format_currency(amount, _tu['currency'] if _tu else 'USD')} deducted from your account.", parse_mode=ParseMode.HTML))
+
+
+async def find_user_id(query: str):
+    """User ID, @username (from his submissions) or a Gmail he submitted / is working on -> user id or None."""
+    q = (query or "").strip()
+    if q.isdigit():
+        return int(q)
+    async with db_pool.acquire() as conn:
+        if q.startswith("@") and len(q) > 2:
+            return await conn.fetchval("SELECT user_id FROM holds WHERE LOWER(username)=LOWER($1) ORDER BY id DESC LIMIT 1", q[1:])
+        email, err = task_gmail_parse(q)
+        if not email:
+            return None
+        rx = gmail_dedupe_regex(email)
+        uid = await conn.fetchval("SELECT user_id FROM holds WHERE replace(LOWER(email), '.', '') ~ $1 ORDER BY id DESC LIMIT 1", rx)
+        if uid:
+            return uid
+        return await conn.fetchval(
+            f"SELECT ta.user_id FROM tasks t JOIN task_assignments ta ON ta.task_id = t.id "
+            f"WHERE replace(LOWER(t.title), '.', '') ~ $1 OR replace(LOWER(t.details), '.', '') ~ $1 LIMIT 1", rx)
+
+
+async def user_card_view(uid: int):
+    async with db_pool.acquire() as conn:
+        u = await conn.fetchrow("SELECT * FROM users WHERE user_id=$1", uid)
+        if not u:
+            return (f"{E_EMPTY} <b>User</b> <code>{uid}</code> <b>has never used the bot.</b>",
+                    _tm_back_kb("usr_home", "Back"))
+        holds = {r['status']: (r['n'], float(r['amt'] or 0)) for r in await conn.fetch(
+            "SELECT status, COUNT(*) AS n, SUM(amount) AS amt FROM holds WHERE user_id=$1 GROUP BY status", uid)}
+        wds = {r['status']: (r['n'], float(r['amt'] or 0)) for r in await conn.fetch(
+            "SELECT status, COUNT(*) AS n, SUM(amount) AS amt FROM withdrawals WHERE user_id=$1 GROUP BY status", uid)}
+        active = await conn.fetchval(
+            "SELECT COUNT(*) FROM task_assignments ta JOIN tasks t ON t.id = ta.task_id "
+            "WHERE ta.user_id=$1 AND t.status IN ('assigned', 'verifying')", uid) or 0
+        refs = await conn.fetchval("SELECT COUNT(*) FROM users WHERE referred_by=$1", uid) or 0
+    name = ""
+    try:
+        ch = await bot.get_chat(uid)
+        name = _esc(" ".join(x for x in (ch.first_name, ch.last_name) if x) or "")
+        if ch.username:
+            name += f" (@{_esc(ch.username)})"
+    except Exception:
+        pass
+    banned = uid in BANNED_USERS_CACHE
+    pid = USER_PARTNER.get(uid)
+
+    def h(st):
+        return holds.get(st, (0, 0.0))
+    paid_n, paid_amt = h('released')
+    wd_paid = wds.get('paid', (0, 0.0))
+    wd_wait = wds.get('pending', (0, 0.0))
+    lines = [
+        f"{tg('5870458774455587120', '👤')} <b>User Profile</b>", DIV,
+        f"🆔 <b>ID:</b> <code>{uid}</code>" + (f"\n{E_USER} <b>Name:</b> {name}" if name else ""),
+        f"🚦 <b>Status:</b> {'⛔ Banned' if banned else '🟢 Active'}" + (f"    🤝 <b>Partner bot of</b> <code>{pid}</code>" if pid else ""),
+        DIV,
+        f"{E_MONEY} <b>Balance:</b> ${to_usd(float(u['balance'] or 0)):.2f}    {E_HOLD} <b>On hold:</b> ${to_usd(float(u.get('hold_balance') or 0)):.2f}",
+        f"🏧 <b>Withdrawn:</b> ${to_usd(wd_paid[1]):.2f} <i>({wd_paid[0]})</i>" + (f"    ⏳ <b>Waiting:</b> ${to_usd(wd_wait[1]):.2f}" if wd_wait[0] else ""),
+        DIV,
+        f"🔵 <b>Active tasks:</b> <code>{active}</code>    🟡 <b>Review:</b> <code>{h('pending_review')[0]}</code>    🟣 <b>Holder:</b> <code>{h('in_holder')[0]}</code>",
+        f"{E_OK} <b>Paid Gmails:</b> <code>{paid_n}</code> <i>(${to_usd(paid_amt):.2f})</i>    {E_NO} <b>Rejected:</b> <code>{h('rejected')[0]}</code>",
+        f"👥 <b>Referrals:</b> <code>{refs}</code> · earned ${to_usd(float(u.get('referral_earnings') or 0)):.2f}",
+    ]
+    if u.get('last_active'):
+        lines.append(f"🕒 <b>Last active:</b> {_ago(u['last_active'])}")
+    kb = InlineKeyboardBuilder()
+    kb.button(text="Add Balance", icon_custom_emoji_id="5397916757333654639", callback_data=f"usr_add:{uid}", style="success")
+    kb.button(text="Cut Balance", icon_custom_emoji_id="5240241223632954241", callback_data=f"usr_cut:{uid}", style="danger")
+    kb.button(text="Message", icon_custom_emoji_id="5265079444707486638", callback_data=f"usr_msg:{uid}", style="primary")
+    kb.button(**bk("🧾", "Transactions"), callback_data=f"usr_tx:{uid}", style="primary")
+    kb.button(**bk("🔵", f"Tasks ({active})"), callback_data=f"usr_tasks:{uid}")
+    if banned:
+        kb.button(text="Unban", icon_custom_emoji_id="6217663806110175239", callback_data=f"usr_unban:{uid}", style="success")
+    else:
+        kb.button(**bk("⛔", "Ban"), callback_data=f"usr_ban:{uid}", style="danger")
+    kb.button(**bk("🔄", "Refresh"), callback_data=f"usr_card:{uid}")
+    kb.button(text="Find another", icon_custom_emoji_id=pe_id("🔍") or None, callback_data="usr_home")
+    kb.adjust(2)
+    return "\n".join(lines), kb.as_markup()
+
+
+def _users_prompt():
+    text = (f"{tg('5870458774455587120', '👤')} <b>Users</b>\n{DIV}\n"
+            "Send a <b>user ID</b>, an <b>@username</b> or a <b>Gmail</b> he submitted:\n"
+            "<blockquote><code>7012345678</code>  ·  <code>@aarav</code>  ·  <code>kavimora481@gmail.com</code></blockquote>\n"
+            "<i>You get one card with his balance, tasks and payouts, and buttons to add / cut balance, message, ban or see transactions.</i>")
+    kb = InlineKeyboardBuilder()
+    kb.button(text="Top Balances", icon_custom_emoji_id="6183525361637136222", callback_data="grp_run:Top Balances", style="primary")
+    kb.adjust(1)
+    return text, kb.as_markup()
+
+
+@dp.message(F.text.in_({"Users", "Check Balance"}), StateFilter("*"))
+async def admin_btn_users(message: Message, state: FSMContext):
+    if message.from_user.id != ADMIN_ID:
+        return
+    await state.set_state(AdminState.waiting_for_user_lookup)
+    text, markup = _users_prompt()
+    await message.answer(text, parse_mode=ParseMode.HTML, reply_markup=markup)
+
+
+@dp.callback_query(F.data == "usr_home")
+async def cb_users_home(call: CallbackQuery, state: FSMContext):
+    if call.from_user.id != ADMIN_ID:
+        await call.answer()
+        return
+    await call.answer()
+    await state.set_state(AdminState.waiting_for_user_lookup)
+    text, markup = _users_prompt()
+    await call.message.answer(text, parse_mode=ParseMode.HTML, reply_markup=markup)
+
+
+@dp.message(AdminState.waiting_for_user_lookup, F.text, ~F.text.startswith("/"), ~F.text.in_(MENU_BUTTONS))
+async def process_user_lookup(message: Message, state: FSMContext):
+    if message.from_user.id != ADMIN_ID:
+        return
+    await cleanup_last_menu(message, state)
+    uid = await find_user_id(message.text)
+    if not uid:
+        await message.answer(f"{E_NO} <b>No user found for</b> <code>{_esc(message.text.strip()[:60])}</code>. Send another ID, @username or Gmail.",
+                             parse_mode=ParseMode.HTML)
+        return
+    await state.clear()
+    text, markup = await user_card_view(uid)
+    await message.answer(text, parse_mode=ParseMode.HTML, reply_markup=markup)
+
+
+@dp.callback_query(F.data.startswith("usr_card:"))
+async def cb_user_card(call: CallbackQuery):
+    if call.from_user.id != ADMIN_ID:
+        await call.answer()
+        return
+    await call.answer()
+    text, markup = await user_card_view(int(call.data.split(":")[1]))
+    await _edit_or_send(call, text, markup)
+
+
+@dp.callback_query(F.data.startswith(("usr_add:", "usr_cut:")))
+async def cb_user_amount(call: CallbackQuery, state: FSMContext):
+    if call.from_user.id != ADMIN_ID:
+        await call.answer()
+        return
+    kind, uid = call.data.split(":")
+    await call.answer()
+    await state.set_state(AdminState.waiting_for_user_amount)
+    await state.update_data(ua_kind=kind, ua_uid=int(uid), ua_card=call.message.message_id)
+    verb = "add to" if kind == "usr_add" else "cut from"
+    await call.message.answer(f"{E_MONEY} <b>Amount in USD to {verb}</b> <code>{uid}</code>:\n<i>Example: 0.50</i>",
+                              parse_mode=ParseMode.HTML, reply_markup=_tm_back_kb(f"usr_card:{uid}", "Cancel"))
+
+
+@dp.message(AdminState.waiting_for_user_amount, F.text, ~F.text.startswith("/"), ~F.text.in_(MENU_BUTTONS))
+async def process_user_amount(message: Message, state: FSMContext):
+    if message.from_user.id != ADMIN_ID:
+        return
+    data = await state.get_data()
+    try:
+        amount = usd_to_units(float(message.text.strip().lstrip("$").replace(",", ".")))
+        if amount <= 0:
+            raise ValueError
+    except ValueError:
+        await message.answer(f"{E_NO} Send a number bigger than 0, like <code>0.50</code>.", parse_mode=ParseMode.HTML)
+        return
+    await state.clear()
+    uid = int(data["ua_uid"])
+    if data.get("ua_kind") == "usr_add":
+        await admin_add_balance(uid, amount)
+        done = f"{E_OK} <b>Added ${to_usd(amount):.2f} to</b> <code>{uid}</code>."
+    else:
+        await admin_cut_balance(uid, amount)
+        done = f"{E_OK} <b>Cut ${to_usd(amount):.2f} from</b> <code>{uid}</code>."
+    text, markup = await user_card_view(uid)
+    await message.answer(done + "\n\n" + text, parse_mode=ParseMode.HTML, reply_markup=markup)
+
+
+@dp.callback_query(F.data.startswith(("usr_ban:", "usr_unban:")))
+async def cb_user_ban(call: CallbackQuery):
+    if call.from_user.id != ADMIN_ID:
+        await call.answer()
+        return
+    kind, uid = call.data.split(":")
+    uid = int(uid)
+    if uid == ADMIN_ID:
+        await call.answer("You can't ban yourself.", show_alert=True)
+        return
+    async with db_pool.acquire() as conn:
+        if kind == "usr_ban":
+            await conn.execute("INSERT INTO banned_users (user_id) VALUES ($1) ON CONFLICT DO NOTHING", uid)
+            BANNED_USERS_CACHE.add(uid)
+        else:
+            await conn.execute("DELETE FROM banned_users WHERE user_id=$1", uid)
+            BANNED_USERS_CACHE.discard(uid)
+    await call.answer("⛔ Banned" if kind == "usr_ban" else "✅ Unbanned")
+    text, markup = await user_card_view(uid)
+    await _edit_or_send(call, text, markup)
+
+
+@dp.callback_query(F.data.startswith("usr_msg:"))
+async def cb_user_message(call: CallbackQuery, state: FSMContext):
+    if call.from_user.id != ADMIN_ID:
+        await call.answer()
+        return
+    uid = int(call.data.split(":")[1])
+    await call.answer()
+    await state.update_data(chat_target_user_id=uid)
+    await state.set_state(AdminState.waiting_for_chat_message)
+    await call.message.answer(f"✉️ <b>Send the message for</b> <code>{uid}</code> <i>(text, photo, video, file…)</i>:",
+                              parse_mode=ParseMode.HTML, reply_markup=_tm_back_kb(f"usr_card:{uid}", "Cancel"))
+
+
+@dp.callback_query(F.data.startswith("usr_tx:"))
+async def cb_user_tx(call: CallbackQuery):
+    if call.from_user.id != ADMIN_ID:
+        await call.answer()
+        return
+    await call.answer()
+    text, markup = await render_transaction_history_page(int(call.data.split(":")[1]), page=1, is_admin=True)
+    await call.message.answer(text, parse_mode=ParseMode.HTML, reply_markup=markup)
+
+
+@dp.callback_query(F.data.startswith("usr_tasks:"))
+async def cb_user_tasks(call: CallbackQuery):
+    if call.from_user.id != ADMIN_ID:
+        await call.answer()
+        return
+    await call.answer()
+    text, markup = await ua_user_view(int(call.data.split(":")[1]))
+    await call.message.answer(text, parse_mode=ParseMode.HTML, reply_markup=markup)
 
 # ============================================
 # DUSTBIN SYSTEM
@@ -12644,7 +13672,8 @@ def get_dustbin_menu_keyboard():
     kb.button(text="Clear Dust", icon_custom_emoji_id="5231361378748472914", callback_data="dustbin_clear", style="danger")
     kb.button(text="See Dustbin", icon_custom_emoji_id="5262529363710060188", callback_data="dustbin_view:1", style="primary")
     kb.button(text="Clear All", icon_custom_emoji_id="5262529363710060188", callback_data="dustbin_purge", style="danger")
-    kb.adjust(2, 1)
+    kb.button(text="Task Manager", icon_custom_emoji_id=ICON_BACK, callback_data="tm_home")
+    kb.adjust(2, 2)
     return kb.as_markup()
 
 def get_dustbin_purge_confirm_keyboard():
@@ -12669,13 +13698,13 @@ def get_dustbin_clear_confirm_keyboard():
     return kb.as_markup()
 
 DUSTBIN_MENU_TEXT = (
-    "<tg-emoji emoji-id=\"5309832892262654231\">🤖</tg-emoji> <b>Dustbin</b>\n\n"
-    "• <b>Clear Dust:</b> Moves every <b>Available</b> and <b>Assigned</b> task into the Dustbin "
-    "(any user with an active assigned task is notified and returned to the main menu). "
-    "<b>Pending Review</b> and <b>Completed</b> tasks are never touched.\n"
-    "• <b>See Dustbin:</b> Browse dustbinned tasks and Restore, Delete, or Replace their Gmail username.\n"
-    "• <b>Clear All:</b> Permanently deletes <u>everything</u> inside the Dustbin (asks for confirmation first).\n\n"
-    "ℹ️ A task a user <b>cancels</b> - or a worker marks as <b>Problem</b> - lands here automatically. Tasks never expire."
+    "<tg-emoji emoji-id=\"5309832892262654231\">🗑</tg-emoji> <b>Dustbin</b>\n━━━━━━━━━━━━━━━━━━\n"
+    "• <b>See Dustbin:</b> browse the tasks in it - Restore, Delete, or Replace the Gmail username.\n"
+    "• <b>Clear Dust:</b> moves every <b>Available</b> and <b>Assigned</b> task into the Dustbin (users with an active task are told). "
+    "Tasks under review and completed tasks are never touched.\n"
+    "• <b>Clear All:</b> deletes <u>everything</u> in the Dustbin (asks first).\n\n"
+    "<blockquote>A task lands here when a user cancels it, when it expires after 24 hours, when a worker marks it as a problem, "
+    "or when you unassign / remove it.</blockquote>"
 )
 
 async def render_dustbin_menu(call: CallbackQuery):
@@ -13851,10 +14880,10 @@ async def admin_btn_videos(message: Message, state: FSMContext):
         return
     await state.clear()
     await message.answer(
-        "🤷‍♂️ <b>Tutorial Video Links</b>\n\n"
-        "Set a video link (YouTube, Telegram post, etc.) for each section below. "
-        "The related button only appears to users once a link is set.\n\n"
-        "Tap a section to set or update its link.",
+        "🎬 <b>Video Links</b>\n━━━━━━━━━━━━━━━━━━\n"
+        "Set a link (YouTube, Telegram post…) for each section. Its button appears to users only once a link is set.\n\n"
+        "<blockquote>The in-bot tutorial videos (with language choice) are uploaded with <code>/tutorial</code> and are used first - "
+        "these links are the fallback.</blockquote>",
         parse_mode=ParseMode.HTML,
         reply_markup=get_videos_menu_keyboard()
     )
@@ -13973,7 +15002,7 @@ async def admin_emojiid_collect(message: Message, state: FSMContext):
         parse_mode=ParseMode.HTML
     )
 
-@dp.message(F.text == "Find ID", StateFilter("*"))
+# old Find ID screen (the "Find ID" button now opens the Task Manager search)
 async def admin_btn_find_id(message: Message, state: FSMContext):
     if message.from_user.id != ADMIN_ID:
         return
@@ -14130,7 +15159,7 @@ async def admin_btn_add_balance(message: Message, state: FSMContext):
     if message.from_user.id != ADMIN_ID:
         return
     await state.set_state(AdminState.waiting_for_add_balance)
-    await message.answer("<tg-emoji emoji-id=\"5417924076503062111\">💰</tg-emoji> Send the User ID and Amount in <b>USD</b> separated by space:\n\n<i>Example: 123456789 0.50</i>", parse_mode=ParseMode.HTML)
+    await message.answer("<tg-emoji emoji-id=\"5417924076503062111\">💰</tg-emoji> <b>Add Balance</b>\n━━━━━━━━━━━━━━━━━━\nSend the <b>User ID</b> and the <b>amount in USD</b>, separated by a space:\n<blockquote><code>123456789 0.50</code></blockquote>\n\n<i>Faster: <b>Users</b> → send the ID → use the buttons on the card.</i>", parse_mode=ParseMode.HTML)
 
 @dp.message(AdminState.waiting_for_add_balance, ~F.text.startswith("/"), ~F.text.in_(MENU_BUTTONS))
 async def process_add_balance_step(message: Message, state: FSMContext):
@@ -14606,7 +15635,7 @@ async def admin_btn_cut_balance(message: Message, state: FSMContext):
     if message.from_user.id != ADMIN_ID:
         return
     await state.set_state(AdminState.waiting_for_cut_balance)
-    await message.answer("<tg-emoji emoji-id=\"5420323339723881652\">⚠️</tg-emoji> Send the User ID and Amount to deduct in <b>USD</b> separated by space:\n\n<i>Example: 123456789 0.25</i>", parse_mode=ParseMode.HTML)
+    await message.answer("<tg-emoji emoji-id=\"5420323339723881652\">⚠️</tg-emoji> <b>Cut Balance</b>\n━━━━━━━━━━━━━━━━━━\nSend the <b>User ID</b> and the <b>amount in USD</b> to take away, separated by a space:\n<blockquote><code>123456789 0.25</code></blockquote>\n\n<i>Faster: <b>Users</b> → send the ID → use the buttons on the card.</i>", parse_mode=ParseMode.HTML)
 
 @dp.message(AdminState.waiting_for_cut_balance, ~F.text.startswith("/"), ~F.text.in_(MENU_BUTTONS))
 async def process_cut_balance_step(message: Message, state: FSMContext):
@@ -14643,7 +15672,7 @@ async def process_cut_balance_step(message: Message, state: FSMContext):
         await message.answer(f"<tg-emoji emoji-id=\"5210952531676504517\">❌</tg-emoji> Invalid format or error: <code>{_esc(e)}</code>", parse_mode=ParseMode.HTML, reply_markup=get_admin_menu_keyboard())
     await state.clear()
 
-@dp.message(F.text == "Check Balance", StateFilter("*"))
+# (the "Check Balance" button opens the Users card now)
 async def admin_btn_check_balance(message: Message, state: FSMContext):
     if message.from_user.id != ADMIN_ID:
         return
@@ -14676,7 +15705,7 @@ async def process_check_balance_step(message: Message, state: FSMContext):
             reply_markup=get_admin_menu_keyboard()
         )
     except ValueError:
-        await message.answer("❌ Invalid User ID.", reply_markup=get_admin_menu_keyboard())
+        await message.answer(f"{E_NO} <b>That is not a user ID.</b> Send only the numbers, like <code>123456789</code>.", parse_mode=ParseMode.HTML, reply_markup=get_admin_menu_keyboard())
     await state.clear()
 
 @dp.message(F.text == "Top Balances", StateFilter("*"))
@@ -14691,13 +15720,14 @@ async def admin_btn_top_balances(message: Message, state: FSMContext):
             "WHERE COALESCE(hold_balance, 0) > 0 ORDER BY hold_balance DESC LIMIT 10")
 
     if not rows:
-        await message.answer("📭 No users found in database.", reply_markup=get_admin_menu_keyboard())
+        await message.answer(f"{E_EMPTY} <b>No users yet.</b>", parse_mode=ParseMode.HTML, reply_markup=get_admin_menu_keyboard())
         return
 
-    text = "🏆 <b>Top 10 - Main Balance</b>\n\n"
+    medals = {1: "🥇", 2: "🥈", 3: "🥉"}
+    text = f"🏆 <b>Top Balances</b>\n━━━━━━━━━━━━━━━━━━\n{E_MONEY} <b>Main balance</b>\n"
     for idx, r in enumerate(rows, start=1):
-        text += f"<b>{idx}.</b> User ID: <code>{r['user_id']}</code> — <b>${to_usd(r['balance']):.2f}</b>\n"
-    text += "\n🔒 <b>Top 10 - Hold Balance</b>\n\n"
+        text += f"{medals.get(idx, f'<b>{idx}.</b>')} <code>{r['user_id']}</code> — <b>${to_usd(r['balance']):.2f}</b>\n"
+    text += f"\n{E_HOLD} <b>Hold balance</b>\n"
     if hold_rows:
         for idx, r in enumerate(hold_rows, start=1):
             text += f"<b>{idx}.</b> User ID: <code>{r['user_id']}</code> — <b>${to_usd(r['hold_balance']):.2f}</b>\n"
@@ -14711,7 +15741,7 @@ async def admin_btn_transactions(message: Message, state: FSMContext):
     if message.from_user.id != ADMIN_ID:
         return
     await state.set_state(AdminState.waiting_for_user_transactions)
-    await message.answer("<tg-emoji emoji-id=\"5445353829304387411\">💳</tg-emoji> Send the User ID to check their transaction history:", parse_mode=ParseMode.HTML)
+    await message.answer("<tg-emoji emoji-id=\"5445353829304387411\">💳</tg-emoji> <b>Transactions</b>\n━━━━━━━━━━━━━━━━━━\nSend the <b>User ID</b> to see his transaction history:\n\n<i>Faster: <b>Users</b> → send the ID → use the buttons on the card.</i>", parse_mode=ParseMode.HTML)
 
 @dp.message(AdminState.waiting_for_user_transactions, ~F.text.startswith("/"), ~F.text.in_(MENU_BUTTONS))
 async def process_user_transactions_step(message: Message, state: FSMContext):
@@ -14721,7 +15751,7 @@ async def process_user_transactions_step(message: Message, state: FSMContext):
         text, reply_markup = await render_transaction_history_page(target_id, page=1, is_admin=True)
         await message.answer(text, parse_mode=ParseMode.HTML, reply_markup=reply_markup)
     except ValueError:
-        await message.answer("❌ Invalid User ID.", reply_markup=get_admin_menu_keyboard())
+        await message.answer(f"{E_NO} <b>That is not a user ID.</b> Send only the numbers, like <code>123456789</code>.", parse_mode=ParseMode.HTML, reply_markup=get_admin_menu_keyboard())
     await state.clear()
 
 @dp.callback_query(F.data.startswith("adm_tx_page:"))
@@ -14788,7 +15818,7 @@ async def admin_btn_ban_user(message: Message, state: FSMContext):
     if message.from_user.id != ADMIN_ID:
         return
     await state.set_state(AdminState.waiting_for_ban_user)
-    await message.answer("<tg-emoji emoji-id=\"5240241223632954241\">🚫</tg-emoji> Send the numeric User ID to ban:", parse_mode=ParseMode.HTML)
+    await message.answer("<tg-emoji emoji-id=\"5240241223632954241\">🚫</tg-emoji> <b>Ban User</b>\n━━━━━━━━━━━━━━━━━━\nSend the numeric <b>User ID</b> to ban:\n\n<i>Faster: <b>Users</b> → send the ID → use the buttons on the card.</i>", parse_mode=ParseMode.HTML)
 
 @dp.message(AdminState.waiting_for_ban_user, ~F.text.startswith("/"), ~F.text.in_(MENU_BUTTONS))
 async def process_ban_user_step(message: Message, state: FSMContext):
@@ -14811,7 +15841,7 @@ async def process_ban_user_step(message: Message, state: FSMContext):
         BANNED_USERS_CACHE.add(target_id)
         await message.answer(f"<tg-emoji emoji-id=\"5240241223632954241\">🚫</tg-emoji> <b>User <code>{target_id}</code> has been banned!</b>", parse_mode=ParseMode.HTML, reply_markup=get_admin_menu_keyboard())
     except ValueError:
-        await message.answer("❌ Invalid User ID.", reply_markup=get_admin_menu_keyboard())
+        await message.answer(f"{E_NO} <b>That is not a user ID.</b> Send only the numbers, like <code>123456789</code>.", parse_mode=ParseMode.HTML, reply_markup=get_admin_menu_keyboard())
     await state.clear()
 
 @dp.message(F.text == "Unban User", StateFilter("*"))
@@ -14819,7 +15849,7 @@ async def admin_btn_unban_user(message: Message, state: FSMContext):
     if message.from_user.id != ADMIN_ID:
         return
     await state.set_state(AdminState.waiting_for_unban_user)
-    await message.answer("<tg-emoji emoji-id=\"6217663806110175239\">✅</tg-emoji> Send the numeric User ID to unban:", parse_mode=ParseMode.HTML)
+    await message.answer("<tg-emoji emoji-id=\"6217663806110175239\">✅</tg-emoji> <b>Unban User</b>\n━━━━━━━━━━━━━━━━━━\nSend the numeric <b>User ID</b> to unban:\n\n<i>Faster: <b>Users</b> → send the ID → use the buttons on the card.</i>", parse_mode=ParseMode.HTML)
 
 @dp.message(AdminState.waiting_for_unban_user, ~F.text.startswith("/"), ~F.text.in_(MENU_BUTTONS))
 async def process_unban_user_step(message: Message, state: FSMContext):
@@ -14838,7 +15868,7 @@ async def process_unban_user_step(message: Message, state: FSMContext):
         BANNED_USERS_CACHE.discard(target_id)
         await message.answer(f"<tg-emoji emoji-id=\"6217663806110175239\">✅</tg-emoji> <b>User <code>{target_id}</code> has been unbanned!</b>", parse_mode=ParseMode.HTML, reply_markup=get_admin_menu_keyboard())
     except ValueError:
-        await message.answer("❌ Invalid User ID.", reply_markup=get_admin_menu_keyboard())
+        await message.answer(f"{E_NO} <b>That is not a user ID.</b> Send only the numbers, like <code>123456789</code>.", parse_mode=ParseMode.HTML, reply_markup=get_admin_menu_keyboard())
     await state.clear()
 
 @dp.message(F.text == "Broadcast", StateFilter("*"))
@@ -14851,8 +15881,8 @@ async def admin_btn_broadcast(message: Message, state: FSMContext):
     kb.button(text="Giveaway", icon_custom_emoji_id="5461151367559141950", callback_data="bc_type:giveaway", style="success")
     kb.adjust(2)
     await message.answer(
-        "<tg-emoji emoji-id=\"5332724926216428039\">📢</tg-emoji> <b>Broadcast Center</b>\n\n"
-        "Choose what you want to send out to users:",
+        "<tg-emoji emoji-id=\"5332724926216428039\">📢</tg-emoji> <b>Broadcast</b>\n━━━━━━━━━━━━━━━━━━\n"
+        "Send a <b>message</b> to every user, or start a <b>giveaway</b>.",
         parse_mode=ParseMode.HTML,
         reply_markup=kb.as_markup()
     )
@@ -19104,7 +20134,7 @@ async def am_drop_login_client():
 
 
 # ---------- handlers ----------
-@dp.message(_ADMIN, F.text == "Automation", StateFilter("*"))
+@dp.message(_ADMIN, F.text == "Automation Center", StateFilter("*"))
 async def admin_btn_automation(message: Message, state: FSMContext):
     await state.clear()
     text, kb = await am_panel()
@@ -21209,41 +22239,6 @@ async def process_change_ultra_token_step(message: Message, state: FSMContext):
         parse_mode=ParseMode.HTML,
         reply_markup=get_admin_menu_keyboard()
     )
-    await state.clear()
-
-@dp.message(F.text == "Remove Task", StateFilter("*"))
-async def admin_btn_remove_task(message: Message, state: FSMContext):
-    if message.from_user.id != ADMIN_ID:
-        return
-    await state.set_state(AdminState.waiting_for_remove_task)
-    await message.answer("<tg-emoji emoji-id=\"5262529363710060188\">🗑</tg-emoji> Send the Task ID to remove (e.g. <code>3</code>):", parse_mode=ParseMode.HTML)
-
-@dp.message(AdminState.waiting_for_remove_task, ~F.text.startswith("/"), ~F.text.in_(MENU_BUTTONS))
-async def process_remove_task_step(message: Message, state: FSMContext):
-    await cleanup_last_menu(message, state)
-    try:
-        task_id = int(message.text.strip())
-        async with db_pool.acquire() as conn:
-            active_hold = await conn.fetchval(
-                "SELECT id FROM holds WHERE kind='task' AND ref_id=$1 AND status IN ('pending_review', 'in_holder')", task_id
-            )
-            if active_hold:
-                await message.answer(
-                    f"⚠️ Task <code>#{task_id}</code> is under review / in the Holder. Release or reject it first, then remove it.",
-                    parse_mode=ParseMode.HTML, reply_markup=get_admin_menu_keyboard()
-                )
-                await state.clear()
-                return
-            async with conn.transaction():
-                await conn.execute("DELETE FROM task_assignments WHERE task_id=$1", task_id)
-                res = await conn.execute("DELETE FROM tasks WHERE id=$1", task_id)
-
-        if res == "DELETE 0":
-            await message.answer(f"<tg-emoji emoji-id=\"5262831879731555779\">📭</tg-emoji> Task <code>#{task_id}</code> not found.", parse_mode=ParseMode.HTML, reply_markup=get_admin_menu_keyboard())
-        else:
-            await message.answer(f"<tg-emoji emoji-id=\"6217663806110175239\">✅</tg-emoji> <b>Task <code>#{task_id}</code> removed successfully!</b>", parse_mode=ParseMode.HTML, reply_markup=get_admin_menu_keyboard())
-    except ValueError:
-        await message.answer("❌ Invalid Task ID.", reply_markup=get_admin_menu_keyboard())
     await state.clear()
 
 # ============================================
