@@ -2070,25 +2070,40 @@ def render_hold_card(h: dict, header: str = None) -> str:
         lines.append(f"💬 <b>Reason:</b> {_esc(h['reject_reason'])}")
     return "\n".join(lines)
 
-def get_hold_card_keyboard(h: dict) -> InlineKeyboardMarkup:
+def hold_has_2fa(h: dict) -> bool:
+    """True when the card's Gmail has a usable 2FA key (2FA tasks and sells; never recovery-email tasks)."""
+    if h.get('task_type') == 'recovery':
+        return False
+    return len(re.sub(r"[^A-Za-z2-7]", "", str(h.get('twofa_key') or ''))) >= 16
+
+
+def get_hold_card_keyboard(h: dict, live_code: str = None) -> InlineKeyboardMarkup:
+    """Admin hold card buttons. live_code: the 6-digit code shown (and copied) in place of 'Live Code' for ~30s."""
     kb = InlineKeyboardBuilder()
     creds = hold_creds_text(h)
     if len(creds) <= 256:
         _kb_btn(kb, "Copy Credentials", ICON_COPY, copy_text=CopyTextButton(text=creds), style="primary")
     else:
         _kb_btn(kb, "Copy Credentials", ICON_COPY, callback_data=f"hold_copy:{h['id']}", style="primary")
+    first_row = 1
+    if hold_has_2fa(h):
+        first_row = 2
+        if live_code:
+            _kb_btn(kb, live_code, ICON_COPY, copy_text=CopyTextButton(text=live_code), style="success")
+        else:
+            _kb_btn(kb, "Live Code", pe_id("🔐") or None, callback_data=f"hold_code:{h['id']}", style="primary")
 
     status = h['status']
     if status == 'pending_review':
         kb.button(**bk("📥", "Send to Holder"), callback_data=f"hold_send:{h['id']}", style="success")
         _kb_btn(kb, "Reject", ICON_NO, callback_data=f"hold_rej:{h['id']}", style="danger")
-        kb.adjust(1, 2)
+        kb.adjust(first_row, 2)
     elif status == 'in_holder':
         kb.button(**bk("🔓", "Release"), callback_data=f"hold_rel:{h['id']}", style="success")
         _kb_btn(kb, "Reject", ICON_NO, callback_data=f"hold_rej:{h['id']}", style="danger")
-        kb.adjust(1, 2)
+        kb.adjust(first_row, 2)
     else:
-        kb.adjust(1)
+        kb.adjust(first_row)
     return kb.as_markup()
 
 async def refresh_hold_card_message(chat_id: int, message_id: int, hold_id: int):
@@ -11529,6 +11544,73 @@ async def cb_hold_copy_fallback(call: CallbackQuery):
     if not h:
         return
     await call.message.answer(f"<code>{_esc(hold_creds_text(h))}</code>", parse_mode=ParseMode.HTML)
+
+# ---- Live Code: the button turns into the current 6-digit 2FA code (tap = copy), then back to "Live Code" ----
+_LIVE_CODE_TAPS = {}     # (chat_id, message_id) -> number of the latest tap on that card
+
+
+def _totp_seconds_left() -> int:
+    return 30 - int(time.time()) % 30
+
+
+async def _live_code_restore(chat_id: int, message_id: int, hold_id: int, tap: int, wait: float):
+    await asyncio.sleep(wait)
+    key = (chat_id, message_id)
+    if _LIVE_CODE_TAPS.get(key) != tap:          # tapped again meanwhile - that tap restores it later
+        return
+    _LIVE_CODE_TAPS.pop(key, None)
+    h = await get_hold(hold_id)
+    if not h:
+        return
+    try:
+        await bot.edit_message_reply_markup(chat_id=chat_id, message_id=message_id,
+                                            reply_markup=get_hold_card_keyboard(dict(h)))
+    except Exception as e:
+        if "message is not modified" not in str(e) and "message to edit not found" not in str(e):
+            print(f"[live code] restore failed: {e}")
+
+
+@dp.callback_query(F.data.startswith("hold_code:"))
+async def cb_hold_live_code(call: CallbackQuery):
+    if call.from_user.id != ADMIN_ID:
+        await call.answer()
+        return
+    try:
+        hold_id = int(call.data.split(":")[1])
+    except (IndexError, ValueError):
+        await call.answer()
+        return
+    h = await get_hold(hold_id)
+    if not h or not hold_has_2fa(dict(h)):
+        await call.answer("⚠️ No 2FA key on this account.", show_alert=True)
+        return
+    answered = False
+    left = _totp_seconds_left()
+    if left <= 3:                                # about to expire - wait for the next code instead
+        await call.answer(f"⏳ New code in {left}s…")
+        answered = True
+        await asyncio.sleep(left + 0.3)
+        left = _totp_seconds_left()
+    code = generate_local_totp(h['twofa_key'])
+    if not code:
+        if not answered:
+            await call.answer("⚠️ This 2FA key can't make codes.", show_alert=True)
+        return
+    key = (call.message.chat.id, call.message.message_id)
+    tap = _LIVE_CODE_TAPS.get(key, 0) + 1
+    _LIVE_CODE_TAPS[key] = tap
+    if len(_LIVE_CODE_TAPS) > 2000:
+        for k in list(_LIVE_CODE_TAPS)[:1000]:
+            _LIVE_CODE_TAPS.pop(k, None)
+    try:
+        await call.message.edit_reply_markup(reply_markup=get_hold_card_keyboard(dict(h), live_code=code))
+    except TelegramBadRequest as e:
+        if "message is not modified" not in str(e):
+            print(f"[live code] edit failed: {e}")
+    if not answered:
+        await call.answer(f"🔐 {code} · {left}s left - tap the code to copy")
+    asyncio.create_task(_live_code_restore(key[0], key[1], hold_id, tap, left + 0.5))
+
 
 @dp.callback_query(F.data.startswith("hold_send:"))
 async def cb_hold_send(call: CallbackQuery):
