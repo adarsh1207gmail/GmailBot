@@ -10722,12 +10722,9 @@ async def process_bot_off_message(message: Message, state: FSMContext):
     )
 
 def holder_check_label() -> str:
-    mode = holder_check_mode()
-    if mode == "manual":
-        return "Manual validator"
-    if mode == "third":
-        return "Third-Party API" + ("" if EMAILABLE_API_KEY else " <i>(⚠️ no API key set - Holder Gmails wait unchecked)</i>")
-    return "<i>Off - set a Third-Party API key to check Holder Gmails</i>"
+    if holder_check_mode() == "manual":
+        return "Manual validator" + ("" if VALIDATOR_ENABLED else " <i>(Validator is OFF - the Holder still checks with Manual)</i>")
+    return "Third-Party API" + ("" if EMAILABLE_API_KEY else " <i>(⚠️ no API key set - Holder Gmails wait unchecked)</i>")
 
 
 def build_validator_menu_text() -> str:
@@ -12179,22 +12176,18 @@ async def _netnit_gmail_state(email: str, why: list = None):
 
 def holder_check_mode() -> str:
     """Which check the Holder uses for its Gmails:
-    'manual' = the Manual validator is ON and selected; 'third' = the Manual validator is OFF (Validator status OFF, or the
-    Third Party provider is selected) and an API key is set; 'off' = no check (Validator OFF and no API key)."""
-    if VALIDATOR_ENABLED and VALIDATOR_PROVIDER == "manual":
+    Validator OFF -> 'manual' (the Holder still checks, with the Manual validator);
+    Validator ON  -> the selected provider: 'manual' or 'third' (Third-Party API)."""
+    if not VALIDATOR_ENABLED:
         return "manual"
-    if EMAILABLE_API_KEY:
-        return "third"
-    return "off" if not VALIDATOR_ENABLED else "third"
+    return "manual" if VALIDATOR_PROVIDER == "manual" else "third"
 
 
 async def holder_gmail_exists_state(email: str, why: list = None):
     """Gmail check for the Holder, three-valued: True = valid, False = definitely not valid any more,
     None = could not verify right now (the reason is appended to `why` when a list is given).
-    When the Manual validator is OFF, Holder Gmails are checked through the Third-Party API instead of being skipped."""
+    Validator OFF -> Manual validator (Holder Gmails are still checked); Validator ON -> the selected provider."""
     mode = holder_check_mode()
-    if mode == "off":
-        return True
     email = normalize_gmail(email)
     if not email:
         return False
