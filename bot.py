@@ -3161,26 +3161,39 @@ async def recovery_scan_alerts(rec: dict, gmail: str, since=None):
             return AUTO_REJECT_REASON_AUTHENTICATOR, True     # a recovery task must not get 2FA before its release
     return None, ok
 
-async def holder_precheck_recovery(r) -> tuple:
-    """Auto-release re-check of a RECOVERY-TASK hold. -> (errors, unverified)
+async def holder_precheck_recovery_detailed(r) -> tuple:
+    """Auto-release re-check of a RECOVERY-TASK hold. -> (errors, unverified, why)
        Gmail gone -> 'Unavailable' | password / recovery-email change or "Authenticator app added" alert in the
-       recovery inbox (from submission until the release) -> reject | else release."""
+       recovery inbox (from submission until the release) -> reject | else release.
+       why = plain-text reasons for every check that could not be completed."""
     email = normalize_gmail(r['email'])
-    gstate = await holder_gmail_exists_state(email, [])
+    gwhy = []
+    gstate = await holder_gmail_exists_state(email, gwhy)
     if gstate is False:
-        return [AUTO_REJECT_REASON_UNAVAILABLE], False
+        return [AUTO_REJECT_REASON_UNAVAILABLE], False, []
     rec = await recovery_get(r.get('recovery_id'))
     if not rec:
         print(f"[recovery] hold #{r.get('id')} has no recovery mailbox - cannot verify")
-        return [], True
+        return [], True, ["Recovery mailbox link is missing - the recovery inbox cannot be read"]
     _vat = r.get('rec_verified_at')
     since = (_vat - timedelta(minutes=2)) if _vat else None
     reason, ok = await recovery_scan_alerts(rec, email, since)
     if reason:
-        return [reason], False
-    if not ok or gstate is None:
-        return [], True
-    return [], False
+        return [reason], False, []
+    why = []
+    if not ok:
+        why.append("The recovery inbox could not be read right now")
+    if gstate is None:
+        why.append("Gmail could not be verified - " + (gwhy[0] if gwhy else "the validator gave no answer"))
+    if why:
+        return [], True, why
+    return [], False, []
+
+
+async def holder_precheck_recovery(r) -> tuple:
+    """Backward-compatible wrapper: -> (errors, unverified)."""
+    errors, unverified, _why = await holder_precheck_recovery_detailed(r)
+    return errors, unverified
 
 # ============================================
 # AIOHTTP SERVER (health check + webhook fast-path)
@@ -12396,7 +12409,7 @@ async def auto_release_sweep():
     count = 0
     total = 0.0
     rejected = []      # [(hold_id, kind, ref_id, email, reason)]
-    held_back = []     # hold ids that could not be verified and were left in the Holder
+    held_back = []     # [(hold_id, kind, ref_id, email, why)] - could not be verified, left in the Holder
     async with _AUTO_RELEASE_LOCK:
         while True:
             now_ts = time.time()
@@ -12414,15 +12427,19 @@ async def auto_release_sweep():
             progressed = 0
             for r in rows:
                 hid = r['id']
+                why = []
                 try:
                     if r['task_type'] == 'recovery':
                         # recovery-email task: the recovery inbox is searched for password / recovery-email change alerts
-                        errors, unverified = await holder_precheck_recovery(r)
+                        errors, unverified, why = await holder_precheck_recovery_detailed(r)
                     else:
-                        errors, unverified = await holder_precheck(r['email'], r['app_password'])
+                        errors, unverified, why = await holder_precheck_detailed(r['email'], r['app_password'])
                 except Exception as e:
                     print(f"Auto release precheck error (hold #{hid}): {e}")
                     _AUTO_RELEASE_RETRY_AFTER[hid] = time.time() + AUTO_RELEASE_RECHECK_DELAY
+                    if hid not in _AUTO_RELEASE_WARNED:
+                        _AUTO_RELEASE_WARNED.add(hid)
+                        held_back.append((hid, r['kind'], r['ref_id'], r['email'] or '', f"Check error - {type(e).__name__}"))
                     progressed += 1
                     continue
 
@@ -12451,7 +12468,8 @@ async def auto_release_sweep():
                     _AUTO_RELEASE_RETRY_AFTER[hid] = time.time() + AUTO_RELEASE_RECHECK_DELAY
                     if hid not in _AUTO_RELEASE_WARNED:
                         _AUTO_RELEASE_WARNED.add(hid)
-                        held_back.append(hid)
+                        held_back.append((hid, r['kind'], r['ref_id'], r['email'] or '',
+                                          "; ".join(why) if why else "could not be verified right now"))
                     progressed += 1
                     continue
 
@@ -12493,8 +12511,12 @@ async def auto_release_worker():
                         if len(rejected) > 15:
                             lines.append(f"…and {len(rejected) - 15} more")
                     if held_back:
-                        lines.append(f"{E_WARN} <code>{len(held_back)}</code> item(s) could not be verified right now - "
-                                     f"left in the Holder, will be re-checked in {AUTO_RELEASE_RECHECK_DELAY // 60} min.")
+                        lines.append(f"{E_WARN} <code>{len(held_back)}</code> item(s) could not be verified - left in the Holder "
+                                     f"(re-checked in {AUTO_RELEASE_RECHECK_DELAY // 60} min):")
+                        for hid, kind, ref_id, em, why in held_back[:15]:
+                            lines.append(f"• {hold_kind_label(kind)} #{ref_id} <code>{_esc(em)}</code>\n   <i>{_esc(why)}</i>")
+                        if len(held_back) > 15:
+                            lines.append(f"…and {len(held_back) - 15} more")
                     try:
                         await send_admin_typed(
                             "admin_auto_release", "\n".join(lines),
@@ -12557,7 +12579,7 @@ async def cb_hold_checknow_go(call: CallbackQuery):
                     "SELECT id, kind, ref_id, email, app_password, task_type, recovery_id, rec_verified_at FROM holds "
                     "WHERE status='in_holder' ORDER BY id ASC")
             total = len(rows)
-            ok, unverified_n, rejected = 0, 0, []
+            ok, unverified, rejected = 0, [], []
             last_edit = 0.0
 
             async def progress(done: int):
@@ -12570,7 +12592,7 @@ async def cb_hold_checknow_go(call: CallbackQuery):
                     await call.message.edit_text(
                         f"{tg('5382194935057372936', '⏳')} <b>Checking the Holder… {done}/{total}</b>\n{bar}\n\n"
                         f"{E_OK} Good: <code>{ok}</code>   {E_NO} Rejected: <code>{len(rejected)}</code>   "
-                        f"{E_WARN} Not checked: <code>{unverified_n}</code>",
+                        f"{E_WARN} Not checked: <code>{len(unverified)}</code>",
                         parse_mode=ParseMode.HTML)
                 except Exception:
                     pass
@@ -12578,14 +12600,15 @@ async def cb_hold_checknow_go(call: CallbackQuery):
             await progress(0)
             for i, r in enumerate(rows, start=1):
                 hid = r['id']
+                why = []
                 try:
                     if r['task_type'] == 'recovery':
-                        errors, unverified = await holder_precheck_recovery(r)
+                        errors, unv, why = await holder_precheck_recovery_detailed(r)
                     else:
-                        errors, unverified = await holder_precheck(r['email'], r['app_password'])
+                        errors, unv, why = await holder_precheck_detailed(r['email'], r['app_password'])
                 except Exception as e:
                     print(f"Holder check-now error (hold #{hid}): {e}")
-                    errors, unverified = [], True
+                    errors, unv, why = [], True, [f"Check error - {type(e).__name__}"]
                 if errors:
                     reason = errors[0]
                     try:
@@ -12601,9 +12624,10 @@ async def cb_hold_checknow_go(call: CallbackQuery):
                         except Exception as e:
                             print(f"Holder check-now notify error (hold #{hid}): {e}")
                     else:
-                        unverified_n += 1                 # it changed status meanwhile - counted as not checked
-                elif unverified:
-                    unverified_n += 1
+                        unverified.append((hid, r['kind'], r['ref_id'], r['email'] or '', "changed status meanwhile"))
+                elif unv:
+                    unverified.append((hid, r['kind'], r['ref_id'], r['email'] or '',
+                                       "; ".join(why) if why else "could not be verified right now"))
                 else:
                     ok += 1
                 await progress(i)
@@ -12615,14 +12639,22 @@ async def cb_hold_checknow_go(call: CallbackQuery):
              f"{E_STATS} <b>Checked:</b> <code>{total}</code>",
              f"{E_OK} <b>Good - kept in the Holder:</b> <code>{ok}</code>",
              f"{E_NO} <b>Rejected:</b> <code>{len(rejected)}</code>"]
-    if unverified_n:
-        lines.append(f"{E_WARN} <b>Could not be checked now - kept:</b> <code>{unverified_n}</code>")
+    if unverified:
+        lines.append(f"{E_WARN} <b>Could not be checked now - kept:</b> <code>{len(unverified)}</code>")
     if rejected:
         lines.append("")
+        lines.append(f"{E_NO} <b>Rejected:</b>")
         for hid, kind, ref_id, em, reason in rejected[:20]:
             lines.append(f"• {hold_kind_label(kind)} #{ref_id} <code>{_esc(em)}</code>\n   <i>{_esc(reason)}</i>")
         if len(rejected) > 20:
             lines.append(f"<i>…and {len(rejected) - 20} more</i>")
+    if unverified:
+        lines.append("")
+        lines.append(f"{E_WARN} <b>Not checked (kept):</b>")
+        for hid, kind, ref_id, em, reason in unverified[:20]:
+            lines.append(f"• {hold_kind_label(kind)} #{ref_id} <code>{_esc(em)}</code>\n   <i>{_esc(reason)}</i>")
+        if len(unverified) > 20:
+            lines.append(f"<i>…and {len(unverified) - 20} more</i>")
     lines.append("\n<i>Nothing was released.</i>")
     kb = InlineKeyboardBuilder()
     kb.button(text="Holder", icon_custom_emoji_id="5472027899789843495", callback_data="back_holder", style="primary")
