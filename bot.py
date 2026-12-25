@@ -12111,7 +12111,9 @@ async def render_holder_dashboard():
     _kb_btn(kb, "Task Gmail", "5197269100878907942", callback_data="admin_view_holder_task", style="primary")
     _kb_btn(kb, "Recovery Gmail", "5310278924616356636", callback_data="admin_view_holder_recovery", style="primary")
     kb.adjust(2, 1)
-    rows = list(kb.as_markup().inline_keyboard) + [[toggle_btn]]
+    check_btn = InlineKeyboardButton(text="Check now", icon_custom_emoji_id=pe_id("🔍") or None, callback_data="hold_checknow",
+                                     style="primary")
+    rows = list(kb.as_markup().inline_keyboard) + [[check_btn, toggle_btn]]
     return text, InlineKeyboardMarkup(inline_keyboard=rows)
 
 # ---------- AUTO RELEASE (Holder) ----------
@@ -12435,6 +12437,128 @@ async def auto_release_worker():
         except Exception as e:
             print(f"Auto release worker error: {e}")
         await asyncio.sleep(AUTO_RELEASE_INTERVAL)
+
+# ---------- CHECK NOW (Holder): checks every Holder Gmail now, rejects the changed ones, releases NOTHING ----------
+_HOLD_CHECK_RUNNING = [False]
+
+
+@dp.callback_query(F.data == "hold_checknow")
+async def cb_hold_checknow(call: CallbackQuery):
+    """Step 1: what will happen + confirm."""
+    if call.from_user.id != ADMIN_ID:
+        await call.answer()
+        return
+    async with db_pool.acquire() as conn:
+        n = await conn.fetchval("SELECT COUNT(*) FROM holds WHERE status='in_holder'") or 0
+    if not n:
+        await call.answer("The Holder is empty.", show_alert=True)
+        return
+    await call.answer()
+    kb = InlineKeyboardBuilder()
+    kb.button(text=f"Yes, check all {n}", icon_custom_emoji_id=ICON_OK, callback_data="hold_checknow_go", style="success")
+    kb.button(text="Back", icon_custom_emoji_id=ICON_BACK, callback_data="back_holder")
+    kb.adjust(1)
+    await _edit_or_send(call,
+        f"{E_HOLDER} <b>Check the Holder now?</b>\n━━━━━━━━━━━━━━━━━━\n"
+        f"All <code>{n}</code> Gmail(s) in the Holder are checked right now with the same checks as Auto Release "
+        f"(Holder check: {holder_check_label()}).\n\n"
+        f"<blockquote>{E_NO} Changed ones are <b>rejected</b> and the user is told the reason.\n"
+        f"{E_OK} Good ones <b>stay in the Holder</b> - nothing is released now.\n"
+        f"{E_WARN} Ones that can't be checked right now stay in the Holder too.</blockquote>",
+        kb.as_markup())
+
+
+@dp.callback_query(F.data == "hold_checknow_go")
+async def cb_hold_checknow_go(call: CallbackQuery):
+    if call.from_user.id != ADMIN_ID:
+        await call.answer()
+        return
+    global _AUTO_RELEASE_LOCK
+    if _AUTO_RELEASE_LOCK is None:
+        _AUTO_RELEASE_LOCK = asyncio.Lock()
+    if _HOLD_CHECK_RUNNING[0] or _AUTO_RELEASE_LOCK.locked():
+        await call.answer("⏳ A Holder check or Auto Release is running right now - try again in a minute.", show_alert=True)
+        return
+    await call.answer("Checking…")
+    _HOLD_CHECK_RUNNING[0] = True
+    try:
+        async with _AUTO_RELEASE_LOCK:                   # Auto Release waits while this runs (nothing is released meanwhile)
+            async with db_pool.acquire() as conn:
+                rows = await conn.fetch(
+                    "SELECT id, kind, ref_id, email, app_password, task_type, recovery_id, rec_verified_at FROM holds "
+                    "WHERE status='in_holder' ORDER BY id ASC")
+            total = len(rows)
+            ok, unverified_n, rejected = 0, 0, []
+            last_edit = 0.0
+
+            async def progress(done: int):
+                nonlocal last_edit
+                if time.time() - last_edit < 2.5 and done < total:
+                    return
+                last_edit = time.time()
+                bar = "▰" * int(10 * done / max(total, 1)) + "▱" * (10 - int(10 * done / max(total, 1)))
+                try:
+                    await call.message.edit_text(
+                        f"{tg('5382194935057372936', '⏳')} <b>Checking the Holder… {done}/{total}</b>\n{bar}\n\n"
+                        f"{E_OK} Good: <code>{ok}</code>   {E_NO} Rejected: <code>{len(rejected)}</code>   "
+                        f"{E_WARN} Not checked: <code>{unverified_n}</code>",
+                        parse_mode=ParseMode.HTML)
+                except Exception:
+                    pass
+
+            await progress(0)
+            for i, r in enumerate(rows, start=1):
+                hid = r['id']
+                try:
+                    if r['task_type'] == 'recovery':
+                        errors, unverified = await holder_precheck_recovery(r)
+                    else:
+                        errors, unverified = await holder_precheck(r['email'], r['app_password'])
+                except Exception as e:
+                    print(f"Holder check-now error (hold #{hid}): {e}")
+                    errors, unverified = [], True
+                if errors:
+                    reason = errors[0]
+                    try:
+                        rh = await reject_hold(hid, reason)
+                    except Exception as e:
+                        print(f"Holder check-now reject error (hold #{hid}): {e}")
+                        rh = None
+                    if rh:
+                        rejected.append((hid, rh['kind'], rh['ref_id'], rh.get('email') or '', reason))
+                        _AUTO_RELEASE_WARNED.discard(hid)
+                        try:
+                            notify_hold_rejected(rh, reason)
+                        except Exception as e:
+                            print(f"Holder check-now notify error (hold #{hid}): {e}")
+                    else:
+                        unverified_n += 1                 # it changed status meanwhile - counted as not checked
+                elif unverified:
+                    unverified_n += 1
+                else:
+                    ok += 1
+                await progress(i)
+                await asyncio.sleep(0.05)
+    finally:
+        _HOLD_CHECK_RUNNING[0] = False
+
+    lines = [f"{E_HOLDER} <b>Holder check finished</b>", "━━━━━━━━━━━━━━━━━━",
+             f"{E_STATS} <b>Checked:</b> <code>{total}</code>",
+             f"{E_OK} <b>Good - kept in the Holder:</b> <code>{ok}</code>",
+             f"{E_NO} <b>Rejected:</b> <code>{len(rejected)}</code>"]
+    if unverified_n:
+        lines.append(f"{E_WARN} <b>Could not be checked now - kept:</b> <code>{unverified_n}</code>")
+    if rejected:
+        lines.append("")
+        for hid, kind, ref_id, em, reason in rejected[:20]:
+            lines.append(f"• {hold_kind_label(kind)} #{ref_id} <code>{_esc(em)}</code>\n   <i>{_esc(reason)}</i>")
+        if len(rejected) > 20:
+            lines.append(f"<i>…and {len(rejected) - 20} more</i>")
+    lines.append("\n<i>Nothing was released.</i>")
+    kb = InlineKeyboardBuilder()
+    kb.button(text="Holder", icon_custom_emoji_id="5472027899789843495", callback_data="back_holder", style="primary")
+    await _edit_or_send(call, "\n".join(lines), kb.as_markup())
+
 
 @dp.callback_query(F.data == "hold_autorel")
 async def cb_hold_autorel(call: CallbackQuery, state: FSMContext):
