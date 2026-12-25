@@ -9649,19 +9649,12 @@ async def _flow_session_gone(call: CallbackQuery):
                      f"{E_WARN} <b>This submission is closed.</b>\n\nStart again below, or send /mytasks to open your running tasks.",
                      InlineKeyboardMarkup(inline_keyboard=rows))
 
-@dp.callback_query(F.data == "sell_mode_bulk")
-async def cb_sell_mode_bulk(call: CallbackQuery, state: FSMContext):
-    if not SELL_GMAIL_STATUS:
-        await call.answer("⚠️ Selling Gmail is currently disabled by Admin!", show_alert=True)
-        return
-
-    await call.answer()
-    await state.clear()
-    await state.set_state(UserState.bulk_selling_input)
-    user_data = await get_user_data(call.from_user.id)
-    rate_str = format_currency(GMAIL_SELL_RATE, user_data['currency'])
+async def bulk_sell_prompt(user_id: int, error: str = None):
+    user_data = await get_user_data(user_id)
+    rate_str = format_currency(GMAIL_SELL_RATE, user_data['currency'] if user_data else "USD")
     txt = (
-        f'{E_BOX} <b>Bulk Gmail Sell</b>\n'
+        (f'{error}\n\n' if error else '')
+        + f'{E_BOX} <b>Bulk Gmail Sell</b>\n'
         '━━━━━━━━━━━━━━━━━━\n\n'
         f'💸 <b>Rate:</b> {rate_str} / Gmail\n\n'
         f'📋 Send <b>one Gmail per line</b>, in this exact format:\n'
@@ -9673,259 +9666,350 @@ async def cb_sell_mode_bulk(call: CallbackQuery, state: FSMContext):
         + f'{bulk_sell_limit_line()}\n\n'
         f'✍️ <b>Send your list now:</b>'
     )
-    bulk_kb = InlineKeyboardBuilder()
-    sell_tutorial_button(bulk_kb)
-    bulk_kb.button(text="Back", icon_custom_emoji_id="5875082500023258804", callback_data="menu_sell_gmail")
-    bulk_kb.adjust(1)
-    bulk_markup = bulk_kb.as_markup()
-    try:
-        await call.message.edit_text(txt, parse_mode=ParseMode.HTML, reply_markup=bulk_markup)
-    except TelegramBadRequest as e:
-        if "message is not modified" not in str(e):
-            await call.message.answer(txt, parse_mode=ParseMode.HTML, reply_markup=bulk_markup)
-    await state.update_data(last_menu_msg_id=call.message.message_id)
+    kb = InlineKeyboardBuilder()
+    _tb = tut_button("twofa", 0)
+    if _tb:
+        kb.add(_tb)
+    sell_tutorial_button(kb)
+    kb.button(text="Back", icon_custom_emoji_id=ICON_BACK, callback_data="menu_sell_gmail")
+    kb.adjust(1)
+    return txt, kb.as_markup()
+
+@dp.callback_query(F.data == "sell_mode_bulk")
+async def cb_sell_mode_bulk(call: CallbackQuery, state: FSMContext):
+    if not SELL_GMAIL_STATUS:
+        await call.answer("⚠️ Selling Gmail is currently disabled by Admin!", show_alert=True)
+        return
+    if call.from_user.id in ACTIVE_SUBMISSIONS:
+        await call.answer("⏳ Your previous submission is still running. Please wait for it to finish.", show_alert=True)
+        return
+    await call.answer()
+    await park_task_flow(call.from_user.id, call.message.chat.id, state)
+    await state.clear()
+    await state.set_state(UserState.bulk_selling_input)
+    mid = call.message.message_id
+    await state.update_data(flow_msg_id=mid, last_menu_msg_id=mid)
+    txt, kb = await bulk_sell_prompt(call.from_user.id)
+    new_id = await _flow_edit(call.message.chat.id, mid, txt, kb)
+    if new_id != mid:
+        await state.update_data(flow_msg_id=new_id, last_menu_msg_id=new_id)
+
+_BULK_PARTS = {}             # {user_id: [(message_id, text)]} - a long list is split by Telegram into several messages
+BULK_JOIN_SECONDS = 0.8
+BULK_PARALLEL = 3            # Gmails of one batch checked side by side
+_BULK_FINALIZE_LOCK = asyncio.Lock()
 
 @dp.message(UserState.bulk_selling_input, F.text, ~F.text.startswith("/"), ~F.text.in_(MENU_BUTTONS))
 async def process_bulk_sell_input(message: Message, state: FSMContext):
-    raw_lines = [ln.strip() for ln in (message.text or "").splitlines() if ln.strip()]
-    await _process_bulk_lines(message, state, raw_lines)
+    user_id = message.from_user.id
+    delete_user_input(message)
+    parts = _BULK_PARTS.get(user_id)
+    if parts is not None:                       # another piece of the list that is being collected right now
+        parts.append((message.message_id, message.text))
+        return
+    parts = _BULK_PARTS[user_id] = [(message.message_id, message.text)]
+    try:
+        seen = 0
+        while seen != len(parts):
+            seen = len(parts)
+            await asyncio.sleep(BULK_JOIN_SECONDS)
+    finally:
+        _BULK_PARTS.pop(user_id, None)
+    text = "\n".join(t for _mid, t in sorted(parts))
+    await _bulk_start(message, state, text.splitlines())
 
 @dp.message(UserState.bulk_selling_input, F.document)
 async def process_bulk_sell_file(message: Message, state: FSMContext):
-    """Bulk Sell via a .txt file (one 'gmail:password:2fa_key:app_password' per line) - needed for big batches
-    because a single Telegram text message is limited to 4096 characters."""
+    """Bulk Sell via a .txt file (one 'gmail:password:2fa_key:app_password' per line)."""
     doc = message.document
     fname = (doc.file_name or "").lower()
     if not (fname.endswith(".txt") or (doc.mime_type or "").startswith("text/")):
-        await message.answer(
-            f"{E_NO} Please send a <b>.txt</b> file with one <code>gmail:password:2fa_key:app_password</code> per line, "
-            f"or paste the list as a message.",
-            parse_mode=ParseMode.HTML
-        )
+        delete_user_input(message)
+        await _bulk_error(message, state, "Please send a .txt file, or paste the list as a message.")
         return
     if doc.file_size and doc.file_size > BULK_FILE_MAX_BYTES:
-        await message.answer(
-            f"{E_NO} That file is too large (max {BULK_FILE_MAX_BYTES // (1024 * 1024)} MB). Split it into smaller files.",
-            parse_mode=ParseMode.HTML
-        )
+        delete_user_input(message)
+        await _bulk_error(message, state, f"That file is too large (max {BULK_FILE_MAX_BYTES // (1024 * 1024)} MB). Split it into smaller files.")
         return
-    buf = io.BytesIO()
+    content = None
+    for _attempt in range(3):
+        buf = io.BytesIO()
+        try:
+            await bot.download(doc.file_id, destination=buf)
+            content = buf.getvalue().decode("utf-8-sig", errors="replace")
+            break
+        except Exception as e:
+            print(f"Bulk sell file download error: {type(e).__name__}")
+            await asyncio.sleep(0.5)
+    delete_user_input(message)
+    if content is None:
+        await _bulk_error(message, state, "Could not read that file. Please send it again, or paste the list as a message.")
+        return
+    await _bulk_start(message, state, content.splitlines())
+
+@dp.message(UserState.bulk_selling_input, ~F.text)
+async def process_bulk_sell_other(message: Message, state: FSMContext):
+    delete_user_input(message)
+    await _bulk_error(message, state, "Please send the list as a text message or a .txt file.")
+
+async def _bulk_error(message: Message, state: FSMContext, error: str):
+    """Shows what is wrong on the Bulk Sell card - the user stays in the step and can send the list again."""
+    text, kb = await bulk_sell_prompt(message.from_user.id, f"{E_NO} <b>{_esc(error)}</b>")
+    await _sell_show(message.chat.id, state, text, kb)
+
+def _bulk_parse_line(line: str) -> dict:
+    """One 'gmail:password:2fa_key:app_password' line. The password itself may contain ':'."""
+    parts = [x.strip() for x in line.split(":")]
+    shown = (parts[0] or "?")[:40]              # never more than the first field: the rest is secret
+    if len(parts) < 4:
+        return {"show": shown, "error": "Invalid format (expected gmail:password:2fa_key:app_password)"}
+    email, pw = normalize_gmail(parts[0]), ":".join(line.strip().split(":")[1:-2]).strip()
+    if not re.fullmatch(r"[a-z0-9]{6,30}@gmail\.com", email):
+        return {"show": shown, "error": "Not a valid Gmail address"}
+    if not pw:
+        return {"show": email, "error": "Missing password"}
+    tw = extract_secret(parts[-2]) if parts[-2] else None
+    if not tw or not generate_local_totp(tw):
+        return {"show": email, "error": "Invalid 2FA secret key (must be exactly 32 characters)"}
+    ap = re.sub(r"\s+", "", parts[-1])
+    if not re.fullmatch(r"[A-Za-z0-9]{16}", ap):
+        return {"show": email, "error": "App password must be exactly 16 characters"}
+    return {"show": email, "error": None, "email": email, "password": pw, "twofa": tw, "app_pw": ap}
+
+# ---- a running batch lives in the database: a restart / update of the bot continues it ----
+async def _bulk_db(sql: str, *args, fetch: bool = False):
+    async with db_pool.acquire() as conn:
+        return await (conn.fetch if fetch else conn.execute)(sql, *args)
+
+async def _bulk_save(job: dict):
     try:
-        await bot.download(doc.file_id, destination=buf)
-        content = buf.getvalue().decode("utf-8-sig", errors="replace")
+        await _bulk_db(
+            "INSERT INTO bulk_jobs (user_id, chat_id, card_id, username, tag, running, body) VALUES ($1,$2,$3,$4,$5,$6,$7) "
+            "ON CONFLICT (user_id) DO UPDATE SET chat_id=EXCLUDED.chat_id, card_id=EXCLUDED.card_id, username=EXCLUDED.username, "
+            "tag=EXCLUDED.tag, running=EXCLUDED.running, body=EXCLUDED.body, updated_at=now()",
+            job["user_id"], job["chat_id"], job["card_id"], job["username"], job["tag"], job["running"],
+            json.dumps({k: job[k] for k in ("left", "ok", "failed", "retry", "total")}))
     except Exception as e:
-        print(f"Bulk sell file download error: {e}")
-        await message.answer(f"{E_NO} Could not read that file. Please try again or paste the list as a message.", parse_mode=ParseMode.HTML)
-        return
-    raw_lines = [ln.strip() for ln in content.splitlines() if ln.strip()]
-    await _process_bulk_lines(message, state, raw_lines)
+        print(f"[bulk] save error: {type(e).__name__}")
 
-async def _process_bulk_lines(message: Message, state: FSMContext, raw_lines: list):
-    user_id = message.from_user.id
+def _bulk_job_from_row(r) -> dict:
+    return {"user_id": r["user_id"], "chat_id": r["chat_id"], "card_id": r["card_id"], "username": r["username"],
+            "tag": r["tag"], "running": r["running"], **json.loads(r["body"])}
+
+async def bulk_jobs_resume():
+    """Start-up: continues every batch that was interrupted by a restart."""
+    try:
+        await _bulk_db("CREATE TABLE IF NOT EXISTS bulk_jobs (user_id BIGINT PRIMARY KEY, chat_id BIGINT, card_id BIGINT, "
+                       "username TEXT, tag TEXT, running BOOLEAN, body TEXT, updated_at TIMESTAMPTZ DEFAULT now())")
+        await _bulk_db("DELETE FROM bulk_jobs WHERE updated_at < now() - interval '48 hours'")
+        rows = await _bulk_db("SELECT * FROM bulk_jobs WHERE running", fetch=True)
+        for r in rows:
+            ACTIVE_SUBMISSIONS.add(r["user_id"])
+    except Exception as e:
+        print(f"[bulk] resume error: {type(e).__name__}: {e}")
+        return
+    if rows:
+        print(f"[bulk] continuing {len(rows)} batch(es)")
+        async def _go():
+            await asyncio.sleep(5)              # partner bots are started first
+            for r in rows:
+                asyncio.create_task(_bulk_run(_bulk_job_from_row(r)))
+        asyncio.create_task(_go())
+
+async def _bulk_start(message: Message, state: FSMContext, raw_lines: list):
+    user_id, chat_id = message.from_user.id, message.chat.id
+    if await state.get_state() != UserState.bulk_selling_input.state:
+        return                                  # the user left the step while the list was arriving
     if not SELL_GMAIL_STATUS:
-        await message.answer("⚠️ Selling Gmail is currently disabled by Admin!", reply_markup=get_main_menu_keyboard())
-        await state.clear()
+        await _sell_closed(chat_id, state)
         return
-
     if user_id in ACTIVE_SUBMISSIONS:
-        await message.answer("⚠️ You already have a submission in progress. Please wait for it to finish.")
+        await _bulk_error(message, state, "Your previous submission is still running. Please wait for it to finish.")
         return
-
-    if not raw_lines:
-        await message.answer(
-            f"{E_NO} Send at least one line in the format <code>gmail:password:2fa_key:app_password</code>",
-            parse_mode=ParseMode.HTML
-        )
+    lines = list(dict.fromkeys(ln.strip() for ln in raw_lines if ln.strip()))       # exact repeats are sent once
+    if not lines:
+        await _bulk_error(message, state, "Send at least one line in the format shown below.")
         return
-
-    if not BULK_UNLIMITED and len(raw_lines) > BULK_SELL_MAX_ITEMS:
-        await message.answer(
-            f"{E_NO} <b>Too many accounts!</b> You sent <b>{len(raw_lines)}</b>, the max per batch is <b>{BULK_SELL_MAX_ITEMS}</b>.\n\n"
-            f"Please split your list into smaller batches and send again.",
-            parse_mode=ParseMode.HTML
-        )
+    if not BULK_UNLIMITED and len(lines) > BULK_SELL_MAX_ITEMS:
+        await _bulk_error(message, state, f"Too many accounts! You sent {len(lines)}, the max per batch is {BULK_SELL_MAX_ITEMS}. Send a smaller list.")
         return
-
-    await cleanup_last_menu(message, state)
-    await state.clear()
-
-    # ---- Parse every line up front (format-only checks, no network calls yet) ----
-    items = []
-    for line in raw_lines:
-        parts = line.split(":")
-        if len(parts) != 4:
-            items.append({"raw": line, "error": "Invalid format (expected gmail:password:2fa_key:app_password)"})
-            continue
-
-        email_raw, pw, tw, ap = (p.strip() for p in parts)
-        email_raw = normalize_gmail(email_raw)   # adds @gmail.com if missing + removes dots from the login part
-        if not email_raw.endswith("@gmail.com"):
-            items.append({"raw": line, "error": "Not a Gmail address"})
-            continue
-        if not pw:
-            items.append({"raw": line, "error": "Missing password"})
-            continue
-        tw_clean = extract_secret(tw) if tw else None
-        if not tw_clean or not generate_local_totp(tw_clean):
-            items.append({"raw": line, "error": "Invalid 2FA secret key (must be exactly 32 characters)"})
-            continue
-        tw = tw_clean
-        ap_clean = ap.replace(" ", "")
-        if not re.fullmatch(r"[A-Za-z0-9]{16}", ap_clean):
-            items.append({"raw": line, "error": "App password must be exactly 16 characters"})
-            continue
-
-        items.append({
-            "raw": line, "error": None,
-            "email": email_raw, "password": pw, "twofa": tw, "app_pw": ap_clean
-        })
-
-    total = len(items)
-    bulk_tag = generate_bulk_tag()
-    tg_username = message.from_user.username
-    user_data = await get_user_data(user_id)
-    currency = user_data['currency'] if user_data else "USD"
-
     ACTIVE_SUBMISSIONS.add(user_id)
-    progress_msg = await message.answer(
-        f"{E_ROCKET} <b>Bulk Gmail Sell Started</b>\n"
+    try:
+        card = (await state.get_data()).get('flow_msg_id')
+        await state.clear()
+        job = {"user_id": user_id, "chat_id": chat_id, "card_id": card, "username": message.from_user.username,
+               "tag": generate_bulk_tag(), "running": True, "left": lines, "ok": 0, "failed": [], "retry": [], "total": len(lines)}
+        job["card_id"] = await _flow_edit(chat_id, card, _bulk_progress_text(job), None)
+        await _bulk_save(job)
+    except BaseException:
+        ACTIVE_SUBMISSIONS.discard(user_id)
+        raise
+    await _bulk_run(job)
+
+def _bulk_progress_text(job: dict) -> str:
+    done, total = job["total"] - len(job["left"]), job["total"]
+    return (
+        f"{E_ROCKET} <b>Bulk Gmail Sell In Progress</b>\n"
         '━━━━━━━━━━━━━━━━━━\n\n'
-        f"{render_bulk_progress_bar(0, total)} 0%\n"
-        f"{E_BOX} <b>Progress:</b> 0/{total}\n\n"
-        f"🏷 <b>Batch Tag:</b> <code>#{bulk_tag}</code>",
-        parse_mode=ParseMode.HTML
+        f"{render_bulk_progress_bar(done, total)} {int(100 * done / total) if total else 0}%\n"
+        f"{E_BOX} <b>Progress:</b> {done}/{total}\n\n"
+        f"{E_OK} <b>Success:</b> {job['ok']}    {E_NO} <b>Failed:</b> {len(job['failed']) + len(job['retry'])}\n\n"
+        f"🏷 <b>Batch Tag:</b> <code>#{job['tag']}</code>"
     )
 
-    success_count = 0
-    failed_results = []  # list of (email_or_raw, reason)
-    last_progress_edit = 0.0
+async def _bulk_check_one(job: dict, line: str):
+    """-> (result, shown_email, reason): 'ok' | 'failed' | 'retry' (no answer right now). Same checks as a single sell."""
+    it = _bulk_parse_line(line)
+    if it["error"]:
+        return "failed", it["show"], it["error"]
+    email, password, app_pw = it["email"], it["password"], it["app_pw"]
+    later = "Could not be checked right now"
+    if await is_sell_password_used(password):
+        return "failed", email, "Password already registered in system"
+    if await _gmail_already_known(email):
+        return "failed", email, "This Gmail already exists in the database"
+    good = await gmail_check_state(email)
+    if good is None:
+        return "retry", email, later
+    if not good:
+        return "failed", email, "This Gmail doesn't exist"
+    ok = await verify_app_password_state(email, app_pw)
+    if ok is None:
+        await asyncio.sleep(1)
+        ok = await verify_app_password_state(email, app_pw)
+    if ok is None:
+        return "retry", email, later
+    if not ok:
+        return "failed", email, "App Password verification failed"
+    if SELL_MAX_AGE_DAYS > 0:
+        age_state, age_days = await check_sell_gmail_age(email, app_pw)
+        if age_state == AGE_UNKNOWN:
+            return "retry", email, later
+        if age_state != AGE_OK:
+            return "failed", email, sell_age_fail_reason(age_state, age_days)
+    async with _BULK_FINALIZE_LOCK:             # one at a time: the same Gmail / password twice in a list is caught here
+        res = await finalize_sell_submission(job["user_id"], job["username"], email, password, it["twofa"], app_pw, bulk_tag=job["tag"])
+    if res == 'dup':
+        return "failed", email, "This Gmail already exists in the database"
+    if res == 'dup_pass':
+        return "failed", email, "Password already registered in system"
+    asyncio.create_task(notify_admin_new_hold(res['hold_id']))
+    return "ok", email, ""
 
-    try:
-        for idx, item in enumerate(items, start=1):
-            bar = render_bulk_progress_bar(idx - 1, total)
-            pct = int(100 * (idx - 1) / total) if total else 0
-            display_email = item.get("email") or item["raw"][:40]
-            status_line = f"{E_NO} Skipping invalid line..." if item["error"] else f"{E_TIME} Verifying {'Gmail, ' if VALIDATOR_ENABLED else ''}2FA &amp; App Password{' &amp; Gmail age' if SELL_MAX_AGE_DAYS > 0 else ''}..."
+async def _bulk_run(job: dict):
+    user_id, chat_id = job["user_id"], job["chat_id"]
+    ACTIVE_SUBMISSIONS.add(user_id)
+    todo = list(job["left"])
 
-            if idx == 1 or time.time() - last_progress_edit >= 1.5:
-                last_progress_edit = time.time()
-                try:
-                    await progress_msg.edit_text(
-                        f"{E_ROCKET} <b>Bulk Gmail Sell In Progress</b>\n"
-                        '━━━━━━━━━━━━━━━━━━\n\n'
-                        f"{bar} {pct}%\n"
-                        f"{E_BOX} <b>Processing:</b> {idx}/{total}\n"
-                        f"{E_MAIL} <b>Current Gmail:</b> <code>{_esc(display_email)}</code>\n"
-                        f"{status_line}\n\n"
-                        f"{E_OK} <b>Success:</b> {success_count}    {E_NO} <b>Failed:</b> {len(failed_results)}\n\n"
-                        f"🏷 <b>Batch Tag:</b> <code>#{bulk_tag}</code>",
-                        parse_mode=ParseMode.HTML
-                    )
-                except Exception:
-                    pass
-
-            if item["error"]:
-                failed_results.append((display_email, item["error"]))
-                continue
-
-            email = item["email"]
-            password = item["password"]
-            twofa = item["twofa"]
-            app_pw = item["app_pw"]
-
-            # ---- FULL security, identical to the single-sell flow - nothing bypassed ----
-            if await is_sell_password_used(password):
-                failed_results.append((email, "Password already registered in system"))
-                continue
-
-            dedupe_rx = gmail_dedupe_regex(email)
-            async with db_pool.acquire() as conn:
-                existing_sell = await conn.fetchval(f"SELECT id FROM pending_sells WHERE {SQL_NODOT_DETAILS} ~ $1 LIMIT 1", dedupe_rx)
-                existing_task = await conn.fetchval(f"SELECT id FROM tasks WHERE {SQL_NODOT_TITLE} ~ $1 OR {SQL_NODOT_DETAILS} ~ $1 LIMIT 1", dedupe_rx)
-            if existing_sell or existing_task:
-                failed_results.append((email, "This Gmail already exists in the database"))
-                continue
-
-            is_valid = await gmail_check_state(email)
-            if is_valid is None:
-                failed_results.append((email, "Could not be checked right now - send this one again"))
-                continue
-            if not is_valid:
-                failed_results.append((email, "Gmail account does not exist on Google"))
-                continue
-
-            ok = await verify_app_password_state(email, app_pw)
-            if ok is None:
-                failed_results.append((email, "Could not be checked right now - send this one again"))
-                continue
-            if not ok:
-                failed_results.append((email, "App Password verification failed"))
-                continue
-
-            if SELL_MAX_AGE_DAYS > 0:
-                age_state, age_days = await check_sell_gmail_age(email, app_pw)
-                if age_state != AGE_OK:
-                    failed_results.append((email, sell_age_fail_reason(age_state, age_days)))
-                    continue
-
-            res = await finalize_sell_submission(user_id, tg_username, email, password, twofa, app_pw, bulk_tag=bulk_tag)
-            if res == 'dup':
-                failed_results.append((email, "This Gmail already exists in the database"))
-                continue
-            if res == 'dup_pass':
-                failed_results.append((email, "Password already registered in system"))
-                continue
-
-            success_count += 1
-            asyncio.create_task(notify_admin_new_hold(res['hold_id']))
-
-        if success_count:
-            asyncio.create_task(alert_workers_new_sell())
-
-        final_bar = render_bulk_progress_bar(total, total)
-        amt_each = format_currency(GMAIL_SELL_RATE, currency)
-        total_amt = format_currency(GMAIL_SELL_RATE * success_count, currency)
-
-        summary_lines = [
-            f"{E_PARTY} <b>Bulk Gmail Sell Completed!</b>",
-            '━━━━━━━━━━━━━━━━━━',
-            '',
-            f"{final_bar} 100%",
-            f"{E_BOX} <b>Processed:</b> {total}/{total}",
-            f"{E_OK} <b>Success:</b> {success_count}    {E_NO} <b>Failed:</b> {len(failed_results)}",
-            '',
-            f"🏷 <b>Batch Tag:</b> <code>#{bulk_tag}</code>",
-        ]
-        if success_count:
-            summary_lines.append(f"💰 <b>On Hold:</b> {total_amt} ({amt_each} × {success_count})")
-        if failed_results:
-            summary_lines.append('')
-            summary_lines.append(f"{E_WARN} <b>Failed Item(s):</b>")
-            for em, reason in failed_results[:20]:
-                summary_lines.append(f"• <code>{_esc(em)}</code> — {_esc(reason)}")
-            if len(failed_results) > 20:
-                summary_lines.append(f"<i>...and {len(failed_results) - 20} more (full list sent as a file)</i>")
-
-        final_kb = InlineKeyboardMarkup(inline_keyboard=[[
-            InlineKeyboardButton(text="Main Menu", icon_custom_emoji_id="5416041192905265756", callback_data="menu_back", style="primary")
-        ]])
-        try:
-            await progress_msg.edit_text("\n".join(summary_lines), parse_mode=ParseMode.HTML, reply_markup=final_kb)
-        except Exception:
-            await message.answer("\n".join(summary_lines), parse_mode=ParseMode.HTML, reply_markup=get_main_menu_keyboard())
-
-        if len(failed_results) > 20:
+    async def worker():
+        while todo:
+            line = todo.pop(0)
             try:
-                report = "\n".join(f"{em} - {reason}" for em, reason in failed_results)
-                await message.answer_document(
-                    BufferedInputFile(report.encode("utf-8"), filename=f"failed_{bulk_tag}.txt"),
-                    caption=f"{E_WARN} All {len(failed_results)} failed item(s) - batch #{bulk_tag}",
-                    parse_mode=ParseMode.HTML
-                )
+                result, shown, reason = await _bulk_check_one(job, line)
             except Exception as e:
-                print(f"Bulk sell failed-list file error: {e}")
+                print(f"[bulk] item error: {type(e).__name__}: {e}")
+                result, shown, reason = "retry", line.split(":")[0][:40], "Could not be checked right now"
+            if result == "ok":
+                job["ok"] += 1
+            elif result == "retry":
+                job["retry"].append([line, shown])
+            else:
+                job["failed"].append([shown, reason])
+            job["left"].remove(line)
+            await _bulk_save(job)
+
+    async def ticker():
+        while True:
+            await asyncio.sleep(1.5)
+            try:                                # edit only: if the user deleted the card, no new one pops up
+                await bot.edit_message_text(text=_bulk_progress_text(job), chat_id=chat_id, message_id=job["card_id"], parse_mode=ParseMode.HTML)
+            except TelegramRetryAfter as e:
+                await asyncio.sleep(float(e.retry_after))
+            except Exception:
+                pass
+
+    tick = asyncio.create_task(ticker())
+    try:
+        await asyncio.gather(*(worker() for _ in range(min(BULK_PARALLEL, len(todo)))))
+        tick.cancel()
+        await asyncio.gather(tick, return_exceptions=True)
+        job["running"] = False
+        await _bulk_save(job)                   # keeps only the lines 'Try Again' needs
+        if job["ok"]:
+            asyncio.create_task(alert_workers_new_sell())
+        await _bulk_finish(job)
+        if not job["retry"]:
+            await _bulk_db("DELETE FROM bulk_jobs WHERE user_id=$1 AND NOT running", user_id)
+    except Exception as e:
+        print(f"[bulk] {type(e).__name__}: {e}")
+        traceback.print_exc()
     finally:
+        tick.cancel()
         ACTIVE_SUBMISSIONS.discard(user_id)
+
+async def _bulk_finish(job: dict):
+    user_id, chat_id = job["user_id"], job["chat_id"]
+    user_data = await get_user_data(user_id)
+    currency = user_data['currency'] if user_data else "USD"
+    failed = job["failed"] + [[shown, "Could not be checked right now - tap Try Again"] for _l, shown in job["retry"]]
+    lines = [
+        f"{E_PARTY} <b>Bulk Gmail Sell Completed!</b>" if job["ok"] else f"{E_WARN} <b>Bulk Gmail Sell Finished</b>",
+        '━━━━━━━━━━━━━━━━━━', '',
+        f"{E_BOX} <b>Processed:</b> {job['total']}/{job['total']}",
+        f"{E_OK} <b>Success:</b> {job['ok']}    {E_NO} <b>Failed:</b> {len(failed)}", '',
+        f"🏷 <b>Batch Tag:</b> <code>#{job['tag']}</code>",
+    ]
+    if job["ok"]:
+        lines.append(f"💰 <b>On Hold:</b> {format_currency(GMAIL_SELL_RATE * job['ok'], currency)} ({format_currency(GMAIL_SELL_RATE, currency)} × {job['ok']})")
+        lines += ['', f"{E_WARN} <b>Important:</b> Please make sure to <b>logout</b> of these accounts from your device!"]
+    if failed:
+        lines += ['', f"{E_WARN} <b>Failed Item(s):</b>"]
+        lines += [f"• <code>{_esc(em)}</code> — {_esc(reason)}" for em, reason in failed[:20]]
+        if len(failed) > 20:
+            lines.append(f"<i>...and {len(failed) - 20} more (full list sent as a file)</i>")
+    kb = InlineKeyboardBuilder()
+    if job["retry"]:
+        kb.button(**bk("🔄", f"Try Again ({len(job['retry'])})"), callback_data=f"bulk_retry:{job['tag']}", style="primary")
+    kb.button(text="Sell More", icon_custom_emoji_id="5472027899789843495", callback_data="sell_mode_bulk", style="success")
+    kb.button(text="Main Menu", icon_custom_emoji_id="5416041192905265756", callback_data="menu_back", style="primary")
+    kb.adjust(1)
+    await _flow_edit(chat_id, job["card_id"], "\n".join(lines), kb.as_markup())
+    await tut_clear_chat(chat_id)
+    if len(failed) > 20:
+        try:
+            report = "\n".join(f"{em} - {reason}" for em, reason in failed)
+            await bot.send_document(chat_id, BufferedInputFile(report.encode("utf-8"), filename=f"failed_{job['tag']}.txt"),
+                                    caption=f"{E_WARN} All {len(failed)} failed item(s) - batch #{job['tag']}", parse_mode=ParseMode.HTML)
+        except Exception as e:
+            print(f"Bulk sell failed-list file error: {e}")
+
+@dp.callback_query(F.data.startswith("bulk_retry:"))
+async def cb_bulk_retry(call: CallbackQuery, state: FSMContext):
+    """Checks the Gmails that got no answer once more - the user does not have to send them again."""
+    user_id = call.from_user.id
+    if not SELL_GMAIL_STATUS:
+        await call.answer("⚠️ Selling Gmail is currently disabled by Admin!", show_alert=True)
+        return
+    if user_id in ACTIVE_SUBMISSIONS:
+        await call.answer("⏳ Your previous submission is still running. Please wait for it to finish.", show_alert=True)
+        return
+    ACTIVE_SUBMISSIONS.add(user_id)
+    try:
+        rows = await _bulk_db("SELECT * FROM bulk_jobs WHERE user_id=$1 AND tag=$2 AND NOT running", user_id, call.data.split(":", 1)[1], fetch=True)
+        old = _bulk_job_from_row(rows[0]) if rows else None
+        if not old or not old["retry"]:
+            ACTIVE_SUBMISSIONS.discard(user_id)
+            await _flow_session_gone(call)
+            return
+        await call.answer()
+        left = [line for line, _shown in old["retry"]]
+        job = {**old, "chat_id": call.message.chat.id, "running": True, "left": left, "ok": 0, "failed": [], "retry": [], "total": len(left)}
+        job["card_id"] = await _flow_edit(job["chat_id"], call.message.message_id, _bulk_progress_text(job), None)
+        await _bulk_save(job)
+    except BaseException:
+        ACTIVE_SUBMISSIONS.discard(user_id)
+        raise
+    await _bulk_run(job)
 
 _SELL_RETRY_AT = {}      # {user_id: time} - when the last "send it again" screen was shown (older queued messages are dropped)
 _STEP_OK_AT = {}         # {user_id: time} - when the last QR / key was accepted (extra photos of the same album are dropped)
@@ -36330,6 +36414,7 @@ async def main():
     await pg_load_active()
     await dp.storage.load()                       # users in the middle of a Sell / Task submission continue where they were
     asyncio.create_task(dp.storage.worker())
+    await bulk_jobs_resume()                     # Bulk Sell batches interrupted by a restart continue
     HTTP_SESSION = aiohttp.ClientSession()
     asyncio.create_task(task_availability_worker())   # keeps the Get Task button green/red
     asyncio.create_task(fx_worker())              # live currency rates, refreshed every 24h
