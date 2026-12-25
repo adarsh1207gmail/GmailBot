@@ -2176,6 +2176,60 @@ async def refresh_hold_card_message(chat_id: int, message_id: int, hold_id: int)
         if "message is not modified" not in str(e):
             print(f"Error refreshing hold card: {e}")
 
+async def hold_pager_advance(chat_id: int, message_id: int, handled_id: int) -> bool:
+    """After Send / Release / Reject on a one-card-at-a-time (pager) message: remove the handled item and show the NEXT
+    card in the same message. Returns True if this was a pager message; False for an ordinary single card (caller then
+    refreshes in place)."""
+    key = (chat_id, message_id)
+    if key in _LIVE_CODE_TAPS:
+        _LIVE_CODE_TAPS[key] += 1               # cancel any pending Live Code restore pointing at the old item
+    info = HOLD_PAGER_MSG.get(key)
+    if not info or info[0] not in HOLD_PAGERS:
+        return False
+    pid, idx = info
+    ids = HOLD_PAGERS[pid]["ids"]
+    if handled_id in ids:
+        pos = ids.index(handled_id)
+        ids.pop(pos)
+        if pos < idx:
+            idx -= 1
+    if not ids:
+        HOLD_PAGER_MSG.pop(key, None)
+        HOLD_PAGERS.pop(pid, None)
+        try:
+            await bot.edit_message_text(f"{E_OK} <b>All done</b> - no more items in this list.",
+                                        chat_id=chat_id, message_id=message_id, parse_mode=ParseMode.HTML)
+        except Exception:
+            pass
+        return True
+    idx = min(max(idx, 0), len(ids) - 1)
+    nxt = None
+    for j in list(range(idx, len(ids))) + list(range(idx - 1, -1, -1)):   # next existing item at/after idx, else before
+        h = await get_hold(ids[j])
+        if h:
+            nxt = (j, dict(h))
+            break
+    if nxt is None:
+        HOLD_PAGER_MSG.pop(key, None)
+        HOLD_PAGERS.pop(pid, None)
+        try:
+            await bot.edit_message_text(f"{E_OK} <b>All done</b> - no more items in this list.",
+                                        chat_id=chat_id, message_id=message_id, parse_mode=ParseMode.HTML)
+        except Exception:
+            pass
+        return True
+    j, h = nxt
+    HOLD_PAGER_MSG[key] = (pid, j)
+    try:
+        await bot.edit_message_text(render_hold_card(h), chat_id=chat_id, message_id=message_id,
+                                    parse_mode=ParseMode.HTML,
+                                    reply_markup=get_hold_card_keyboard(h, pager=(pid, j, len(ids))))
+    except TelegramBadRequest as e:
+        if "message is not modified" not in str(e):
+            print(f"[hold pager advance] {e}")
+    return True
+
+
 async def notify_admin_new_hold(hold_id: int):
     await site_sync_enqueue(hold_id, "submit")      # Website Sync (only acts when its trigger is "On submission")
     h = await get_hold(hold_id)
@@ -11467,7 +11521,10 @@ async def cb_hold_pager(call: CallbackQuery):
         await call.answer("This request no longer exists.", show_alert=True)
         return
     await call.answer()
-    HOLD_PAGER_MSG[(call.message.chat.id, call.message.message_id)] = (pid, idx)
+    key = (call.message.chat.id, call.message.message_id)
+    if key in _LIVE_CODE_TAPS:
+        _LIVE_CODE_TAPS[key] += 1               # a pending Live Code restore for the old item must not fire on this one
+    HOLD_PAGER_MSG[key] = (pid, idx)
     h = dict(h)
     try:
         await call.message.edit_text(render_hold_card(h), parse_mode=ParseMode.HTML,
@@ -11771,7 +11828,8 @@ async def cb_hold_send(call: CallbackQuery):
         return
     await call.answer("📥 Sent to Holder")
     await site_sync_enqueue(hold_id, "approval")    # Website Sync (only acts when its trigger is "On approval")
-    await refresh_hold_card_message(call.message.chat.id, call.message.message_id, hold_id)
+    if not await hold_pager_advance(call.message.chat.id, call.message.message_id, hold_id):
+        await refresh_hold_card_message(call.message.chat.id, call.message.message_id, hold_id)
 
 @dp.callback_query(F.data.startswith("hold_sendall:"))
 async def cb_hold_send_all(call: CallbackQuery):
@@ -11900,7 +11958,8 @@ async def cb_hold_release(call: CallbackQuery):
         await call.answer("⚠️ This request is already processed!", show_alert=True)
         return
     await call.answer("🔓 Released!")
-    await refresh_hold_card_message(call.message.chat.id, call.message.message_id, hold_id)
+    if not await hold_pager_advance(call.message.chat.id, call.message.message_id, hold_id):
+        await refresh_hold_card_message(call.message.chat.id, call.message.message_id, hold_id)
     notify_hold_released(h)
 
 def notify_hold_released(h: dict):
@@ -12049,7 +12108,8 @@ async def process_hold_reject_reason(message: Message, state: FSMContext):
         return
 
     if admin_msg_id:
-        await refresh_hold_card_message(admin_chat_id, admin_msg_id, hold_id)
+        if not await hold_pager_advance(admin_chat_id, admin_msg_id, hold_id):
+            await refresh_hold_card_message(admin_chat_id, admin_msg_id, hold_id)
 
     uid = h['user_id']
     label = hold_kind_label(h['kind'])
