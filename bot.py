@@ -777,7 +777,9 @@ def _classify_rcpt_reply(code: int, msg) -> tuple:
         if ("does not exist" in low or "5.1.1" in low or "nosuchuser" in low or "no such user" in low
                 or "5.1.0" in low or "user unknown" in low):
             return GMAIL_UNREGISTERED, ""
-        return GMAIL_UNKNOWN, f"Google mail server gave an unclear refusal (SMTP {code})"
+        if any(x in low for x in ("5.7.", "policy", "block", "spam", "unsolicited", "reputation", "rate", "ptr", "authenticat", "try again")):
+            return GMAIL_UNKNOWN, f"Google refused the check itself, not this Gmail (SMTP {code})"
+        return GMAIL_DISABLED, ""           # Google refused this address for any other reason than 'exists'
     return GMAIL_UNKNOWN, f"Google mail server gave an unclear answer (SMTP {code})"
 
 def _smtp_probe_host(host: str, email: str) -> tuple:
@@ -1650,46 +1652,108 @@ async def decode_qr_bytes(image_bytes: bytes):
 # NEW: APP PASSWORD VERIFICATION (SMTP)
 # ============================================
 
-def check_gmail_credentials(email: str, app_password: str):
-    """True = works, False = Google refused it, None = no clear answer (connection problem / temporary error)."""
-    # Remove any spaces that Google displays in generated app passwords (e.g., "abcd efgh ijkl mnop")
-    cleaned_password = app_password.replace(" ", "")
+def clean_app_password(raw) -> str:
+    """'Abcd efgh ijkl mnop' -> 'abcdefghijklmnop' (spaces, hidden characters and dashes removed; Google's are lowercase)."""
+    return re.sub(r"[\s\-\u200b-\u200f\u2060\ufeff]+", "", str(raw or "")).lower()
 
-    # Fast path: implicit TLS on 465 (no EHLO / STARTTLS round trips), IPv4 only. Falls back to 587 + STARTTLS only
-    # when the connection itself fails - a wrong password is answered at once, never retried.
-    for attempt in ("ssl465", "starttls587"):
+def valid_app_password(pw: str) -> bool:
+    return bool(re.fullmatch(r"[a-z]{16}", pw or ""))
+
+def _smtp_auth_once(server, email: str, app_password: str) -> None:
+    """ONE login attempt. smtplib's own login() answers a refusal by trying a second method on the same connection; Google
+    then hangs up, and its real answer (535 wrong password) was lost behind 'SMTPServerDisconnected'."""
+    server.ehlo_or_helo_if_needed()
+    token = base64.b64encode(f"\0{email}\0{app_password}".encode("utf-8")).decode("ascii")
+    code, resp = server.docmd("AUTH", "PLAIN " + token)
+    if code not in (235, 503):
+        raise smtplib.SMTPAuthenticationError(code, resp)
+
+_LOGIN_ANSWER = {"at": 0.0}          # when Google last gave a clear yes / no to any login
+LOGIN_ANSWER_WINDOW = 3600
+
+def gmail_login_state(email: str, app_password: str):
+    """THE App Password check of the whole bot (submission, bulk, Holder, Auto Release, /file). Blocking.
+    -> (state, reason): True = works, False = invalid, None = no answer (network / temporary Google error).
+    Google hanging up during the login on every route means invalid too - except while it hangs up on EVERY account
+    (then the problem is the connection of this server, not the App Passwords)."""
+    pw = clean_app_password(app_password)
+    drops, reason = 0, ""
+    for route in ("ssl465", "starttls587"):
+        server, stage = None, "connect"
         try:
-            if attempt == "ssl465":
+            if route == "ssl465":
                 server = _SMTP4_SSL("smtp.gmail.com", 465, timeout=8)
             else:
                 server = _SMTP4("smtp.gmail.com", 587, timeout=8)
-            try:
-                if attempt != "ssl465":
-                    server.ehlo()
-                    server.starttls()
-                server.login(email, cleaned_password)      # login() sends EHLO itself when needed
-            finally:
+                server.ehlo()
+                server.starttls()
+            server.ehlo()
+            stage = "login"
+            _smtp_auth_once(server, email, pw)
+            _LOGIN_ANSWER["at"] = time.time()
+            return True, ""
+        except smtplib.SMTPAuthenticationError as e:
+            detail = e.smtp_error.decode("utf-8", "replace") if isinstance(e.smtp_error, bytes) else str(e.smtp_error)
+            detail = " ".join(detail.split())[:140]
+            if e.smtp_code in (530, 534, 535):
+                _LOGIN_ANSWER["at"] = time.time()
+                return False, f"Google rejected the login (SMTP {e.smtp_code}: {detail})"
+            return None, f"Google returned a temporary login error (SMTP {e.smtp_code}: {detail})"
+        except smtplib.SMTPServerDisconnected as e:
+            if stage == "login" and "timed out" not in str(e):
+                drops += 1
+            reason = f"{type(e).__name__}: {e}"
+        except Exception as e:
+            reason = "the connection to Gmail timed out" if isinstance(e, TimeoutError) else f"{type(e).__name__}: {e}"
+        finally:
+            if server is not None:
                 try:
                     server.close()
                 except Exception:
                     pass
-            print("Success: App password is valid.")
-            return True
-        except smtplib.SMTPAuthenticationError as e:
-            if getattr(e, "smtp_code", 535) in (530, 534, 535):
-                print("Failed: Authentication error. The email or app password is incorrect.")
-                return False
-            print(f"App password check: temporary answer {getattr(e, 'smtp_code', '?')}")
-            return None
-        except Exception as e:
-            print(f"App password check via {attempt}: {type(e).__name__}: {e}")
-            continue
-    return None
+    if not drops:
+        return None, reason or "no answer from Gmail"
+
+    # Google hung up during the login: ask once more over IMAP, which states the result in words
+    imap = None
+    try:
+        imap = _IMAP4_SSL4("imap.gmail.com", 993, timeout=8)
+        imap.login(email, pw)
+        _LOGIN_ANSWER["at"] = time.time()
+        return True, ""
+    except imaplib.IMAP4.abort:
+        drops += 1
+    except imaplib.IMAP4.error as e:
+        low = str(e).lower()
+        if "authenticationfailed" in low or "invalid credentials" in low or "application-specific" in low:
+            _LOGIN_ANSWER["at"] = time.time()
+            return False, "Google rejected the login (invalid credentials)"
+        reason = f"Google answered: {str(e)[:120]}"
+    except Exception as e:
+        reason = f"{type(e).__name__}: {e}"
+    finally:
+        if imap is not None:
+            try:
+                imap.shutdown()
+            except Exception:
+                pass
+    if drops >= 2:
+        if time.time() - _LOGIN_ANSWER["at"] < LOGIN_ANSWER_WINDOW:
+            return False, "Google closed the connection during the login"
+        return None, "Google is closing every login from this server right now"
+    return None, reason or "no answer from Gmail"
+
+def check_gmail_credentials(email: str, app_password: str):
+    """True = works, False = invalid, None = no clear answer."""
+    state, reason = gmail_login_state(email, app_password)
+    if state is not True:
+        print(f"App password check: {'invalid' if state is False else 'no answer'} - {reason}")
+    return state
 
 async def verify_app_password_state(email: str, app_password: str):
     """True / False / None (could not be checked right now)."""
     try:
-        return await run_net_check(check_gmail_credentials, email, app_password, timeout=25.0)
+        return await run_net_check(check_gmail_credentials, email, app_password, timeout=35.0)
     except Exception as e:
         print(f"App password verification error: {type(e).__name__}: {e}")
         return None
@@ -9771,9 +9835,9 @@ def _bulk_parse_line(line: str) -> dict:
     tw = extract_secret(parts[-2]) if parts[-2] else None
     if not tw or not generate_local_totp(tw):
         return {"show": email, "error": "Invalid 2FA secret key (must be exactly 32 characters)"}
-    ap = re.sub(r"\s+", "", parts[-1])
-    if not re.fullmatch(r"[A-Za-z0-9]{16}", ap):
-        return {"show": email, "error": "App password must be exactly 16 characters"}
+    ap = clean_app_password(parts[-1])
+    if not valid_app_password(ap):
+        return {"show": email, "error": "App password must be exactly 16 letters"}
     return {"show": email, "error": None, "email": email, "password": pw, "twofa": tw, "app_pw": ap}
 
 # ---- a running batch lives in the database: a restart / update of the bot continues it ----
@@ -12588,8 +12652,9 @@ async def _netnit_gmail_state(email: str, why: list = None):
                         st = str(res.get("status", "")).strip().lower()
                         if st in ("good", "valid", "deliverable", "live"):
                             return True
-                        if st in ("bad", "invalid", "undeliverable", "disabled", "not_found", "notfound"):
-                            return False
+                        if st not in ("", "unknown", "error", "timeout", "retry", "pending", "checking", "processing", "limit",
+                                      "rate_limit", "ratelimit", "busy", "failed"):
+                            return False            # any real answer other than 'exists'
                         _w(f"Third-party Gmail validator answered '{st or 'nothing'}'")     # unclear -> re-checked later
                         return None
                 _w("Third-party Gmail validator gave no result for this Gmail")
@@ -12634,38 +12699,11 @@ async def holder_gmail_exists_state(email: str, why: list = None):
     return await _netnit_gmail_state(email, why)
 
 def _app_password_state_sync(email: str, app_password: str, why: list = None):
-    """SMTP login with the stored App Password. True = works, False = Google rejected the credentials
-    (changed / revoked / account disabled), None = could not tell (network, temporary Google error);
-    the reason for a None answer is appended to `why` when a list is given."""
-    def _w(msg: str):
-        if why is not None:
-            why.append(msg)
-    cleaned = (app_password or "").replace(" ", "")
-    try:
-        with smtplib.SMTP("smtp.gmail.com", 587, timeout=10) as server:
-            server.ehlo()
-            server.starttls()
-            server.ehlo()
-            server.login(email, cleaned)
-        return True
-    except smtplib.SMTPAuthenticationError as e:
-        code = getattr(e, "smtp_code", None)
-        if code in (530, 534, 535):
-            return False
-        print(f"Holder precheck (app password) temporary auth error: {e}")
-        detail = getattr(e, "smtp_error", b"")
-        if isinstance(detail, bytes):
-            detail = detail.decode("utf-8", errors="replace")
-        _w(f"Google returned a temporary login error (SMTP {code}) {str(detail)[:120]}".strip())
-        return None
-    except (socket.timeout, TimeoutError):
-        print("Holder precheck (app password) timed out")
-        _w("App Password check timed out (the connection to smtp.gmail.com is blocked or too slow)")
-        return None
-    except Exception as e:
-        print(f"Holder precheck (app password) could not complete: {e}")
-        _w(f"App Password check error: {type(e).__name__}: {e}")
-        return None
+    """The shared App Password check for the Holder; the reason of a None answer is appended to `why`."""
+    state, reason = gmail_login_state(email, app_password)
+    if state is None and why is not None:
+        why.append(reason)
+    return state
 
 async def holder_app_password_state(email: str, app_password: str, why: list = None):
     try:
@@ -12699,22 +12737,21 @@ async def holder_precheck_detailed(email: str, app_password: str):
     if gmail_state is False:
         # Gmail itself is gone / disabled -> the App Password does not matter any more
         return [AUTO_REJECT_REASON_UNAVAILABLE], False, why
-    if gmail_state is None:
-        unverified = True
-        why.append("Gmail could not be verified - " + (gmail_why[0] if gmail_why else "the validator gave no answer"))
 
     if app_password and str(app_password).strip():
         pw_why = []
         pw_state = await holder_app_password_state(email, str(app_password), pw_why)
         if pw_state is False:
-            if gmail_state is True:
-                errors.append(AUTO_REJECT_REASON_CREDENTIALS)
-            # Gmail existence unknown -> we cannot say whether it is "Unavailable" or "Credentials are changed":
-            # the item stays in the Holder and is re-checked later (already flagged as unverified above)
-        elif pw_state is None:
+            return [AUTO_REJECT_REASON_CREDENTIALS], False, []
+        if pw_state is True:
+            gmail_state = True              # a working login proves that the Gmail exists
+        else:
             unverified = True
             why.append("App Password could not be verified - " + (pw_why[0] if pw_why else "Google gave no answer"))
 
+    if gmail_state is None:
+        unverified = True
+        why.insert(0, "Gmail could not be verified - " + (gmail_why[0] if gmail_why else "the validator gave no answer"))
     return errors, unverified, why
 
 async def holder_precheck(email: str, app_password: str):
@@ -23481,29 +23518,9 @@ def build_simple_xlsx(rows: list, headers: tuple = ("Gmail", "App Password"), sh
     return buf.getvalue()
 
 def _file_login_check_sync(email: str, app_password: str):
-    """The SAME Gmail SMTP login the bot runs on submission (check_gmail_credentials), but it also returns WHY it
-    failed. Returns (ok, reason, definitive): definitive=True means Google itself rejected the login."""
-    cleaned = (app_password or "").replace(" ", "")
-    try:
-        with smtplib.SMTP("smtp.gmail.com", 587, timeout=10) as server:
-            server.ehlo()
-            server.starttls()
-            server.ehlo()
-            server.login(email, cleaned)
-        return True, "", False
-    except smtplib.SMTPAuthenticationError as e:
-        code = getattr(e, "smtp_code", None)
-        detail = getattr(e, "smtp_error", b"")
-        if isinstance(detail, bytes):
-            detail = detail.decode("utf-8", errors="replace")
-        detail = " ".join(str(detail).split())[:140]
-        return False, f"App Password check failed - Google rejected the login (SMTP {code}: {detail})", True
-    except smtplib.SMTPConnectError as e:
-        return False, f"App Password check failed - could not connect to Gmail's SMTP server ({e})", False
-    except (socket.timeout, TimeoutError):
-        return False, "App Password check failed - connection to smtp.gmail.com timed out", False
-    except Exception as e:
-        return False, f"App Password check failed - {type(e).__name__}: {e}", False
+    """The shared App Password check for /file. Returns (ok, reason, definitive)."""
+    state, reason = gmail_login_state(email, app_password)
+    return state is True, ("" if state else f"App Password check failed - {reason}"), state is False
 
 async def file_precheck(email: str, app_password: str):
     """/file verification = exactly what the bot does on submission: log in to Gmail with the App Password.
@@ -25902,7 +25919,7 @@ def _gm_send_sync(email: str, app_pw: str, to: list, subject: str, text: str, in
                 if attempt != "ssl465":
                     server.ehlo()
                     server.starttls()
-                server.login(email, app_pw)
+                _smtp_auth_once(server, email, app_pw)
                 server.send_message(msg)
             finally:
                 try:
@@ -30019,7 +30036,7 @@ async def process_twofa_input(message: Message, state: FSMContext):
             # App Password sent while the code is still on the screen (Done not tapped): take it, do not ask again
             data = await state.get_data()
             to_apppass = bool(message.text and data.get('twofa_secret') and data.get('flow')
-                              and re.fullmatch(r"[A-Za-z]{16}", re.sub(r"\s+", "", message.text)))
+                              and valid_app_password(clean_app_password(message.text)))
             if to_apppass:
                 await state.set_state(UserState.submitting_apppass)
             else:
@@ -30188,11 +30205,11 @@ async def process_app_password(message: Message, state: FSMContext):
         return
 
     flow_msg_id = data.get('flow_msg_id')
-    app_pw = re.sub(r"\s+", "", message.text or "")
+    app_pw = clean_app_password(message.text)
     email = normalize_gmail(data.get('email'))
 
-    if not re.fullmatch(r"[A-Za-z0-9]{16}", app_pw):
-        text, kb = build_apppass_prompt(flow, error="App password must be exactly 16 characters. Try again.")
+    if not valid_app_password(app_pw):
+        text, kb = build_apppass_prompt(flow, error="The App Password must be exactly 16 letters. Copy it from Google and send it again.")
         new_id = await _flow_edit(chat_id, flow_msg_id, text, kb)
         await state.update_data(flow_msg_id=new_id, last_menu_msg_id=new_id)
         return
