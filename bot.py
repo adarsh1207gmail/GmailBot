@@ -12806,6 +12806,8 @@ AUTO_REJECT_REASON_CREDENTIALS = "Credentials are changed"
 AUTO_REJECT_REASON_RECOVERY = "Recovery email is changed"
 AUTO_REJECT_REASON_AUTHENTICATOR = "2FA (Authenticator) is added"
 
+HOLDER_ADDRESS_RETRY_SECONDS = 2
+
 async def holder_precheck_detailed(email: str, app_password: str):
     """Re-validates a Holder item.
     Returns (errors, unverified, why):
@@ -12813,7 +12815,9 @@ async def holder_precheck_detailed(email: str, app_password: str):
                      Gmail does not exist / is disabled          -> "Unavailable"
                      Gmail exists but the App Password is invalid -> "Credentials are changed"
       unverified = True when a check could not be completed (the item is then NOT rejected / released yet),
-      why        = plain-text reasons for every check that could not be completed."""
+      why        = plain-text reasons for every check that could not be completed; for a rejection: what each check
+                   answered (shown to the admin only).
+    Order: the address first. "Credentials are changed" is only ever given when the address was confirmed to exist."""
     errors = []
     why = []
     unverified = False
@@ -12821,15 +12825,28 @@ async def holder_precheck_detailed(email: str, app_password: str):
 
     gmail_why = []
     gmail_state = await holder_gmail_exists_state(email, gmail_why)
+    if gmail_state is None:                 # no clear answer: ask once more before going on
+        await asyncio.sleep(HOLDER_ADDRESS_RETRY_SECONDS)
+        gmail_why = []
+        gmail_state = await holder_gmail_exists_state(email, gmail_why)
     if gmail_state is False:
         # Gmail itself is gone / disabled -> the App Password does not matter any more
-        return [AUTO_REJECT_REASON_UNAVAILABLE], False, why
+        return [AUTO_REJECT_REASON_UNAVAILABLE], False, ["Address: not available"]
 
     if app_password and str(app_password).strip():
         pw_why = []
         pw_state = await holder_app_password_state(email, str(app_password), pw_why)
         if pw_state is False:
-            return [AUTO_REJECT_REASON_CREDENTIALS], False, []
+            if gmail_state is True:
+                # a Gmail that was disabled a moment ago: the address is asked again before the password gets the blame
+                await asyncio.sleep(HOLDER_ADDRESS_RETRY_SECONDS)
+                if await holder_gmail_exists_state(email, []) is False:
+                    return [AUTO_REJECT_REASON_UNAVAILABLE], False, ["Address: not available"]
+                return [AUTO_REJECT_REASON_CREDENTIALS], False, ["Address: exists | App Password: refused by Google"]
+            # address unknown + login refused: it can be a disabled Gmail or a changed password -> never guess the reason
+            return [], True, ["App Password was refused, but the address could not be checked ("
+                              + (gmail_why[0] if gmail_why else "the validator gave no answer")
+                              + ") - kept until the address check answers"]
         if pw_state is True:
             gmail_state = True              # a working login proves that the Gmail exists
         else:
@@ -12922,7 +12939,8 @@ async def auto_release_sweep():
                         continue
                     if rh:
                         progressed += 1
-                        rejected.append((hid, rh['kind'], rh['ref_id'], rh.get('email') or '', reason))
+                        rejected.append((hid, rh['kind'], rh['ref_id'], rh.get('email') or '',
+                                         reason + (f" ({why[0]})" if why else "")))
                         _AUTO_RELEASE_WARNED.discard(hid)
                         try:
                             notify_hold_rejected(rh, reason)
@@ -13085,7 +13103,8 @@ async def cb_hold_checknow_go(call: CallbackQuery):
                         print(f"Holder check-now reject error (hold #{hid}): {e}")
                         rh = None
                     if rh:
-                        rejected.append((hid, rh['kind'], rh['ref_id'], rh.get('email') or '', reason))
+                        rejected.append((hid, rh['kind'], rh['ref_id'], rh.get('email') or '',
+                                         reason + (f" ({why[0]})" if why else "")))
                         _AUTO_RELEASE_WARNED.discard(hid)
                         try:
                             notify_hold_rejected(rh, reason)
