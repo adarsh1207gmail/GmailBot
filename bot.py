@@ -10721,6 +10721,15 @@ async def process_bot_off_message(message: Message, state: FSMContext):
         reply_markup=get_admin_menu_keyboard()
     )
 
+def holder_check_label() -> str:
+    mode = holder_check_mode()
+    if mode == "manual":
+        return "Manual validator"
+    if mode == "third":
+        return "Third-Party API" + ("" if EMAILABLE_API_KEY else " <i>(⚠️ no API key set - Holder Gmails wait unchecked)</i>")
+    return "<i>Off - set a Third-Party API key to check Holder Gmails</i>"
+
+
 def build_validator_menu_text() -> str:
     status_str = "<tg-emoji emoji-id=\"5416081784641168838\">🟢</tg-emoji> <b>Active</b>" if VALIDATOR_ENABLED else "<tg-emoji emoji-id=\"5411225014148014586\">🔴</tg-emoji> <b>Deactivated</b>"
     provider_name = get_provider_name()
@@ -10733,7 +10742,8 @@ def build_validator_menu_text() -> str:
         f"<tg-emoji emoji-id=\"5893161718179173515\">⚙️</tg-emoji> <b>Gmail Validator</b>\n━━━━━━━━━━━━━━━━━━\n"
         f"<tg-emoji emoji-id=\"5447410659077661506\">🌐</tg-emoji> <b>Current Provider:</b> <code>{provider_name}</code>\n"
         f"{key_line}"
-        f"<tg-emoji emoji-id=\"5237699328843200968\">📌</tg-emoji> <b>Validator Status:</b> {status_str}\n\n"
+        f"<tg-emoji emoji-id=\"5237699328843200968\">📌</tg-emoji> <b>Validator Status:</b> {status_str}\n"
+        f"{E_HOLDER} <b>Holder check:</b> {holder_check_label()}\n\n"
         f"━━━━━━━━━━━━━━━━━━\n<i>Checks that a Gmail exists before it is accepted.</i>"
     )
 
@@ -12150,7 +12160,13 @@ async def _netnit_gmail_state(email: str, why: list = None):
                 data = await resp.json()
                 for res in data.get("results", []):
                     if str(res.get("email", "")).strip().lower() == email:
-                        return str(res.get("status", "")).strip().lower() == "good"
+                        st = str(res.get("status", "")).strip().lower()
+                        if st in ("good", "valid", "deliverable", "live"):
+                            return True
+                        if st in ("bad", "invalid", "undeliverable", "disabled", "not_found", "notfound"):
+                            return False
+                        _w(f"Third-party Gmail validator answered '{st or 'nothing'}'")     # unclear -> re-checked later
+                        return None
                 _w("Third-party Gmail validator gave no result for this Gmail")
                 return None
         finally:
@@ -12161,16 +12177,32 @@ async def _netnit_gmail_state(email: str, why: list = None):
         _w(f"Third-party Gmail validator error: {type(e).__name__}: {e}")
         return None
 
+def holder_check_mode() -> str:
+    """Which check the Holder uses for its Gmails:
+    'manual' = the Manual validator is ON and selected; 'third' = the Manual validator is OFF (Validator status OFF, or the
+    Third Party provider is selected) and an API key is set; 'off' = no check (Validator OFF and no API key)."""
+    if VALIDATOR_ENABLED and VALIDATOR_PROVIDER == "manual":
+        return "manual"
+    if EMAILABLE_API_KEY:
+        return "third"
+    return "off" if not VALIDATOR_ENABLED else "third"
+
+
 async def holder_gmail_exists_state(email: str, why: list = None):
-    """Same validator the bot uses on submission (honours Validator ON/OFF and the provider), but three-valued:
-    True = valid, False = definitely not valid any more, None = could not verify right now
-    (the reason is appended to `why` when a list is given)."""
-    if not VALIDATOR_ENABLED:
+    """Gmail check for the Holder, three-valued: True = valid, False = definitely not valid any more,
+    None = could not verify right now (the reason is appended to `why` when a list is given).
+    When the Manual validator is OFF, Holder Gmails are checked through the Third-Party API instead of being skipped."""
+    mode = holder_check_mode()
+    if mode == "off":
         return True
     email = normalize_gmail(email)
     if not email:
         return False
-    if VALIDATOR_PROVIDER == "manual":
+    if mode == "third" and not EMAILABLE_API_KEY:
+        if why is not None:
+            why.append("No Third-Party API key is set (Validator → Change API Key)")
+        return None
+    if mode == "manual":
         try:
             return await asyncio.wait_for(asyncio.to_thread(_manual_smtp_state, email, why), timeout=20.0)
         except Exception as e:
