@@ -1,4 +1,5 @@
 import asyncio
+import threading
 from datetime import datetime, timedelta, timezone
 import os
 import urllib.parse
@@ -86,7 +87,99 @@ USD_TO_INR = 1.0
 LEGACY_UNITS_PER_USD = 96.30     # used ONCE by migrate_to_usd_storage() to convert old (rupee-unit) data
 
 main_bot = Bot(token=BOT_TOKEN)
-dp = Dispatcher(storage=MemoryStorage())
+
+class DurableStorage(MemoryStorage):
+    """Step sessions as fast as RAM, but the Sell / Task submission steps are also mirrored to the database, so a restart
+    or an update of the bot never loses a user in the middle of a submission. Writes happen in the background."""
+    KEEP = {"UserState:selling_username", "UserState:selling_password", "UserState:bulk_selling_input",
+            "UserState:submitting_recovery", "UserState:submitting_twofa", "UserState:submitting_apppass"}
+
+    def __init__(self):
+        super().__init__()
+        self._dirty = set()
+        self._saved = set()
+        self._ready = False
+        self._flush_lock = asyncio.Lock()
+
+    def _mark(self, key):
+        if self.storage[key].state in self.KEEP or key in self._saved:
+            self._dirty.add(key)
+
+    async def set_state(self, key, state=None):
+        await super().set_state(key, state)
+        self._mark(key)
+
+    async def set_data(self, key, data):
+        await super().set_data(key, data)
+        self._mark(key)
+
+    async def load(self):
+        async with db_pool.acquire() as conn:
+            await conn.execute("CREATE TABLE IF NOT EXISTS fsm_sessions (bot_id BIGINT, chat_id BIGINT, user_id BIGINT, "
+                               "state TEXT NOT NULL, data TEXT NOT NULL, updated_at TIMESTAMPTZ DEFAULT now(), "
+                               "PRIMARY KEY (bot_id, chat_id, user_id))")
+            await conn.execute("DELETE FROM fsm_sessions WHERE updated_at < now() - interval '48 hours'")
+            rows = await conn.fetch("SELECT * FROM fsm_sessions")
+        for r in rows:
+            key = StorageKey(bot_id=r["bot_id"], chat_id=r["chat_id"], user_id=r["user_id"])
+            if self.storage[key].state is not None:
+                continue
+            try:
+                self.storage[key].data = json.loads(r["data"])
+                self.storage[key].state = r["state"]
+                self._saved.add(key)
+            except Exception as e:
+                print(f"[sessions] could not restore one session: {type(e).__name__}")
+        self._ready = True
+        print(f"[sessions] restored {len(self._saved)} running submission(s)")
+
+    async def flush(self):
+        if not self._ready or not self._dirty:
+            return
+        async with self._flush_lock:
+            keys, self._dirty = self._dirty, set()
+            puts, dels = [], []
+            for k in keys:
+                rec = self.storage[k]
+                ident = (k.bot_id, k.chat_id, k.user_id)
+                if rec.state in self.KEEP:
+                    try:
+                        puts.append((*ident, rec.state, json.dumps(rec.data)))
+                        self._saved.add(k)
+                    except TypeError:
+                        continue            # something that cannot be stored: this session stays in RAM only
+                else:
+                    dels.append(ident)
+                    self._saved.discard(k)
+            try:
+                async with db_pool.acquire() as conn:
+                    async with conn.transaction():
+                        if puts:
+                            await conn.executemany(
+                                "INSERT INTO fsm_sessions (bot_id, chat_id, user_id, state, data) VALUES ($1,$2,$3,$4,$5) "
+                                "ON CONFLICT (bot_id, chat_id, user_id) DO UPDATE SET state=EXCLUDED.state, "
+                                "data=EXCLUDED.data, updated_at=now()", puts)
+                        if dels:
+                            await conn.executemany(
+                                "DELETE FROM fsm_sessions WHERE bot_id=$1 AND chat_id=$2 AND user_id=$3", dels)
+            except Exception as e:
+                print(f"[sessions] save error: {type(e).__name__}")
+                self._dirty |= keys             # tried again on the next round
+                self._saved |= keys
+
+    async def worker(self):
+        while True:
+            await asyncio.sleep(0.3)
+            try:
+                await self.flush()
+            except Exception as e:
+                print(f"[sessions] {type(e).__name__}: {e}")
+
+    async def close(self):
+        await self.flush()
+
+
+dp = Dispatcher(storage=DurableStorage())
 
 # ============================================================================
 # PARTNER BOTS - CORE ROUTING
@@ -330,7 +423,7 @@ TUT_BTN = {"create": "How To Create Account", "twofa": "How To Enable 2FA",
            "recovery": "How To Add Recovery Email", "sell": "How To Sell Gmail"}
 TUT_CAPTION = {
     "create": {"en": "How to create an account", "hi": "अकाउंट कैसे बनाएँ", "bn": "কীভাবে অ্যাকাউন্ট তৈরি করবেন"},
-    "twofa": {"en": "2FA task - step by step", "hi": "2FA टास्क - स्टेप बाय स्टेप", "bn": "2FA টাস্ক - ধাপে ধাপে"},
+    "twofa": {"en": "How to enable 2FA - step by step", "hi": "2FA कैसे चालू करें - स्टेप बाय स्टेप", "bn": "কীভাবে 2FA চালু করবেন - ধাপে ধাপে"},
     "recovery": {"en": "Recovery email task - step by step", "hi": "Recovery email टास्क - स्टेप बाय स्टेप",
                  "bn": "Recovery email টাস্ক - ধাপে ধাপে"},
     "sell": {"en": "How to sell a Gmail", "hi": "Gmail कैसे बेचें", "bn": "কীভাবে Gmail বিক্রি করবেন"},
@@ -1155,7 +1248,7 @@ NEW_EMOJI_IDS = {
     "lock":     pe_id("🔐"),   # 🔐  2FA / secure          (edit the id in PREMIUM_EMOJI above)
     "otp":      pe_id("🔢"),   # 🔢  OTP code
     "refresh":  pe_id("🔄"),   # 🔄  refresh code button
-    "qr":       pe_id("📲"),   # 📲  authenticator QR
+    "qr":       "5884290437459480896",   # 📲  authenticator QR
     "shield":   pe_id("🛡"),   # 🛡  app password
     "hold":     pe_id("🔒"),   # 🔒  hold balance
     "holder":   pe_id("📥"),   # 📥  holder / send to holder
@@ -1367,7 +1460,9 @@ def generate_local_totp(secret: str):
 
 # ---- QR decoding: many engines x many image variants, stops at the first usable result ----
 QR_MAX_SIDE = 3000            # bigger images are shrunk first (keeps decoding fast)
-QR_TIME_BUDGET = 9.0          # seconds one image may take in total
+QR_FAST_SIDE = 1400           # the first pass runs on this size (a few milliseconds)
+QR_TIME_BUDGET = 2.5          # seconds one image may take in total
+_QR_LOCAL = threading.local() # every decoder thread keeps its own ready-made detectors
 
 def _qr_is_useful(text: str) -> bool:
     """A decoded text we can use: an otpauth:// link with a valid secret, or a plain secret key."""
@@ -1380,6 +1475,8 @@ def _qr_load_rgb(image_bytes: bytes):
     from PIL import Image, ImageOps
     import numpy as np
     img = Image.open(io.BytesIO(image_bytes))
+    if img.format == "JPEG" and max(img.size) > QR_MAX_SIDE:
+        img.draft("RGB", (QR_MAX_SIDE // 2, QR_MAX_SIDE // 2))      # huge camera files are decoded at a reduced size
     try:
         img = ImageOps.exif_transpose(img)
     except Exception:
@@ -1398,8 +1495,11 @@ def _qr_load_rgb(image_bytes: bytes):
     return np.asarray(img)
 
 def _qr_engines():
-    """Every decoder that is installed. zxing-cpp is the most accurate, then pyzbar, then OpenCV (3 detectors)."""
-    engines = []
+    """(fast, slow) decoders, built once per thread. fast = zxing-cpp + pyzbar, slow = OpenCV."""
+    got = getattr(_QR_LOCAL, "engines", None)
+    if got is not None:
+        return got
+    fast, slow = [], []
     try:
         import zxingcpp
         fmt = getattr(zxingcpp.BarcodeFormat, "QRCode", None)
@@ -1409,118 +1509,91 @@ def _qr_engines():
                 res = zxingcpp.read_barcodes(g, formats=fmt) if fmt is not None else zxingcpp.read_barcodes(g)
             except TypeError:
                 res = zxingcpp.read_barcodes(g)
-            for r in res:
-                if getattr(r, "valid", True) and r.text:
-                    return r.text
-            return None
-        engines.append(_zx)
+            return [r.text for r in res if getattr(r, "valid", True) and r.text]
+        fast.append(_zx)
     except Exception:
         pass
     try:
         from pyzbar.pyzbar import decode as zbar_decode, ZBarSymbol
 
         def _zb(g):
-            res = zbar_decode(g, symbols=[ZBarSymbol.QRCODE])
-            return res[0].data.decode("utf-8", errors="ignore") if res else None
-        engines.append(_zb)
+            return [r.data.decode("utf-8", errors="ignore") for r in zbar_decode(g, symbols=[ZBarSymbol.QRCODE])]
+        fast.append(_zb)
     except Exception:
         pass
     try:
         import cv2
-        dets = []
         if hasattr(cv2, "wechat_qrcode_WeChatQRCode"):
             try:
                 wc = cv2.wechat_qrcode_WeChatQRCode()
-                dets.append(lambda g, wc=wc: next((t for t in (wc.detectAndDecode(g)[0] or []) if t), None))
+                slow.append(lambda g: list(wc.detectAndDecode(g)[0] or []))
             except Exception:
                 pass
         if hasattr(cv2, "QRCodeDetectorAruco"):
-            try:
-                ar = cv2.QRCodeDetectorAruco()
-                dets.append(lambda g, d=ar: d.detectAndDecode(g)[0] or None)
-            except Exception:
-                pass
+            ar = cv2.QRCodeDetectorAruco()
+            slow.append(lambda g: [ar.detectAndDecode(g)[0]])
         cl = cv2.QRCodeDetector()
-        dets.append(lambda g, d=cl: d.detectAndDecode(g)[0] or None)
-
-        def _cv(g):
-            for d in dets:
-                try:
-                    v = d(g)
-                except Exception:
-                    v = None
-                if v:
-                    return v
-            return None
-        engines.append(_cv)
+        slow.append(lambda g: [cl.detectAndDecode(g)[0]])
     except Exception:
         pass
-    return engines
+    _QR_LOCAL.engines = (fast, slow)
+    return _QR_LOCAL.engines
 
-def _qr_variants(gray, deep: bool = True):
-    """Yields progressively more aggressive versions of the image. Cheap ones come first."""
+def _qr_variants(gray):
+    """Yields (image, use_slow_engines): cheap versions first, heavier clean-ups after them."""
     import cv2
-    import numpy as np
     h, w = gray.shape[:2]
 
-    def pad(g, p=None):
-        p = p or max(24, int(max(g.shape[:2]) * 0.08))
-        return cv2.copyMakeBorder(g, p, p, p, p, cv2.BORDER_CONSTANT, value=255)
+    def fit(g, side):
+        k = side / float(max(g.shape[:2]))
+        return cv2.resize(g, None, fx=k, fy=k, interpolation=cv2.INTER_CUBIC if k > 1 else cv2.INTER_AREA)
 
-    def treatments(g):
-        yield g
-        yield pad(g)                                         # missing "quiet zone" around the QR
-        yield pad(255 - g)                                  # dark-mode: white QR on black
-        clahe = cv2.createCLAHE(clipLimit=3.0, tileGridSize=(8, 8)).apply(g)
-        yield pad(clahe)                                     # low contrast / uneven light
-        yield pad(cv2.threshold(g, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)[1])
-        bs = max(11, (min(g.shape[:2]) // 8) | 1)
-        yield pad(cv2.adaptiveThreshold(g, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY, bs, 5))
-        blur = cv2.GaussianBlur(g, (0, 0), 1.2)
-        yield pad(cv2.addWeighted(g, 1.8, blur, -0.8, 0))    # sharpen (blurry screenshots / photos)
-        yield pad(cv2.medianBlur(g, 3))                      # JPEG noise / screen moire
+    def pad(g):
+        b = max(24, int(max(g.shape[:2]) * 0.06))
+        return cv2.copyMakeBorder(g, b, b, b, b, cv2.BORDER_CONSTANT, value=255)
 
-    scales = [1.0, 0.5, 2.0, 0.75, 1.5, 3.0]
-    for s in scales:
-        if s == 1.0:
-            g = gray
-        else:
-            nw, nh = int(w * s), int(h * s)
-            if max(nw, nh) > QR_MAX_SIDE or min(nw, nh) < 80:
-                continue
-            g = cv2.resize(gray, (nw, nh), interpolation=cv2.INTER_CUBIC if s > 1 else cv2.INTER_AREA)
-        for t in treatments(g):
-            yield t
-    if not deep:
-        return
+    def sharpen(g, sigma, amount):
+        return cv2.addWeighted(g, 1 + amount, cv2.GaussianBlur(g, (0, 0), sigma), -amount, 0)
 
-    # QR found but not readable -> crop it, blow it up and retry (common for small QRs inside big screenshots)
+    small = fit(gray, QR_FAST_SIDE) if max(h, w) > QR_FAST_SIDE else gray
+    yield small, False
+    yield small, True
+    if small is not gray:
+        yield gray, False
+    yield pad(small), True                                   # missing quiet zone
+    yield pad(255 - small), False                            # white QR on black
+    yield pad(cv2.createCLAHE(clipLimit=3.0, tileGridSize=(8, 8)).apply(small)), False      # low contrast / uneven light
+    yield pad(sharpen(small, 1.5, 1.5)), False               # soft screenshots
+    yield pad(sharpen(small, 4.0, 3.0)), False               # blurry photos
+    bs = max(11, (min(small.shape[:2]) // 8) | 1)
+    yield pad(cv2.adaptiveThreshold(small, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY, bs, 5)), False
+    yield pad(fit(small, 700)), False                        # noise / screen moire disappears when it is shrunk
+    if max(small.shape[:2]) * 2 <= QR_MAX_SIDE:
+        yield fit(small, max(small.shape[:2]) * 2), False    # very small QR
+
+    # QR seen but not readable -> crop it, enlarge it and clean it up
     try:
-        det = cv2.QRCodeDetector()
-        ok, pts = det.detect(gray)
+        ok, pts = cv2.QRCodeDetector().detect(small)
         if ok and pts is not None:
             pts = pts.reshape(-1, 2)
-            x0, y0 = pts.min(axis=0)
-            x1, y1 = pts.max(axis=0)
-            mx, my = int((x1 - x0) * 0.25) + 8, int((y1 - y0) * 0.25) + 8
-            crop = gray[max(0, int(y0) - my):min(h, int(y1) + my), max(0, int(x0) - mx):min(w, int(x1) + mx)]
-            if crop.size:
-                for target in (400, 700, 1000):
-                    k = target / float(max(crop.shape[:2]))
-                    c = cv2.resize(crop, None, fx=k, fy=k, interpolation=cv2.INTER_CUBIC if k > 1 else cv2.INTER_AREA)
-                    for t in treatments(c):
-                        yield t
+            (x0, y0), (x1, y1) = pts.min(axis=0), pts.max(axis=0)
+            m = int(max(x1 - x0, y1 - y0) * 0.25) + 8
+            crop = small[max(0, int(y0) - m):int(y1) + m, max(0, int(x0) - m):int(x1) + m]
+            if min(crop.shape[:2]) > 30:
+                for side in (500, 900):
+                    c = fit(crop, side)
+                    yield pad(c), True
+                    yield pad(sharpen(c, 3.0, 2.0)), True
+                    yield pad(cv2.threshold(c, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)[1]), False
     except Exception:
         pass
 
     # last resort: overlapping tiles (small QR somewhere in a large screenshot)
-    if min(h, w) >= 500:
-        th, tw = int(h * 0.6), int(w * 0.6)
-        for y in (0, h - th, (h - th) // 2):
-            for x in (0, w - tw, (w - tw) // 2):
-                tile = gray[y:y + th, x:x + tw]
-                yield pad(tile)
-                yield pad(cv2.resize(tile, None, fx=2, fy=2, interpolation=cv2.INTER_CUBIC))
+    if min(h, w) >= 900:
+        th, tw = int(h * 0.55), int(w * 0.55)
+        for y in (0, h - th):
+            for x in (0, w - tw):
+                yield pad(gray[y:y + th, x:x + tw]), False
 
 def _decode_qr_sync(image_bytes: bytes):
     """Returns the QR text (an otpauth:// link or a plain key when possible) or None."""
@@ -1528,30 +1601,28 @@ def _decode_qr_sync(image_bytes: bytes):
         return None
     try:
         import cv2
-        rgb = _qr_load_rgb(image_bytes)
-        gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+        gray = cv2.cvtColor(_qr_load_rgb(image_bytes), cv2.COLOR_RGB2GRAY)
     except Exception as e:
         print(f"QR image load error: {e}")
         return None
-    engines = _qr_engines()
-    if not engines:
-        return None
+    fast, slow = _qr_engines()
     deadline = time.monotonic() + QR_TIME_BUDGET
     fallback = None
-    for cand in _qr_variants(gray):
-        if time.monotonic() > deadline:
-            break
-        for eng in engines:
+    for cand, use_slow in _qr_variants(gray):
+        for eng in (fast + slow if use_slow or not fast else fast):
+            if time.monotonic() > deadline:
+                return fallback
             try:
-                txt = eng(cand)
+                found = eng(cand)
             except Exception:
-                txt = None
-            if not txt:
-                continue
-            if _qr_is_useful(txt):
-                return txt
-            if fallback is None:
-                fallback = txt          # some other QR text - keep looking for the real one, use this only at the end
+                found = []
+            for txt in found:
+                if not txt:
+                    continue
+                if _qr_is_useful(txt):
+                    return txt
+                if fallback is None:
+                    fallback = txt          # some other QR text - keep looking for the real one, use this only at the end
     return fallback
 
 # Own small thread pool for QR decoding: the default executor is shared with everything else in the bot, so a few
@@ -1559,7 +1630,7 @@ def _decode_qr_sync(image_bytes: bytes):
 # the user always gets an answer.
 from concurrent.futures import ThreadPoolExecutor as _QRThreadPool
 QR_EXECUTOR = _QRThreadPool(max_workers=max(2, min(4, (os.cpu_count() or 2))), thread_name_prefix="qr-decode")
-QR_HARD_TIMEOUT = 25.0        # seconds (queue wait + decoding) before the user is told to resend
+QR_HARD_TIMEOUT = 12.0        # seconds (queue wait + decoding) before the user is told to resend
 
 async def decode_qr_bytes(image_bytes: bytes):
     loop = asyncio.get_running_loop()
@@ -1579,7 +1650,8 @@ async def decode_qr_bytes(image_bytes: bytes):
 # NEW: APP PASSWORD VERIFICATION (SMTP)
 # ============================================
 
-def check_gmail_credentials(email: str, app_password: str) -> bool:
+def check_gmail_credentials(email: str, app_password: str):
+    """True = works, False = Google refused it, None = no clear answer (connection problem / temporary error)."""
     # Remove any spaces that Google displays in generated app passwords (e.g., "abcd efgh ijkl mnop")
     cleaned_password = app_password.replace(" ", "")
 
@@ -1603,20 +1675,47 @@ def check_gmail_credentials(email: str, app_password: str) -> bool:
                     pass
             print("Success: App password is valid.")
             return True
-        except smtplib.SMTPAuthenticationError:
-            print("Failed: Authentication error. The email or app password is incorrect.")
-            return False
+        except smtplib.SMTPAuthenticationError as e:
+            if getattr(e, "smtp_code", 535) in (530, 534, 535):
+                print("Failed: Authentication error. The email or app password is incorrect.")
+                return False
+            print(f"App password check: temporary answer {getattr(e, 'smtp_code', '?')}")
+            return None
         except Exception as e:
             print(f"App password check via {attempt}: {type(e).__name__}: {e}")
             continue
-    return False
+    return None
 
-async def verify_app_password(email: str, app_password: str) -> bool:
+async def verify_app_password_state(email: str, app_password: str):
+    """True / False / None (could not be checked right now)."""
     try:
         return await run_net_check(check_gmail_credentials, email, app_password, timeout=25.0)
     except Exception as e:
-        print(f"App password verification error: {e}")
+        print(f"App password verification error: {type(e).__name__}: {e}")
+        return None
+
+async def verify_app_password(email: str, app_password: str) -> bool:
+    return (await verify_app_password_state(email, app_password)) is True
+
+async def gmail_check_state(email: str):
+    """The Gmail check of the Sell / Task steps: True = good, False = not a working Gmail, None = no answer right now."""
+    if not VALIDATOR_ENABLED:
+        return True
+    email = normalize_gmail(email)
+    local = email[:-10] if email.endswith("@gmail.com") else ""
+    if not re.fullmatch(r"[a-z0-9]{6,30}", local):
         return False
+    for attempt in range(2):
+        if VALIDATOR_PROVIDER == "manual":
+            st = await manual_gmail_state(email)
+            res = True if st == GMAIL_LIVE else (None if st == GMAIL_UNKNOWN else False)
+        else:
+            res = await _netnit_gmail_state(email)
+        if res is not None:
+            return res
+        if attempt == 0:
+            await asyncio.sleep(1)
+    return None
 
 # ============================================
 # SELL GMAIL - MAXIMUM ACCOUNT AGE (Change Values > Sell Gmail Age)
@@ -1761,14 +1860,17 @@ def password_already_registered_text() -> str:
         '━━━━━━━━━━━━━━━━━━\n\n'
         f'{E_WARN} This password already registered in system, change the password and give another.\n\n'
         f'{E_KEY} Every Gmail you sell must use a <b>unique</b> password \u2014 '
-        f'duplicates are never allowed.\n\n'
-        f'✍️ <b>Send a different Password:</b>'
+        f'duplicates are never allowed.'
     )
 
 def flow_cancel_button(flow: str) -> InlineKeyboardButton:
     if flow == 'task':
         return InlineKeyboardButton(text="Cancel Task", icon_custom_emoji_id="5210952531676504517", callback_data="user_cancel_task", style="danger")
-    return InlineKeyboardButton(text="Cancel", icon_custom_emoji_id=ICON_CANCEL, callback_data="menu_back", style="danger")
+    return InlineKeyboardButton(text="Cancel", icon_custom_emoji_id=ICON_CANCEL, callback_data="sell_cancel", style="danger")
+
+def sell_total_steps() -> int:
+    """Sell: Gmail + Password, and the other steps only when they are asked."""
+    return flow_total_steps() if sell_twofa_required() else 2
 
 def flow_total_steps() -> int:
     """5 steps normally (Gmail, Password, Recovery Email, 2FA, App Password); 4 when the Recovery Email step is OFF."""
@@ -1782,16 +1884,13 @@ def build_twofa_prompt(flow: str, error: str = None, email: str = None, task_id=
         confirmed_line = f'{E_OK} <b>Username &amp; Password Confirmed!</b>\n'
         step_no = 3
     if flow == 'task':
-        # TASK: the secret key (text) is NOT accepted - only the Authenticator QR screenshot, and the Gmail written
-        # inside that QR must be the Gmail of this task.
-        email_line = (f'📧 The QR must belong to <code>{_esc(normalize_gmail(email))}</code>\n\n' if email
-                      else '📧 The QR must belong to the <b>same Gmail</b> as this task\n\n')
+        # TASK: the secret key (text) is NOT accepted - only the Authenticator QR screenshot (the Gmail inside the QR is
+        # compared silently, the prompt never mentions it).
         text = (
             confirmed_line +
             f'{E_LOCK} <b>Step {step_no}/{flow_total_steps()}: Complete 2FA</b>\n'
             '━━━━━━━━━━━━━━━━━━\n\n'
             f'{E_QR} Send your <b>Authenticator QR</b> screenshot\n\n'
-            f'{email_line}'
             '✍️ <b>Send the QR screenshot:</b>'
         )
     else:
@@ -1810,7 +1909,7 @@ def build_twofa_prompt(flow: str, error: str = None, email: str = None, task_id=
         [InlineKeyboardButton(text="Couldn't Verify", icon_custom_emoji_id="5420323339723881652", callback_data="twofa_couldnt_verify", style="danger")],
         [flow_cancel_button(flow)]
     ]
-    _tb = tut_button("twofa", task_id) if flow == 'task' else None
+    _tb = tut_button("twofa", task_id if flow == 'task' else 0)
     if _tb:
         _rows.insert(1, [_tb])
     kb = InlineKeyboardMarkup(inline_keyboard=_rows)
@@ -1929,10 +2028,35 @@ async def _flow_edit(chat_id: int, message_id, text: str, kb) -> int:
         except TelegramBadRequest as e:
             if "message is not modified" in str(e):
                 return message_id
+        except TelegramRetryAfter as e:
+            await asyncio.sleep(min(float(e.retry_after), 10) + 0.2)
+            try:
+                await bot.edit_message_text(text=text, chat_id=chat_id, message_id=message_id, parse_mode=ParseMode.HTML, reply_markup=kb)
+                return message_id
+            except Exception:
+                pass
         except Exception:
             pass
     sent = await bot.send_message(chat_id, text, parse_mode=ParseMode.HTML, reply_markup=kb)
     return sent.message_id
+
+async def _delete_quiet(message: Message):
+    for attempt in range(2):
+        try:
+            await message.delete()
+            return
+        except TelegramBadRequest:
+            return
+        except Exception:
+            await asyncio.sleep(1)
+
+_BG_DELETES = set()
+
+def delete_user_input(message: Message) -> None:
+    """Removes what the user just sent (Gmail, password, 2FA, App Password) at once, without making him wait for it."""
+    t = asyncio.create_task(_delete_quiet(message))
+    _BG_DELETES.add(t)
+    t.add_done_callback(_BG_DELETES.discard)
 
 MYTASKS_HEADER_MSG = {}     # chat_id -> message id of the last "Your active tasks" header (replaced on the next /mytasks)
 
@@ -9414,33 +9538,116 @@ async def cb_sell_gmail(call: CallbackQuery, state: FSMContext):
             await call.message.answer(txt, parse_mode=ParseMode.HTML, reply_markup=sell_markup)
     await state.update_data(last_menu_msg_id=call.message.message_id)
 
+async def sell_username_prompt(user_id: int, error: str = None, retry: bool = False):
+    """Step 1 of a single sell."""
+    user_data = await get_user_data(user_id)
+    rate_str = format_currency(GMAIL_SELL_RATE, user_data['currency'] if user_data else "USD")
+    txt = (
+        (f'{error}\n\n' if error else '')
+        + f'<tg-emoji emoji-id="5350387571199319521">🏷</tg-emoji> <b>Sell Price {rate_str}/Gmail</b>\n\n'
+        + sell_age_requirement_line() + ('\n' if SELL_MAX_AGE_DAYS > 0 else '')
+        + f'🤑 <b>Step 1/{sell_total_steps()}:</b> Please send the Gmail <b>Username</b> (e.g., <code>example@gmail.com</code>):'
+    )
+    kb = InlineKeyboardBuilder()
+    if retry:
+        kb.button(**bk("🔄", "Try Again"), callback_data="sell_recheck", style="primary")
+    sell_tutorial_button(kb)
+    kb.button(text="Back", icon_custom_emoji_id=ICON_BACK, callback_data="menu_sell_gmail")
+    kb.adjust(1)
+    return txt, kb.as_markup()
+
+def sell_password_prompt(email: str, error: str = None):
+    """Step 2 of a single sell."""
+    txt = (
+        (f'{error}\n\n' if error else f'{E_OK} <b>Gmail Confirmed!</b>\n')
+        + f'{E_KEY} <b>Step 2/{sell_total_steps()}: Enter Password</b>\n'
+        '━━━━━━━━━━━━━━━━━━\n\n'
+        f'{E_MAIL} <b>Gmail:</b> <code>{_esc(email)}</code>\n\n'
+        '✍️ <b>Send the Password of this Gmail:</b>'
+    )
+    return txt, InlineKeyboardMarkup(inline_keyboard=[[flow_cancel_button('sell')]])
+
+async def sell_current_screen(user_id: int, state: FSMContext):
+    """(text, keyboard) of the step the user is in right now, None when no sell is running."""
+    cur = await state.get_state()
+    data = await state.get_data()
+    if cur == UserState.selling_username.state:
+        return await sell_username_prompt(user_id)
+    if cur == UserState.selling_password.state and data.get('sell_username'):
+        return sell_password_prompt(data['sell_username'])
+    if data.get('flow') != 'sell':
+        return None
+    if cur == UserState.submitting_recovery.state:
+        return build_recovery_prompt('sell')
+    if cur == UserState.submitting_twofa.state:
+        if data.get('twofa_secret'):
+            return build_otp_message(data['twofa_secret'], 'sell')
+        return build_twofa_prompt('sell')
+    if cur == UserState.submitting_apppass.state:
+        return build_apppass_prompt('sell')
+    return None
+
 @dp.callback_query(F.data == "sell_mode_single")
 async def cb_sell_mode_single(call: CallbackQuery, state: FSMContext):
     if not SELL_GMAIL_STATUS:
         await call.answer("⚠️ Selling Gmail is currently disabled by Admin!", show_alert=True)
         return
-
     await call.answer()
+    await park_task_flow(call.from_user.id, call.message.chat.id, state)      # a running task goes back to its card
     await state.clear()
     await state.set_state(UserState.selling_username)
-    user_data = await get_user_data(call.from_user.id)
-    rate_str = format_currency(GMAIL_SELL_RATE, user_data['currency'])
+    mid = call.message.message_id
+    await state.update_data(flow_msg_id=mid, last_menu_msg_id=mid)
+    txt, kb = await sell_username_prompt(call.from_user.id)
+    new_id = await _flow_edit(call.message.chat.id, mid, txt, kb)
+    if new_id != mid:
+        await state.update_data(flow_msg_id=new_id, last_menu_msg_id=new_id)
+
+@dp.callback_query(F.data == "sell_cancel")
+async def cb_sell_cancel(call: CallbackQuery, state: FSMContext):
+    """Step 1 of a cancel: asks first (same as a task) - nothing is lost yet."""
+    await call.answer()
+    if await sell_current_screen(call.from_user.id, state) is None:
+        await cb_menu_back(call, state)
+        return
+    data = await state.get_data()
+    email = data.get('email') or data.get('sell_username') or ''
     txt = (
-        f'<tg-emoji emoji-id=\"5350387571199319521\">🏷</tg-emoji>️ <b>Sell Price {rate_str}/Gmail</b>\n\n'
-        + sell_age_requirement_line() + ('\n' if SELL_MAX_AGE_DAYS > 0 else '')
-        + f'🤑 <b>Step 1/{flow_total_steps()}:</b> Please send the Gmail <b>Username</b> (e.g., <code>example@gmail.com</code>):'
+        f'{E_WARN} <b>Are you sure you want to cancel?</b>\n'
+        '━━━━━━━━━━━━━━━━━━\n\n'
+        + (f'{E_MAIL} <b>Gmail:</b> <code>{_esc(email)}</code>\n\n' if email else '')
+        + '<blockquote>This Gmail will <b>not</b> be submitted.</blockquote>\n\n'
+        '<i>Tap <b>Back</b> to keep working on it.</i>'
     )
-    sell_kb = InlineKeyboardBuilder()
-    sell_tutorial_button(sell_kb)
-    sell_kb.button(text="Back", icon_custom_emoji_id="5875082500023258804", callback_data="menu_sell_gmail")
-    sell_kb.adjust(1)
-    sell_markup = sell_kb.as_markup()
-    try:
-        await call.message.edit_text(txt, parse_mode=ParseMode.HTML, reply_markup=sell_markup)
-    except TelegramBadRequest as e:
-        if "message is not modified" not in str(e):
-            await call.message.answer(txt, parse_mode=ParseMode.HTML, reply_markup=sell_markup)
-    await state.update_data(last_menu_msg_id=call.message.message_id)
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="Yes, cancel", icon_custom_emoji_id=ICON_NO, callback_data="sell_cancel_yes", style="danger")],
+        [InlineKeyboardButton(text="Back", icon_custom_emoji_id=ICON_BACK, callback_data="sell_cancel_back", style="primary")]])
+    await _flow_edit(call.message.chat.id, call.message.message_id, txt, kb)
+
+@dp.callback_query(F.data == "sell_cancel_yes")
+async def cb_sell_cancel_yes(call: CallbackQuery, state: FSMContext):
+    await tut_clear_chat(call.message.chat.id)
+    await cb_menu_back(call, state)
+
+@dp.callback_query(F.data == "sell_cancel_back")
+async def cb_sell_cancel_back(call: CallbackQuery, state: FSMContext):
+    screen = await sell_current_screen(call.from_user.id, state)
+    if screen is None:
+        await _flow_session_gone(call)
+        return
+    await call.answer()
+    await _flow_edit(call.message.chat.id, call.message.message_id, *screen)
+
+async def _flow_session_gone(call: CallbackQuery):
+    """A button of an old step message: that message becomes a clear 'start again' screen instead of a dead card."""
+    await call.answer()
+    rows = []
+    if SELL_GMAIL_STATUS:
+        rows.append([InlineKeyboardButton(text="Sell Gmail", icon_custom_emoji_id="5377548235709619284", callback_data="menu_sell_gmail", style="success")])
+    rows.append([InlineKeyboardButton(text="Main Menu", icon_custom_emoji_id="5416041192905265756", callback_data="menu_back", style="primary")])
+    await _flow_edit(call.message.chat.id, call.message.message_id,
+                     f"{E_WARN} <b>This submission is closed.</b>\n\nStart again below, or send /mytasks to open your running tasks.",
+                     InlineKeyboardMarkup(inline_keyboard=rows))
 
 @dp.callback_query(F.data == "sell_mode_bulk")
 async def cb_sell_mode_bulk(call: CallbackQuery, state: FSMContext):
@@ -9639,12 +9846,18 @@ async def _process_bulk_lines(message: Message, state: FSMContext, raw_lines: li
                 failed_results.append((email, "This Gmail already exists in the database"))
                 continue
 
-            is_valid = await is_gmail_registered(email)
+            is_valid = await gmail_check_state(email)
+            if is_valid is None:
+                failed_results.append((email, "Could not be checked right now - send this one again"))
+                continue
             if not is_valid:
                 failed_results.append((email, "Gmail account does not exist on Google"))
                 continue
 
-            ok = await verify_app_password(email, app_pw)
+            ok = await verify_app_password_state(email, app_pw)
+            if ok is None:
+                failed_results.append((email, "Could not be checked right now - send this one again"))
+                continue
             if not ok:
                 failed_results.append((email, "App Password verification failed"))
                 continue
@@ -9714,144 +9927,191 @@ async def _process_bulk_lines(message: Message, state: FSMContext, raw_lines: li
     finally:
         ACTIVE_SUBMISSIONS.discard(user_id)
 
-@dp.message(UserState.selling_username, F.text, ~F.text.startswith("/"), ~F.text.in_(MENU_BUTTONS))
-async def process_sell_username(message: Message, state: FSMContext):
-    if not SELL_GMAIL_STATUS:
-        await message.answer("⚠️ Selling Gmail is currently disabled by Admin!", reply_markup=get_main_menu_keyboard())
-        await state.clear()
-        return
+_SELL_RETRY_AT = {}      # {user_id: time} - when the last "send it again" screen was shown (older queued messages are dropped)
+_STEP_OK_AT = {}         # {user_id: time} - when the last QR / key was accepted (extra photos of the same album are dropped)
 
-    username_input = message.text.strip()
-    # gmail.123@gmail.com / gmail123@gmail.com / gmail123 -> always gmail123@gmail.com
-    username = normalize_gmail(username_input)
-
-    dedupe_rx = gmail_dedupe_regex(username)
-
-    async with db_pool.acquire() as conn:
-        existing_sell = await conn.fetchval(
-            f"SELECT id FROM pending_sells WHERE {SQL_NODOT_DETAILS} ~ $1 LIMIT 1",
-            dedupe_rx
-        )
-        existing_task = await conn.fetchval(
-            f"SELECT id FROM tasks WHERE {SQL_NODOT_TITLE} ~ $1 OR {SQL_NODOT_DETAILS} ~ $1 LIMIT 1",
-            dedupe_rx
-        )
-
-    if existing_sell or existing_task:
-        await message.answer(
-            "<tg-emoji emoji-id=\"5210952531676504517\">❌</tg-emoji> <b>This email is already in the database. You cannot sell the same email twice.</b>",
-            parse_mode=ParseMode.HTML,
-            reply_markup=get_main_menu_keyboard()
-        )
-        await state.clear()
-        return
-
-    # Validator OFF -> nothing is checked, so no "Checking..." message is shown either
-    checking_msg = await message.answer(f"{E_CHECK} <b>Checking...</b>", parse_mode=ParseMode.HTML) if VALIDATOR_ENABLED else None
-    is_valid = await is_gmail_registered(username)
-    if not is_valid:
-        # Remove the old Step-1 prompt (with its Tutorial Video / Back buttons) now that this
-        # attempt is done, same as the valid-path below - otherwise it stays stuck on screen.
-        await cleanup_last_menu(message, state)
-        fail_text = f"{E_WARN} <b>This Gmail doesn't exist.</b>\nGive A Valid Gmail Again!"
+@dp.message(StateFilter(UserState.selling_username, UserState.selling_password), F.text, ~F.text.startswith("/"), ~F.text.in_(MENU_BUTTONS))
+async def process_sell_text(message: Message, state: FSMContext):
+    """Gmail and Password of a single sell. Messages of one user are handled strictly one after the other: a password sent
+    while the Gmail is still being checked waits for its turn, instead of being read as another Gmail."""
+    got_at = time.monotonic()
+    user_id = message.from_user.id
+    delete_user_input(message)
+    try:
+        async with _twofa_user_lock(user_id):
+            cur = await state.get_state()
+            if got_at < _SELL_RETRY_AT.get(user_id, 0):
+                return                        # sent before the user could see that the previous step has to be repeated
+            if cur == UserState.selling_username.state:
+                await _sell_got_username(message.chat.id, message.from_user, message.text, state)
+                return
+            if cur == UserState.selling_password.state:
+                await _sell_got_password(message.chat.id, message.from_user, message.text.strip(), state)
+                return
+        if cur == UserState.submitting_twofa.state:         # the user was faster than the bot
+            await process_twofa_input(message, state)
+        elif cur == UserState.submitting_apppass.state:
+            await process_app_password(message, state)
+    except Exception as e:
+        print(f"[sell-step] {type(e).__name__}: {e}")
+        traceback.print_exc()
         try:
-            if checking_msg is None:
-                raise RuntimeError("no checking message")
-            await checking_msg.edit_text(fail_text, parse_mode=ParseMode.HTML, reply_markup=get_back_inline_keyboard())
-            retry_id = checking_msg.message_id
-        except Exception:
-            retry_msg = await message.answer(fail_text, parse_mode=ParseMode.HTML, reply_markup=get_back_inline_keyboard())
-            retry_id = retry_msg.message_id
-        await state.update_data(last_menu_msg_id=retry_id)
-        return
-    if checking_msg is not None:
-        try:
-            await checking_msg.delete()      # validated -> no text left behind
+            screen = await sell_current_screen(user_id, state)
+            if screen:
+                data = await state.get_data()
+                new_id = await _flow_edit(message.chat.id, data.get('flow_msg_id'),
+                                          f"{E_WARN} <b>Something went wrong. Please send it again.</b>\n\n" + screen[0], screen[1])
+                await state.update_data(flow_msg_id=new_id, last_menu_msg_id=new_id)
         except Exception:
             pass
 
-    # Only remove the previous prompt now that validation has actually succeeded
-    await cleanup_last_menu(message, state)
+@dp.message(StateFilter(UserState.selling_username, UserState.selling_password, UserState.submitting_apppass), ~F.text)
+async def process_sell_not_text(message: Message, state: FSMContext):
+    """Photo / file / sticker where a text is needed: say so (it used to be ignored silently)."""
+    delete_user_input(message)
+    data = await state.get_data()
+    note = f"{E_WARN} <b>Please send it as a text message.</b>"
+    if data.get('flow') == 'task':
+        text, kb = build_apppass_prompt('task', error="Please send it as a text message.")
+    else:
+        screen = await sell_current_screen(message.from_user.id, state)
+        if not screen:
+            return
+        text, kb = f"{note}\n\n{screen[0]}", screen[1]
+    new_id = await _flow_edit(message.chat.id, data.get('flow_msg_id'), text, kb)
+    await state.update_data(flow_msg_id=new_id, last_menu_msg_id=new_id)
 
-    await state.update_data(sell_username=username)
-    await state.set_state(UserState.selling_password)
-    sent_msg = await message.answer(
-        f'<tg-emoji emoji-id=\"6005570495603282482\">🔑</tg-emoji> <b>Step 2/{flow_total_steps()}:</b> Now send the <b>Password</b> for this Gmail account:',
-        parse_mode=ParseMode.HTML,
-        reply_markup=get_back_inline_keyboard()
-    )
-    await state.update_data(last_menu_msg_id=sent_msg.message_id)
+async def _sell_show(chat_id: int, state: FSMContext, text: str, kb, **extra) -> int:
+    """The one Sell card: every step replaces the previous one in the same message."""
+    data = await state.get_data()
+    new_id = await _flow_edit(chat_id, data.get('flow_msg_id') or data.get('last_menu_msg_id'), text, kb)
+    await state.update_data(flow_msg_id=new_id, last_menu_msg_id=new_id, **extra)
+    return new_id
 
-@dp.message(UserState.selling_password, F.text, ~F.text.startswith("/"), ~F.text.in_(MENU_BUTTONS))
-async def process_sell_password(message: Message, state: FSMContext):
-    await cleanup_last_menu(message, state)
+async def _sell_closed(chat_id: int, state: FSMContext):
+    data = await state.get_data()
+    await state.clear()
+    new_id = await _flow_edit(chat_id, data.get('flow_msg_id'), "⚠️ <b>Selling Gmail is currently disabled by Admin!</b>", get_main_menu_keyboard())
+    await state.update_data(last_menu_msg_id=new_id)
+
+async def _sell_repeat(chat_id: int, user_id: int, state: FSMContext, text: str, kb, **extra):
+    await _sell_show(chat_id, state, text, kb, **extra)
+    if len(_SELL_RETRY_AT) > 5000:
+        _SELL_RETRY_AT.clear()
+    _SELL_RETRY_AT[user_id] = time.monotonic()
+
+async def _gmail_already_known(username: str) -> bool:
+    rx = gmail_dedupe_regex(username)
+    async with db_pool.acquire() as conn:
+        return bool(
+            await conn.fetchval(f"SELECT 1 FROM pending_sells WHERE {SQL_NODOT_DETAILS} ~ $1 LIMIT 1", rx)
+            or await conn.fetchval(f"SELECT 1 FROM tasks WHERE {SQL_NODOT_TITLE} ~ $1 OR {SQL_NODOT_DETAILS} ~ $1 LIMIT 1", rx))
+
+async def _sell_got_username(chat_id: int, user, raw: str, state: FSMContext):
     if not SELL_GMAIL_STATUS:
-        await message.answer("⚠️ Selling Gmail is currently disabled by Admin!", reply_markup=get_main_menu_keyboard())
-        await state.clear()
+        await _sell_closed(chat_id, state)
+        return
+    user_id = user.id
+    # gmail.123@gmail.com / gmail123@gmail.com / gmail123 -> always gmail123@gmail.com
+    username = normalize_gmail(raw)
+    if not re.fullmatch(r"[a-z0-9]{6,30}@gmail\.com", username):
+        text, kb = await sell_username_prompt(user_id, f"{E_NO} <b>That is not a valid Gmail address. Send it again.</b>")
+        await _sell_repeat(chat_id, user_id, state, text, kb)
+        return
+    if await _gmail_already_known(username):
+        text, kb = await sell_username_prompt(
+            user_id, f"{E_NO} <b>This email is already in the database. You cannot sell the same email twice.</b>\nSend another Gmail.")
+        await _sell_repeat(chat_id, user_id, state, text, kb)
         return
 
-    password = message.text.strip()
+    if VALIDATOR_ENABLED:       # validator OFF -> nothing is checked, so no "Checking..." either
+        check = asyncio.create_task(gmail_check_state(username))
+        await _sell_show(chat_id, state, f"{E_CHECK} <b>Checking...</b>\n\n{E_MAIL} <code>{_esc(username)}</code>", None)
+        res = await check
+        if await state.get_state() != UserState.selling_username.state:
+            return              # the user left while it was being checked
+        if res is None:
+            text, kb = await sell_username_prompt(
+                user_id, f"{E_WARN} <b>Could not check right now.</b>\nTap <b>Try Again</b> for <code>{_esc(username)}</code>.", retry=True)
+            await _sell_repeat(chat_id, user_id, state, text, kb, sell_pending=username)
+            return
+        if not res:
+            text, kb = await sell_username_prompt(user_id, f"{E_WARN} <b>This Gmail doesn't exist.</b>\nGive A Valid Gmail Again!")
+            await _sell_repeat(chat_id, user_id, state, text, kb)
+            return
+
+    await state.set_state(UserState.selling_password)
+    text, kb = sell_password_prompt(username)
+    await state.update_data(sell_username=username)
+    await _sell_show(chat_id, state, text, kb)
+
+@dp.callback_query(F.data == "sell_recheck")
+async def cb_sell_recheck(call: CallbackQuery, state: FSMContext):
+    """'Try Again' after a Gmail that could not be checked: the user does not have to type it again."""
+    username = (await state.get_data()).get('sell_pending')
+    if not username or await state.get_state() != UserState.selling_username.state:
+        await _flow_session_gone(call)
+        return
+    await call.answer()
+    lock = _twofa_user_lock(call.from_user.id)
+    if lock.locked():
+        return
+    async with lock:
+        await _sell_got_username(call.message.chat.id, call.from_user, username, state)
+
+async def _sell_got_password(chat_id: int, user, password: str, state: FSMContext):
+    if not SELL_GMAIL_STATUS:
+        await _sell_closed(chat_id, state)
+        return
+    user_id = user.id
     data = await state.get_data()
     username = data.get('sell_username')
-    if not username:
-        await state.clear()
-        await message.answer("⚠️ Session expired. Please start again.", reply_markup=get_main_menu_keyboard())
+    if not username:            # cannot normally happen: ask for the Gmail again instead of a dead end
+        await state.set_state(UserState.selling_username)
+        text, kb = await sell_username_prompt(user_id)
+        await _sell_repeat(chat_id, user_id, state, text, kb)
         return
 
     if await is_sell_password_used(password):
-        retry_msg = await message.answer(
-            password_already_registered_text(),
-            parse_mode=ParseMode.HTML,
-            reply_markup=get_back_inline_keyboard()
-        )
-        await state.update_data(last_menu_msg_id=retry_msg.message_id)
+        text, kb = sell_password_prompt(username, password_already_registered_text())
+        await _sell_repeat(chat_id, user_id, state, text, kb)
         return
 
-    if not sell_twofa_required():
-        # 2FA step is OFF (and no age limit): Username -> Password -> submit immediately (no 2FA / App Password asked)
-        user_id = message.from_user.id
-        if user_id in ACTIVE_SUBMISSIONS:
+    if sell_twofa_required():
+        # Next: Recovery Email (skipped when /no email is active) -> 2FA key / QR -> OTP code -> App Password -> submitted
+        next_state, text, kb = build_post_password_prompt('sell')
+        await state.update_data(flow='sell', email=username, gmail_password=password, sell_password=password, twofa_tries=0)
+        await state.set_state(next_state)
+        await _sell_show(chat_id, state, text, kb)
+        return
+
+    # 2FA step is OFF (and no age limit): Username -> Password -> submit immediately
+    if user_id in ACTIVE_SUBMISSIONS:
+        return
+    ACTIVE_SUBMISSIONS.add(user_id)
+    try:
+        res = await finalize_sell_submission(user_id, user.username, username, password, None, None)
+        if res == 'dup':
+            await state.set_state(UserState.selling_username)
+            text, kb = await sell_username_prompt(
+                user_id, f"{E_NO} <b>This email is already in the database. You cannot sell the same email twice.</b>\nSend another Gmail.")
+            await _sell_repeat(chat_id, user_id, state, text, kb)
             return
-        ACTIVE_SUBMISSIONS.add(user_id)
-        try:
-            await state.clear()
-            tg_username = message.from_user.username
-            res = await finalize_sell_submission(user_id, tg_username, username, password, None, None)
-            if res == 'dup':
-                await message.answer(
-                    f"{E_NO} <b>This email is already in the database. You cannot sell the same email twice.</b>",
-                    parse_mode=ParseMode.HTML,
-                    reply_markup=get_main_menu_keyboard()
-                )
-                return
-            if res == 'dup_pass':
-                await message.answer(
-                    password_already_registered_text(),
-                    parse_mode=ParseMode.HTML,
-                    reply_markup=get_main_menu_keyboard()
-                )
-                return
-
-            user_data = await get_user_data(user_id)
-            amt_str = format_currency(res['amount'], user_data['currency'] if user_data else "USD")
-            final_text = build_submission_success_text("Gmail Sell", res['ref_id'], amt_str, res['release_at'])
-            sent_msg = await message.answer(final_text, parse_mode=ParseMode.HTML, reply_markup=get_main_menu_keyboard())
-            await state.update_data(last_menu_msg_id=sent_msg.message_id)
-
-            asyncio.create_task(notify_admin_new_hold(res['hold_id']))
-            asyncio.create_task(alert_workers_new_sell())
-        finally:
-            ACTIVE_SUBMISSIONS.discard(user_id)
-        return
-
-    # Next: Recovery Email (skipped when /no email is active)  ->  2FA key / QR  ->  OTP code  ->  App Password  ->  submitted (goes into hold)
-    next_state, text, kb = build_post_password_prompt('sell')
-    await state.set_state(next_state)
-    sent_msg = await message.answer(text, parse_mode=ParseMode.HTML, reply_markup=kb)
-    await state.update_data(
-        flow='sell', email=username, gmail_password=password, sell_password=password,
-        flow_msg_id=sent_msg.message_id, last_menu_msg_id=sent_msg.message_id, twofa_tries=0
-    )
+        if res == 'dup_pass':
+            text, kb = sell_password_prompt(username, password_already_registered_text())
+            await _sell_repeat(chat_id, user_id, state, text, kb)
+            return
+        await state.clear()
+        user_data = await get_user_data(user_id)
+        amt_str = format_currency(res['amount'], user_data['currency'] if user_data else "USD")
+        new_id = await _flow_edit(chat_id, data.get('flow_msg_id'),
+                                  build_submission_success_text("Gmail Sell", res['ref_id'], amt_str, res['release_at']), get_main_menu_keyboard())
+        await state.update_data(last_menu_msg_id=new_id)
+        await purge_task_msgs_after_submit(chat_id, new_id, data.get('flow_msg_id'))
+        asyncio.create_task(notify_admin_new_hold(res['hold_id']))
+        asyncio.create_task(alert_workers_new_sell())
+    finally:
+        ACTIVE_SUBMISSIONS.discard(user_id)
 
 # ============================================
 # /mytasks  -  sends the user his ACTIVE tasks again (one card each, with Done / Cancel)
@@ -28319,7 +28579,10 @@ async def inline_submit_task(call: CallbackQuery, state: FSMContext):
 
     if VALIDATOR_ENABLED:      # validator OFF -> nothing is checked, so no "Checking..." header either
         await _task_header_edit(call.message, f"{E_CHECK} <b>Checking...</b>", base_text, task_id)
-    is_valid = await is_gmail_registered(email)
+    is_valid = await gmail_check_state(email)
+    if is_valid is None:       # no answer: not the user's fault, so it never counts as a failed try
+        await _task_header_edit(call.message, f"{E_WARN} <b>Could not check right now.</b> Please tap {E_OK} <b>Done</b> again.", base_text, task_id)
+        return
     if not is_valid:
         await _task_header_edit(call.message, task_validate_register_fail(user_id, task_id), base_text, task_id)
         return
@@ -29381,7 +29644,7 @@ async def cb_recovery_done(call: CallbackQuery, state: FSMContext):
         if not flow:
             if await resume_task_card_from_message(call):
                 return
-            await call.answer("⚠️ Session expired. Please start again.", show_alert=True)
+            await _flow_session_gone(call)
             return
         user_id = call.from_user.id
         if flow == 'task' and not await _task_flow_active(user_id, data.get('task_id')):
@@ -29412,7 +29675,7 @@ async def cb_recovery_back(call: CallbackQuery, state: FSMContext):
         if not flow:
             if await resume_task_card_from_message(call):
                 return
-            await call.answer("⚠️ Session expired. Please start again.", show_alert=True)
+            await _flow_session_gone(call)
             return
         user_id = call.from_user.id
         if flow == 'task' and not await _task_flow_active(user_id, data.get('task_id')):
@@ -29443,7 +29706,7 @@ async def cb_recovery_confirm(call: CallbackQuery, state: FSMContext):
         if not flow:
             if await resume_task_card_from_message(call):
                 return
-            await call.answer("⚠️ Session expired. Please start again.", show_alert=True)
+            await _flow_session_gone(call)
             return
         user_id = call.from_user.id
         if flow == 'task' and not await _task_flow_active(user_id, data.get('task_id')):
@@ -29586,7 +29849,7 @@ async def _process_twofa_input_inner(message: Message, state: FSMContext):
     qr_text = None
     raw_img = None
     img_reason = None
-    task_email = normalize_gmail(data.get('email')) if flow == 'task' else ""
+    flow_email = normalize_gmail(data.get('email'))
     is_image = bool(message.photo or message.document)
 
     if message.text:
@@ -29596,37 +29859,34 @@ async def _process_twofa_input_inner(message: Message, state: FSMContext):
         else:
             secret = extract_secret(message.text)
     elif is_image:
-        # instant feedback, so the user never stares at a silent chat while the QR is being read
+        # the image is downloaded and read WHILE the "Reading" note is being shown - nothing waits for anything
+        async def _read():
+            img, why = await _twofa_fetch_image(message)
+            return img, why, (await decode_qr_bytes(img) if img else None)
+        reading = asyncio.create_task(_read())
         try:
             flow_msg_id = await _flow_edit(
                 chat_id, flow_msg_id,
-                f'{E_TIME} <b>Reading your QR...</b>\n\nPlease wait a few seconds.',
+                f'{E_QR} <b>Reading your QR...</b>',
                 InlineKeyboardMarkup(inline_keyboard=[[flow_cancel_button(flow)]])
             )
             await state.update_data(flow_msg_id=flow_msg_id, last_menu_msg_id=flow_msg_id)
         except Exception as e:
             print(f"[twofa] reading-status edit failed: {e}")
-        raw_img, img_reason = await _twofa_fetch_image(message)
-
-    # The message holds a secret: remove it from the chat right away
-    try:
-        await message.delete()
-    except Exception:
-        pass
+        raw_img, img_reason, qr_text = await reading
+        if await state.get_state() != UserState.submitting_twofa.state:
+            return              # cancelled while the QR was being read
+    delete_user_input(message)          # the message holds a secret (deleted once the image is downloaded)
 
     if raw_img:
-        qr_text = await decode_qr_bytes(raw_img)
         if qr_text:
             secret = extract_secret(qr_text)
-            if secret and flow == 'task':
-                # The Gmail written inside the QR must be the Gmail of this task
+            if secret:
+                # silent check: the Gmail written inside the QR must be the Gmail of this submission
                 qr_email = extract_otpauth_email(qr_text)
-                if not qr_email:
+                if qr_email != flow_email and (qr_email or flow == 'task'):
                     secret = None
-                    twofa_error = "This QR has no Gmail written in it. Send the Authenticator QR of this exact Gmail."
-                elif qr_email != task_email:
-                    secret = None
-                    twofa_error = f"QR email mismatch. This QR belongs to {qr_email}, but your task Gmail is {task_email}."
+                    twofa_error = f"Wrong QR. Send the Authenticator QR of {flow_email}."
             elif not secret:
                 if qr_text.strip().lower().startswith("otpauth://"):
                     twofa_error = f"This QR was read, but its 2FA key is not {TWOFA_KEY_LENGTH} characters, so it cannot be used."
@@ -29654,8 +29914,11 @@ async def _process_twofa_input_inner(message: Message, state: FSMContext):
         return
 
     await state.update_data(twofa_secret=secret)
+    if len(_STEP_OK_AT) > 5000:
+        _STEP_OK_AT.clear()
     text, kb = build_otp_message(secret, flow)
     new_id = await _flow_edit(chat_id, flow_msg_id, text, kb)
+    _STEP_OK_AT[user_id] = time.monotonic()
     await state.update_data(flow_msg_id=new_id, last_menu_msg_id=new_id)
     if flow == 'task':
         async with db_pool.acquire() as conn:
@@ -29663,9 +29926,22 @@ async def _process_twofa_input_inner(message: Message, state: FSMContext):
 
 @dp.message(UserState.submitting_twofa, F.photo | F.document | (F.text & ~F.text.startswith("/") & ~F.text.in_(MENU_BUTTONS)))
 async def process_twofa_input(message: Message, state: FSMContext):
+    got_at = time.monotonic()
     try:
         async with _twofa_user_lock(message.from_user.id):
-            await _process_twofa_input_inner(message, state)
+            if got_at < _STEP_OK_AT.get(message.from_user.id, 0):
+                delete_user_input(message)          # second photo of the same album: the QR was already accepted
+                return
+            # App Password sent while the code is still on the screen (Done not tapped): take it, do not ask again
+            data = await state.get_data()
+            to_apppass = bool(message.text and data.get('twofa_secret') and data.get('flow')
+                              and re.fullmatch(r"[A-Za-z]{16}", re.sub(r"\s+", "", message.text)))
+            if to_apppass:
+                await state.set_state(UserState.submitting_apppass)
+            else:
+                await _process_twofa_input_inner(message, state)
+        if to_apppass:
+            await process_app_password(message, state)
     except Exception as e:
         print(f"[twofa-input] Error: {e}")
         traceback.print_exc()
@@ -29752,7 +30028,7 @@ async def cb_twofa_refresh(call: CallbackQuery, state: FSMContext):
         if not secret:
             if await resume_task_card_from_message(call):
                 return
-            await call.answer("⚠️ Session expired. Please start again.", show_alert=True)
+            await _flow_session_gone(call)
             return
         text, kb = build_otp_message(secret, data.get('flow'))
         if not text:
@@ -29779,7 +30055,7 @@ async def cb_twofa_done(call: CallbackQuery, state: FSMContext):
         if not data.get('twofa_secret') or not flow:
             if await resume_task_card_from_message(call):
                 return
-            await call.answer("⚠️ Session expired. Please start again.", show_alert=True)
+            await _flow_session_gone(call)
             return
         user_id = call.from_user.id
         if flow == 'task' and not await _task_flow_active(user_id, data.get('task_id')):
@@ -29800,20 +30076,29 @@ async def cb_twofa_done(call: CallbackQuery, state: FSMContext):
         except Exception:
             pass
 
+async def _flow_left(state: FSMContext, flow: str, email: str) -> bool:
+    """True when the user cancelled this submission (or opened another one) in the meantime."""
+    d = await state.get_data()
+    return d.get('flow') != flow or normalize_gmail(d.get('email')) != email
+
 @dp.message(UserState.submitting_apppass, F.text, ~F.text.startswith("/"), ~F.text.in_(MENU_BUTTONS))
 async def process_app_password(message: Message, state: FSMContext):
     user_id = message.from_user.id
     chat_id = message.chat.id
     data = await state.get_data()
     flow = data.get('flow')
+    delete_user_input(message)
     if not flow or not data.get('twofa_secret'):
-        await state.clear()
+        if flow:                # the key is missing: go back one step instead of a silent dead end
+            await state.set_state(UserState.submitting_twofa)
+            text, kb = build_twofa_prompt(flow, error="Please send the QR again.", email=data.get('email'), task_id=data.get('task_id'))
+            new_id = await _flow_edit(chat_id, data.get('flow_msg_id'), text, kb)
+            await state.update_data(flow_msg_id=new_id, last_menu_msg_id=new_id)
+        else:
+            await state.clear()
+            await bot.send_message(chat_id, f"{E_WARN} <b>This submission is closed.</b>\n\nStart again below, or send /mytasks to open your running tasks.",
+                                   parse_mode=ParseMode.HTML, reply_markup=get_main_menu_keyboard())
         return
-
-    try:
-        await message.delete()
-    except Exception:
-        pass
 
     if user_id in ACTIVE_SUBMISSIONS:
         return
@@ -29840,11 +30125,17 @@ async def process_app_password(message: Message, state: FSMContext):
             f'{E_TIME} <b>Verifying App Password...</b>\n\nPlease wait a few seconds.',
             checking_kb
         )
-        ok = await verify_app_password(email, app_pw)
+        ok = await verify_app_password_state(email, app_pw)
+        if ok is None:          # no clear answer: one more try before bothering the user
+            await asyncio.sleep(1)
+            ok = await verify_app_password_state(email, app_pw)
+        if await _flow_left(state, flow, email):
+            return              # cancelled while it was being verified -> nothing is submitted
         if not ok:
             text, kb = build_apppass_prompt(
                 flow,
-                error="App password verification failed. Check the Gmail account & the 16-character password, then send it again."
+                error=("Could not check right now. Please send the App Password again." if ok is None else
+                       "App password verification failed. Check the Gmail account &amp; the 16-character password, then send it again.")
             )
             new_id = await _flow_edit(chat_id, flow_msg_id, text, kb)
             await state.update_data(flow_msg_id=new_id, last_menu_msg_id=new_id)
@@ -29858,6 +30149,8 @@ async def process_app_password(message: Message, state: FSMContext):
                 checking_kb
             )
             age_state, age_days = await check_sell_gmail_age(email, app_pw)
+            if await _flow_left(state, flow, email):
+                return
             if age_state == AGE_UNKNOWN:
                 # Google gave no answer -> the user can send the App Password again to retry
                 text, kb = build_apppass_prompt(flow, error=sell_age_fail_reason(age_state, age_days))
@@ -30758,12 +31051,16 @@ async def on_startup(app: web.Application):
     await bot.set_webhook(
         WEBHOOK_URL,
         secret_token=WEBHOOK_SECRET,
-        drop_pending_updates=True,
+        drop_pending_updates=False,
         allowed_updates=dp.resolve_used_update_types()
     )
     print(f'🤖 Webhook set: {WEBHOOK_URL}')
 
 async def on_shutdown(app: web.Application):
+    try:
+        await dp.storage.flush()
+    except Exception:
+        pass
     try:
         await partner_stop_all()
     except Exception:
@@ -36031,6 +36328,8 @@ async def main():
     await load_payer_settings()
     await init_prize_giveaway_schema()
     await pg_load_active()
+    await dp.storage.load()                       # users in the middle of a Sell / Task submission continue where they were
+    asyncio.create_task(dp.storage.worker())
     HTTP_SESSION = aiohttp.ClientSession()
     asyncio.create_task(task_availability_worker())   # keeps the Get Task button green/red
     asyncio.create_task(fx_worker())              # live currency rates, refreshed every 24h
