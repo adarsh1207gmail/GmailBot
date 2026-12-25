@@ -1625,16 +1625,25 @@ async def verify_app_password(email: str, app_password: str) -> bool:
 # old. The check logs in over IMAP with the App Password, so it needs the 2FA + App Password steps: while an age is
 # set they are always asked.
 SELL_MAX_AGE_DAYS = 0
+SELL_MIN_AGE_DAYS = 0        # minimum age in days (0 = no minimum); the age window is MIN..MAX
 
-AGE_OK, AGE_OLD, AGE_EMPTY, AGE_UNKNOWN = "ok", "old", "empty", "unknown"
+AGE_OK, AGE_OLD, AGE_EMPTY, AGE_UNKNOWN, AGE_NEW = "ok", "old", "empty", "unknown", "new"
 
 def sell_twofa_required() -> bool:
     """The Sell 2FA + App Password steps are asked when 'Sell 2FA' is ON, or always while a maximum age is set."""
     return TWOFA_SELL_STATUS or SELL_MAX_AGE_DAYS > 0
 
+def sell_age_window_text() -> str:
+    """'3-14 days' when a minimum is set, otherwise 'at most 14 day(s)'."""
+    if SELL_MIN_AGE_DAYS > 0:
+        return f"{SELL_MIN_AGE_DAYS}-{SELL_MAX_AGE_DAYS} days"
+    return f"at most {SELL_MAX_AGE_DAYS} day(s)"
+
 def sell_age_requirement_line() -> str:
     if SELL_MAX_AGE_DAYS <= 0:
         return ""
+    if SELL_MIN_AGE_DAYS > 0:
+        return f'{E_TIME} <b>Gmail age:</b> only Gmails, within <b>{SELL_MIN_AGE_DAYS}-{SELL_MAX_AGE_DAYS} days</b> old are accepted\n'
     return f'{E_TIME} <b>Gmail age:</b> only fresh Gmails, at most <b>{SELL_MAX_AGE_DAYS} day(s) old</b>, are accepted.\n'
 
 class _IMAP4_SSL4(imaplib.IMAP4_SSL):
@@ -1728,15 +1737,18 @@ async def check_sell_gmail_age(email: str, app_password: str):
     if state != AGE_OK:
         return state, None
     age_days = max(0.0, (time.time() - ts) / 86400.0)
+    if SELL_MIN_AGE_DAYS > 0 and age_days < SELL_MIN_AGE_DAYS:
+        return AGE_NEW, age_days
     return (AGE_OK if age_days <= SELL_MAX_AGE_DAYS else AGE_OLD), age_days
 
 def sell_age_fail_reason(state: str, age_days) -> str:
+    shown = (f"{age_days:.1f}".rstrip("0").rstrip(".") if age_days is not None else "?")
     if state == AGE_OLD:
-        shown = f"{age_days:.1f}".rstrip("0").rstrip(".") if age_days is not None else "?"
-        return (f"This Gmail is {shown} day(s) old. Only fresh Gmails, at most "
-                f"{SELL_MAX_AGE_DAYS} day(s) old, can be sold.")
+        return f"This Gmail is {shown} day(s) old. Only Gmails within {sell_age_window_text()} old can be sold."
+    if state == AGE_NEW:
+        return f"This Gmail is only {shown} day(s) old. Only Gmails within {sell_age_window_text()} old can be sold."
     if state == AGE_EMPTY:
-        return f"The age of this Gmail could not be confirmed. Only fresh Gmails, at most {SELL_MAX_AGE_DAYS} day(s) old, can be sold."
+        return f"The age of this Gmail could not be confirmed. Only Gmails within {sell_age_window_text()} old can be sold."
     return "Could not check the Gmail age right now. Please try again."
 
 # ============================================
@@ -2018,9 +2030,13 @@ def build_rejection_notice(h: dict, reason: str, amt_str: str = None, extra_note
     ]
     if extra_note:
         lines += ["", extra_note]
+    if kind == 'task':
+        tip = "Always use the exact data shown in the task and logout the account after submiting."
+    else:
+        tip = "Always submit the exact data of gmail and logout the account after submiting."
     lines += [
         "",
-        "💡 <i>Always use the exact data shown in the task and keep the account unchanged until it is released.</i>",
+        f"💡 <i>{tip}</i>",
     ]
     return "\n".join(lines)
 
@@ -2268,7 +2284,7 @@ def build_holder_logout_text(h: dict) -> str:
 
 async def notify_holder_logout(h: dict):
     try:
-        if not h or h.get('kind') != 'task' or not h.get('user_id'):
+        if not h or not h.get('user_id'):
             return
         await send_typed_notification(
             "task_holder_logout", h['user_id'], build_holder_logout_text(h),
@@ -2283,7 +2299,7 @@ async def _notify_holder_logout_later(h: dict):
 
 async def move_hold_to_holder(conn, hold_id: int):
     """pending_review -> in_holder. Returns the hold dict, or None if it was already processed.
-    A TASK Gmail that reaches the Holder also sends the user a 'logout this Gmail' reminder."""
+    A Gmail (task or sell) that reaches the Holder also sends the user a 'logout this Gmail' reminder."""
     async with conn.transaction():
         h = await conn.fetchrow(
             "UPDATE holds SET status='in_holder', holder_at=$2 WHERE id=$1 AND status='pending_review' RETURNING *",
@@ -2297,13 +2313,12 @@ async def move_hold_to_holder(conn, hold_id: int):
             await conn.execute("UPDATE tasks SET status='in_holder' WHERE id=$1", h['ref_id'])
         else:
             await conn.execute("UPDATE pending_sells SET status='in_holder' WHERE id=$1", h['ref_id'])
-    if h['kind'] == 'task':
-        try:
-            _t = asyncio.create_task(_notify_holder_logout_later(dict(h)))
-            _BG_TASKS.add(_t)
-            _t.add_done_callback(_BG_TASKS.discard)
-        except Exception as e:
-            print(f"[holder-logout] schedule failed: {e}")
+    try:
+        _t = asyncio.create_task(_notify_holder_logout_later(dict(h)))
+        _BG_TASKS.add(_t)
+        _t.add_done_callback(_BG_TASKS.discard)
+    except Exception as e:
+        print(f"[holder-logout] schedule failed: {e}")
     return h
 
 async def release_hold(hold_id: int):
@@ -3705,7 +3720,7 @@ async def refresh_bot_identity():
 async def load_settings_and_cache():
     global BANNED_USERS_CACHE, MUST_JOIN_CHANNEL, PAYOUT_CHANNEL, PROOF_CHANNEL, JOIN_ALERT_CHANNEL, BOT_USERNAME, BOT_STATUS, BOT_OFF_MESSAGE, REF_STATUS, REF_LB_STATUS, ULTRA_STATUS, SINGLE_TASK_STATUS, SELL_GMAIL_STATUS, EMAILABLE_API_KEY, VALIDATOR_ENABLED, VALIDATOR_PROVIDER, ADMIN_ID
     global DEFAULT_TASK_RATE, GMAIL_SELL_RATE, MIN_WITHDRAWAL_AMT, DEFAULT_TASK_PASS, DEFAULT_TASK_PASS_STATUS, UPI_FEES, USDT_FEES, ULTRA_FEES, BANK_FEES, LTC_FEES, REDEEM_FEES, ULTRA_TOKEN, ULTRA_KEY
-    global TWOFA_TASK_STATUS, TWOFA_SELL_STATUS, HOLD_DAYS, SELL_MAX_AGE_DAYS
+    global TWOFA_TASK_STATUS, TWOFA_SELL_STATUS, HOLD_DAYS, SELL_MAX_AGE_DAYS, SELL_MIN_AGE_DAYS
     global WITHDRAWAL_STATUS
     global TASK_VIDEO_LINK, SELL_VIDEO_LINK, HOWTO_VIDEO_LINK, LOGOUT_GUIDE_LINK
     global START_MSG_MEDIA, START_MSG_TEXT
@@ -3778,6 +3793,9 @@ async def load_settings_and_cache():
         age_val = await conn.fetchval("SELECT value FROM bot_settings WHERE key='sell_max_age_days'")
         if age_val and str(age_val).strip().isdigit():
             SELL_MAX_AGE_DAYS = int(str(age_val).strip())
+        min_age_val = await conn.fetchval("SELECT value FROM bot_settings WHERE key='sell_min_age_days'")
+        if min_age_val and str(min_age_val).strip().isdigit():
+            SELL_MIN_AGE_DAYS = int(str(min_age_val).strip())
 
         notif_val = await conn.fetchval("SELECT value FROM bot_settings WHERE key='notif_off_types'")
         NOTIF_OFF.clear()
@@ -5208,23 +5226,18 @@ def get_main_menu_keyboard():
     _how = None if _pp else HOWTO_VIDEO_LINK
     kb.button(text="Register an account", icon_custom_emoji_id="5807510737332998730", callback_data="menu_get_task", style="success" if TASKS_AVAILABLE else "danger")
     if SELL_GMAIL_STATUS:
-        kb.button(text="Balance", icon_custom_emoji_id="5417924076503062111", callback_data="menu_balance")
         kb.button(text="Sell Gmail", icon_custom_emoji_id="5377548235709619284", callback_data="menu_sell_gmail", style="success")
-        kb.button(text="History", icon_custom_emoji_id="5404630946563515782", callback_data="menu_history")
-    else:
-        # Sell Gmail is OFF: it disappears from the menu, Get Task gets its own row and Balance moves next to History
-        kb.button(text="Balance", icon_custom_emoji_id="5417924076503062111", callback_data="menu_balance")
-        kb.button(text="History", icon_custom_emoji_id="5404630946563515782", callback_data="menu_history")
-    kb.button(text="Referrals", icon_custom_emoji_id="5391292736647209211", callback_data="menu_referrals")
+    kb.button(text="Balance", icon_custom_emoji_id="5417924076503062111", callback_data="menu_balance")
     kb.button(text="My Accounts", icon_custom_emoji_id="5253742260054409879", callback_data="menu_my_accounts")
     kb.button(text="Settings", icon_custom_emoji_id="5341715473882955310", callback_data="menu_settings")
+    kb.button(text="Referrals", icon_custom_emoji_id="5391292736647209211", callback_data="menu_referrals")
     kb.button(**hc_button_kwargs(HELP_CONFIG["menu"]), callback_data="menu_support")
     if _how:
         kb.button(**bk("🎬", "How To Use Bot"), url=_how)
-    if SELL_GMAIL_STATUS:
-        sizes = [2, 2, 2, 1, 2] if _how else [2, 2, 2, 1, 1]
-    else:
-        sizes = [1, 2, 2, 2, 1] if _how else [1, 2, 2, 2]
+    # Row1 Register(+Sell) | Row2 Balance+My Accounts | Row3 Settings | Row4 Referrals+Help
+    sizes = [2, 2, 1, 2] if SELL_GMAIL_STATUS else [1, 2, 1, 2]
+    if _how:
+        sizes.append(1)
     if pg_is_live() and not _pp:
         # a Prize Giveaway is running -> single "Rewards" button in the very last row
         kb.button(text="Rewards", icon_custom_emoji_id=(pe_id("🎁") or pe_id("🏆") or None), callback_data="menu_rewards", style="success")
@@ -5508,7 +5521,7 @@ def get_change_values_inline_keyboard():
     )
 
     kb.button(
-        text=f"16. Sell Gmail Age: {'max ' + str(SELL_MAX_AGE_DAYS) + 'd' if SELL_MAX_AGE_DAYS > 0 else 'OFF'}",
+        text=f"16. Sell Gmail Age: {(str(SELL_MIN_AGE_DAYS) + '-' + str(SELL_MAX_AGE_DAYS) + 'd' if SELL_MIN_AGE_DAYS > 0 else 'max ' + str(SELL_MAX_AGE_DAYS) + 'd') if SELL_MAX_AGE_DAYS > 0 else 'OFF'}",
         icon_custom_emoji_id=pe_id("⏳") or None,
         callback_data="admin_change_sell_age",
         style="success" if SELL_MAX_AGE_DAYS > 0 else "primary"
@@ -5590,6 +5603,8 @@ def get_balance_inline_keyboard(*_args, **_kwargs):
                 callback_data="choose_withdraw_method",
                 style="success"
             )
+    kb.button(text="Balance History", icon_custom_emoji_id="5404630946563515802" if False else "5404630946563515782",
+              callback_data="menu_history")
     kb.button(
         text="Back", icon_custom_emoji_id="5875082500023258804",
         callback_data="menu_back"
@@ -5994,7 +6009,7 @@ async def render_transaction_history_page(target_user_id: int, page: int = 1, is
         kb.row(*nav_buttons)
 
     if not is_admin:
-        kb.row(InlineKeyboardButton(text="Back", icon_custom_emoji_id="5875082500023258804", callback_data="menu_back"))
+        kb.row(InlineKeyboardButton(text="Back", icon_custom_emoji_id="5875082500023258804", callback_data="menu_balance"))
 
     return text, kb.as_markup()
 
@@ -9432,14 +9447,8 @@ async def cb_sell_mode_bulk(call: CallbackQuery, state: FSMContext):
         f'📋 Send <b>one Gmail per line</b>, in this exact format:\n'
         f'<code>gmail:password:2fa_key:app_password</code>\n\n'
         f'<b>Example:</b>\n'
-        f'<code>demo1@gmail.com:Pass@123:{TWOFA_EXAMPLE_KEY}:abcduvwxijklopqr\n'
+        f'<code>demo1@gmail.com:Pass@123:KRSXG5CTMVRXEZLUGEZDGNBVGY3TQOJQ:abcduvwxijklopqr\n'
         f'demo2@gmail.com:Pass@456:JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP:mnopabcdqrstuvwx</code>\n\n'
-        f'🔑 The 2FA key must be exactly <b>32 characters</b>.\n\n'
-        f'{E_WARN} Every account still goes through <b>full verification</b> — '
-        + ('Gmail existence check, ' if VALIDATOR_ENABLED else '')
-        + '2FA key validation &amp; a live App Password login'
-        + (' &amp; a Gmail age check' if SELL_MAX_AGE_DAYS > 0 else '')
-        + '. <b>No security step is skipped.</b>\n\n'
         + (sell_age_requirement_line() + '\n' if SELL_MAX_AGE_DAYS > 0 else '')
         + f'{bulk_sell_limit_line()}\n\n'
         f'✍️ <b>Send your list now:</b>'
@@ -21839,7 +21848,7 @@ def build_change_values_text() -> str:
         f"<tg-emoji emoji-id=\"5377548235709619284\">📨</tg-emoji> <b>Sell Gmail:</b> {'<tg-emoji emoji-id=\"5416081784641168838\">🟢</tg-emoji> ON' if SELL_GMAIL_STATUS else '<tg-emoji emoji-id=\"5411225014148014586\">🔴</tg-emoji> OFF'}\n"
         f"{E_LOCK} <b>Task 2FA Step:</b> {'<tg-emoji emoji-id=\"5416081784641168838\">🟢</tg-emoji> ON' if TWOFA_TASK_STATUS else '<tg-emoji emoji-id=\"5411225014148014586\">🔴</tg-emoji> OFF (validate & submit instantly)'}\n"
         f"{E_LOCK} <b>Sell 2FA Step:</b> {'<tg-emoji emoji-id=\"5416081784641168838\">🟢</tg-emoji> ON' if TWOFA_SELL_STATUS else '<tg-emoji emoji-id=\"5411225014148014586\">🔴</tg-emoji> OFF (validate, password & submit)'}\n"
-        f"{E_TIME} <b>Sell Gmail Age:</b> {(E_GREEN + f' max {SELL_MAX_AGE_DAYS} day(s) old - fresh Gmails only (2FA + App Password always asked)') if SELL_MAX_AGE_DAYS > 0 else E_RED + ' OFF (any age)'}\n"
+        f"{E_TIME} <b>Sell Gmail Age:</b> {(E_GREEN + f' {sell_age_window_text()} old - 2FA + App Password always asked') if SELL_MAX_AGE_DAYS > 0 else E_RED + ' OFF (any age)'}\n"
         f"<tg-emoji emoji-id=\"5195033767969839232\">⚡️</tg-emoji> <b>Ultra Gateway:</b> {'<tg-emoji emoji-id=\"5416081784641168838\">🟢</tg-emoji> ON (shown in withdrawal options)' if ULTRA_STATUS else '<tg-emoji emoji-id=\"5411225014148014586\">🔴</tg-emoji> OFF (hidden from withdrawal options)'}\n"
         f"<tg-emoji emoji-id=\"5444856076954520455\">💸</tg-emoji> <b>Withdrawal:</b> {E_GREEN + ' ON' if WITHDRAWAL_STATUS else E_RED + ' OFF (users cannot withdraw)'}\n"
         f"━━━━━━━━━━━━━━━━━━\n\n"
@@ -22004,13 +22013,20 @@ async def cb_admin_change_sell_age(call: CallbackQuery, state: FSMContext):
     if call.from_user.id != ADMIN_ID:
         return
     await state.set_state(AdminState.waiting_for_sell_max_age)
-    cur = f"max {SELL_MAX_AGE_DAYS} day(s) old" if SELL_MAX_AGE_DAYS > 0 else "OFF"
+    if SELL_MAX_AGE_DAYS <= 0:
+        cur = "OFF"
+    elif SELL_MIN_AGE_DAYS > 0:
+        cur = f"{SELL_MIN_AGE_DAYS}-{SELL_MAX_AGE_DAYS} days old"
+    else:
+        cur = f"max {SELL_MAX_AGE_DAYS} day(s) old"
     await call.message.answer(
         f"{E_TIME} <b>Sell Gmail Age</b>\n"
         "━━━━━━━━━━━━━━━━━━\n\n"
         f"<b>Current:</b> {cur}\n\n"
-        "Send the <b>maximum</b> age of a sold Gmail in days, e.g. <code>2d</code> or <code>3</code>. Only Gmails at most this old can be sold; older ones are rejected.\n"
-        "Send <code>0</code> to turn the age check OFF.\n\n"
+        "Send the allowed age window in days:\n"
+        "• a <b>range</b> <code>3-14</code> - only Gmails between 3 and 14 days old are accepted\n"
+        "• a single <b>maximum</b> <code>14</code> - at most that old (no minimum)\n"
+        "• <code>0</code> to turn the age check OFF\n\n"
         "<i>The age is taken from the oldest email in the Gmail, checked with the App Password right after the "
         "App Password step. While an age is set, Sell 2FA (2FA key + App Password) is always ON.</i>",
         parse_mode=ParseMode.HTML
@@ -22020,26 +22036,38 @@ async def cb_admin_change_sell_age(call: CallbackQuery, state: FSMContext):
 async def process_change_sell_age(message: Message, state: FSMContext):
     if message.from_user.id != ADMIN_ID:
         return
-    global SELL_MAX_AGE_DAYS, TWOFA_SELL_STATUS
+    global SELL_MAX_AGE_DAYS, SELL_MIN_AGE_DAYS, TWOFA_SELL_STATUS
+    import re as _re
     raw = (message.text or "").strip().lower().replace(" ", "")
-    raw = raw[:-4] if raw.endswith("days") else raw[:-3] if raw.endswith("day") else raw[:-1] if raw.endswith("d") else raw
-    if not raw.isdigit() or not (0 <= int(raw) <= 3650):
-        await message.answer("❌ Invalid age. Send whole days like <code>2d</code>, <code>3</code>, or <code>0</code> to turn it off.",
+    raw = _re.sub(r"(days|day|d)", "", raw)
+    parts = _re.split(r"[-to~]+", raw) if raw else [""]
+    parts = [x for x in parts if x != ""]
+    ok = len(parts) in (1, 2) and all(x.isdigit() for x in parts)
+    if ok and len(parts) == 2:
+        lo, hi = int(parts[0]), int(parts[1])
+    elif ok:
+        lo, hi = 0, int(parts[0])
+    else:
+        lo = hi = -1
+    if not ok or not (0 <= lo <= hi <= 3650):
+        await message.answer("❌ Invalid age. Send a range like <code>3-14</code>, a single max like <code>14</code>, or <code>0</code> to turn it off.",
                              parse_mode=ParseMode.HTML, reply_markup=get_admin_menu_keyboard())
         await state.clear()
         return
     await state.clear()
-    SELL_MAX_AGE_DAYS = int(raw)
+    SELL_MAX_AGE_DAYS, SELL_MIN_AGE_DAYS = hi, (lo if hi > 0 else 0)
     forced = False
     async with db_pool.acquire() as conn:
         await conn.execute("INSERT INTO bot_settings (key, value) VALUES ('sell_max_age_days', $1) ON CONFLICT (key) DO UPDATE SET value = $1", str(SELL_MAX_AGE_DAYS))
+        await conn.execute("INSERT INTO bot_settings (key, value) VALUES ('sell_min_age_days', $1) ON CONFLICT (key) DO UPDATE SET value = $1", str(SELL_MIN_AGE_DAYS))
         if SELL_MAX_AGE_DAYS > 0 and not TWOFA_SELL_STATUS:
             TWOFA_SELL_STATUS = True
             forced = True
             await conn.execute("INSERT INTO bot_settings (key, value) VALUES ('twofa_sell_status', 'on') ON CONFLICT (key) DO UPDATE SET value = 'on'")
     if SELL_MAX_AGE_DAYS > 0:
-        note = (f"{E_OK} <b>Sell Gmail Age set to max {SELL_MAX_AGE_DAYS} day(s).</b>\n"
-                "Users can only sell fresh Gmails at most this old; older ones are rejected.")
+        window = f"{SELL_MIN_AGE_DAYS}-{SELL_MAX_AGE_DAYS} days old" if SELL_MIN_AGE_DAYS > 0 else f"max {SELL_MAX_AGE_DAYS} day(s) old"
+        note = (f"{E_OK} <b>Sell Gmail Age set to {window}.</b>\n"
+                "Only Gmails inside this window can be sold; others are rejected.")
         if forced:
             note += f"\n{E_LOCK} <b>Sell 2FA was OFF and has been turned ON</b> (the age check needs the App Password)."
     else:
