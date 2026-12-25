@@ -3254,6 +3254,25 @@ def _rec_strip_html(h: str) -> str:
     h = re.sub(r"(?s)<[^>]+>", " ", h)
     return html.unescape(re.sub(r"\s+", " ", h))
 
+def _rec_mail_marks(source: str) -> str:
+    """Language and Google's own type number (rfn=...) of a mail, added to its text as '[lang:tr] [rfn:302]'.
+    The number is the same in every language, so a mail is recognised even when nobody can read its words."""
+    source = source or ""
+    lang = re.search(r"<html[^>]*\blang=[\"']?([A-Za-z]{2,3})", source)
+    rfn = re.search(r"\brfn(?:%3D|=)(\d{1,6})\b", source, re.I)
+    return (f"\n[lang:{lang.group(1).lower()}]" if lang else "") + (f"\n[rfn:{rfn.group(1)}]" if rfn else "")
+
+def _cf_mail_marks(raw: str) -> str:
+    try:
+        import email
+        import email.policy
+        msg = email.message_from_string(raw or "", policy=email.policy.default)
+        parts = [msg.get_body(preferencelist=(k,)) for k in ("html", "plain")]
+        return _rec_mail_marks("\n".join(str(x.get_content() or "") for x in parts if x is not None))
+    except Exception as e:
+        print(f"[cfmail] marks error: {type(e).__name__}")
+        return ""
+
 async def rec_message_text(rec: dict, msg: dict):
     """Full text of one message (cached). None when it could not be fetched."""
     from_cf = msg.get("_src") == "cf"
@@ -3264,7 +3283,7 @@ async def rec_message_text(rec: dict, msg: dict):
         st, data = await _cf_req("/message", params={"id": str(msg.get("id"))})
         if st != 200 or not isinstance(data, dict):
             return None
-        text = f"{_cf_decode_header(data.get('subject'))}\n{_cf_mail_text(str(data.get('raw') or ''))}"
+        text = f"{_cf_decode_header(data.get('subject'))}\n{_cf_mail_text(str(data.get('raw') or ''))}{_cf_mail_marks(str(data.get('raw') or ''))}"
         if len(_REC_MSG_CACHE) > 4000:
             _REC_MSG_CACHE.clear()
         _REC_MSG_CACHE[key] = text
@@ -3274,12 +3293,13 @@ async def rec_message_text(rec: dict, msg: dict):
     if st != 200 or not isinstance(data, dict):
         return None
     text = str(data.get("text") or "")
+    h = data.get("html")
+    if isinstance(h, list):
+        h = " ".join(str(x) for x in h)
+    marks = _rec_mail_marks(f"{h or ''}\n{text}")
     if not text.strip():
-        h = data.get("html")
-        if isinstance(h, list):
-            h = " ".join(str(x) for x in h)
         text = _rec_strip_html(str(h or ""))
-    text = f"{data.get('subject') or ''}\n{text}"
+    text = f"{data.get('subject') or ''}\n{text}{marks}"
     if len(_REC_MSG_CACHE) > 4000:
         _REC_MSG_CACHE.clear()
     _REC_MSG_CACHE[key] = text
@@ -3288,7 +3308,8 @@ async def rec_message_text(rec: dict, msg: dict):
 _RX_REC_SETUP = re.compile(r"recovery email", re.I)
 
 async def recovery_check_verify(rec: dict, gmail: str):
-    """Did Google send 'Use NNNNNN to set up recovery email' naming this Gmail to the recovery inbox?
+    """Did Google send the 'Use NNNNNN to set up recovery email' mail naming this Gmail to the recovery inbox?
+    Works in every language: the same 6-digit code in subject and body + this Gmail + this recovery address.
     -> (True, mail_datetime) | (False, None) | (None, None) when the inbox could not be read."""
     _asg_at = rec.get("assigned_at")
     _floor = (_asg_at - timedelta(minutes=2)) if _asg_at else None      # a mail older than the assignment cannot belong to this task
@@ -3304,9 +3325,16 @@ async def recovery_check_verify(rec: dict, gmail: str):
         if _floor and _when and _when < _floor:
             continue
         blob = f"{m.get('subject') or ''}\n{m.get('intro') or ''}"
-        if not _RX_REC_SETUP.search(blob):
-            continue
-        if not _rec_mentions_gmail(blob, g):
+        code = re.search(r"(?<!\d)\d{6}(?!\d)", str(m.get("subject") or ""))
+        if not _RX_REC_SETUP.search(blob):            # not English
+            if not code:
+                continue
+            text = await rec_message_text(rec, m)
+            body = (text or "").split("\n", 1)[-1]
+            if not (code.group(0) in body and _rec_mentions_gmail(body, g)
+                    and str(rec.get("address") or "?").strip().lower() in body.lower()):
+                continue
+        elif not _rec_mentions_gmail(blob, g):
             text = await rec_message_text(rec, m)
             if not text or not _rec_mentions_gmail(text, g):
                 continue
@@ -3317,10 +3345,65 @@ _RX_ALERT_PASS = re.compile(r"your password was changed|password for your google
 _RX_ALERT_RECOV = re.compile(r"recovery email[^.\n]{0,80}was (?:changed|removed|deleted)", re.I)
 _RX_ALERT_AUTH = re.compile(r"authenticator app (?:was )?added", re.I)   # "Authenticator app added as sign-in step"
 
-async def recovery_scan_alerts(rec: dict, gmail: str, since=None):
+# "password was changed" in the other common languages (only the past form - never the advice "change your password")
+_RX_ALERT_PASS_INTL = re.compile("|".join((
+    r"(?:şifre|parola)\w*[^.\n]{0,60}değiştirildi", r"contraseña[^.\n]{0,80}(?:ha cambiado|se cambió|se ha cambiado|ha sido (?:cambiada|modificada))",
+    r"(?:se cambió|se ha cambiado) la contraseña", r"senha[^.\n]{0,80}foi (?:alterada|modificada)", r"mot de passe[^.\n]{0,80}a été (?:modifié|changé)",
+    r"passwor[dt][^.\n]{0,80}(?:wurde geändert|è stata (?:modificata|cambiata))", r"пароль[^.\n]{0,80}(?:был )?измен[её]н\b",
+    r"(?:sandi|kata sandi)[^.\n]{0,60}(?:telah|sudah) (?:diubah|diganti)", r"mật khẩu[^.\n]{0,80}đã (?:được )?thay đổi",
+    r"पासवर्ड[^।.\n]{0,60}(?:बदल दिया गया|बदला गया|बदल गया)", r"পাসওয়ার্ড[^।.\n]{0,60}(?:পরিবর্তন করা হয়েছে|বদলানো হয়েছে)", r"تم تغيير كلمة (?:ال)?مرور")), re.I)
+
+_ALERT_TYPES = {"252": "auth"}      # Google's type number -> pass / recov / auth / other / mixed (learned from English mails)
+_ALERT_TYPES_LOADED = [False]
+_ALERT_REASON = {"pass": "AUTO_REJECT_REASON_CREDENTIALS", "recov": "AUTO_REJECT_REASON_RECOVERY", "auth": "AUTO_REJECT_REASON_AUTHENTICATOR"}
+
+async def _alert_types_load():
+    if _ALERT_TYPES_LOADED[0]:
+        return
+    async with db_pool.acquire() as conn:
+        v = await conn.fetchval("SELECT value FROM bot_settings WHERE key='google_alert_types'")
+    try:
+        _ALERT_TYPES.update({str(k): str(x) for k, x in json.loads(v or "{}").items()})
+    except Exception:
+        pass
+    _ALERT_TYPES_LOADED[0] = True
+
+async def _alert_kind(text: str):
+    """-> 'pass' | 'recov' | 'auth' | 'other' (harmless), or None = an alert in a language / of a type nobody knows yet."""
+    try:
+        await _alert_types_load()
+    except Exception as e:
+        print(f"[recovery] alert types: {type(e).__name__}")
+    kind = ("pass" if _RX_ALERT_PASS.search(text) else "recov" if _RX_ALERT_RECOV.search(text)
+            else "auth" if _RX_ALERT_AUTH.search(text) else None)
+    lang = re.search(r"\n\[lang:([a-z]+)\]", text)
+    rfn = re.search(r"\n\[rfn:(\d+)\]", text)
+    if not lang or lang.group(1) == "en":
+        kind = kind or "other"
+        if lang and rfn:                        # an English mail teaches what this number means in every language
+            old = _ALERT_TYPES.get(rfn.group(1))
+            new = kind if old in (None, kind) else "mixed"
+            if new != old:
+                _ALERT_TYPES[rfn.group(1)] = new
+                try:
+                    async with db_pool.acquire() as conn:
+                        await conn.execute("INSERT INTO bot_settings (key, value) VALUES ('google_alert_types', $1) "
+                                           "ON CONFLICT (key) DO UPDATE SET value = $1", json.dumps(_ALERT_TYPES))
+                except Exception as e:
+                    print(f"[recovery] alert types save: {type(e).__name__}")
+        return kind
+    if kind:
+        return kind
+    if _RX_ALERT_PASS_INTL.search(text):
+        return "pass"
+    known = _ALERT_TYPES.get(rfn.group(1)) if rfn else None
+    return known if known != "mixed" else None
+
+async def recovery_scan_alerts(rec: dict, gmail: str, since=None, notes: list = None):
     """Auto-release check: did Google tell this recovery inbox that the Gmail's password / recovery email was changed,
     or that an Authenticator app (2FA) was added?
-    -> (reason | None, ok). ok=False means the inbox could not be read (nothing is proven either way)."""
+    -> (reason | None, ok). ok=False means the inbox could not be read (nothing is proven either way).
+    An alert in another language that is not understood also gives ok=False and is described in `notes`: never released unseen."""
     msgs = await rec_inbox_messages(rec, pages=10, stop_before=since)      # the inbox is shared by many Gmails
     if msgs is None:
         return None, False
@@ -3341,12 +3424,15 @@ async def recovery_scan_alerts(rec: dict, gmail: str, since=None):
             continue
         if not _rec_mentions_gmail(text, g):
             continue
-        if _RX_ALERT_PASS.search(text):
-            return AUTO_REJECT_REASON_CREDENTIALS, True
-        if _RX_ALERT_RECOV.search(text):
-            return AUTO_REJECT_REASON_RECOVERY, True
-        if _RX_ALERT_AUTH.search(text):
-            return AUTO_REJECT_REASON_AUTHENTICATOR, True     # a recovery task must not get 2FA before its release
+        kind = await _alert_kind(text)
+        if kind in _ALERT_REASON:
+            return globals()[_ALERT_REASON[kind]], True     # 'auth': a recovery task must not get 2FA before its release
+        if kind is None:
+            ok = False
+            if notes is not None:
+                lang = re.search(r"\n\[lang:([a-z]+)\]", text)
+                notes.append(f"Google sent an alert in another language ({lang.group(1) if lang else '?'}) - open the recovery inbox "
+                             f"and check it: {str(m.get('subject') or '')[:80]}")
     return None, ok
 
 async def holder_precheck_recovery_detailed(r) -> tuple:
@@ -3365,12 +3451,13 @@ async def holder_precheck_recovery_detailed(r) -> tuple:
         return [], True, ["Recovery mailbox link is missing - the recovery inbox cannot be read"]
     _vat = r.get('rec_verified_at')
     since = (_vat - timedelta(minutes=2)) if _vat else None
-    reason, ok = await recovery_scan_alerts(rec, email, since)
+    notes = []
+    reason, ok = await recovery_scan_alerts(rec, email, since, notes)
     if reason:
         return [reason], False, []
     why = []
     if not ok:
-        why.append("The recovery inbox could not be read right now")
+        why.append(notes[0] if notes else "The recovery inbox could not be read right now")
     if gstate is None:
         why.append("Gmail could not be verified - " + (gwhy[0] if gwhy else "the validator gave no answer"))
     if why:
