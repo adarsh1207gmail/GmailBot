@@ -34312,8 +34312,39 @@ from decimal import Decimal as _PDec
 PAYER_NOTIFY_INTERVAL = 3600                      # seconds between "UPI withdrawals waiting" alerts per payer
 PAYER_UTR_RE = re.compile(r"[A-Za-z0-9\-_/]{6,40}")
 PAYER_UPI_NAME = "Pay"                            # payee name inside the QR code
-PAYER_DEFAULTS = {"commission": 4.0, "min_withdraw": 50.0}
+PAYER_DEFAULTS = {"commission": 4.0, "min_withdraw": 50.0, "commission_bkash": 0.05, "min_withdraw_bkash": 2.0}
 PAYER_CFG = dict(PAYER_DEFAULTS)
+
+def payer_pat(method) -> str:
+    """SQL ILIKE pattern that matches this payer's withdrawals."""
+    return 'bKash' if str(method or 'upi').lower() == 'bkash' else 'UPI'
+
+def payer_pay_label(method) -> str:
+    return 'bKash' if str(method or 'upi').lower() == 'bkash' else 'UPI'
+
+def payer_pay_sym(method) -> str:
+    """Symbol of the currency the payer actually SENDS to the user."""
+    return '৳' if str(method or 'upi').lower() == 'bkash' else '₹'
+
+def payer_money(method, amount) -> str:
+    """Payer balance / earnings currency: USD for bKash, INR for UPI."""
+    if str(method or 'upi').lower() == 'bkash':
+        return f"${float(amount or 0):,.2f}"
+    return _rs(amount)
+
+def payer_comm_amt(method) -> float:
+    return float(PAYER_CFG.get('commission_bkash', 0.05)) if str(method or 'upi').lower() == 'bkash' else float(PAYER_CFG.get('commission', 4.0))
+
+def payer_min_amt(method) -> float:
+    return float(PAYER_CFG.get('min_withdraw_bkash', 2.0)) if str(method or 'upi').lower() == 'bkash' else float(PAYER_CFG.get('min_withdraw', 50.0))
+
+async def payer_method(payer_id: int) -> str:
+    try:
+        async with db_pool.acquire() as conn:
+            m = await conn.fetchval("SELECT method FROM payers WHERE payer_id = $1", payer_id)
+        return str(m or 'upi').lower()
+    except Exception:
+        return 'upi' 
 PAYER_RUNTIMES = {}                               # payer_id -> {"bot": Bot, "task": asyncio.Task}
 PAYER_LAST_ACTION = {}                            # (bot id, user id) -> monotonic time of last callback (anti double-click)
 
@@ -34327,6 +34358,8 @@ class PayerAdminState(StatesGroup):               # states used in the MAIN bot 
     waiting_name = State()
     waiting_commission = State()
     waiting_min_withdraw = State()
+    waiting_commission_bkash = State()
+    waiting_min_withdraw_bkash = State()
 
 def _pd(x) -> _PDec:
     return _PDec(str(round(float(x or 0), 2)))
@@ -34395,6 +34428,8 @@ async def init_payer_schema():
             )
         ''')
         await conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS ux_payer_wd_one_pending ON payer_withdrawals(payer_id) WHERE status = 'pending'")
+        await conn.execute("ALTER TABLE payers ADD COLUMN IF NOT EXISTS method TEXT DEFAULT 'upi'")
+        await conn.execute("ALTER TABLE payer_payments ADD COLUMN IF NOT EXISTS amount_usd NUMERIC(14,2) DEFAULT 0")
 
 async def load_payer_settings():
     try:
@@ -34424,7 +34459,7 @@ async def payer_save_setting(key: str, value: float):
 # UPI withdrawals that a payer may take: pending, UPI only, not owned by a wallet payout,
 # not held by another payer and not one this payer already handled / released.
 _PAYER_AVAIL_WHERE = '''
-    w.status = 'pending' AND w.method ILIKE 'UPI'
+    w.status = 'pending' AND w.method ILIKE $2
     AND COALESCE(w.payment_address, '') <> '' AND COALESCE(w.amount, 0) > 0
     AND left(COALESCE(w.payout_ref, ''), 3) <> '__w'
     AND NOT EXISTS (SELECT 1 FROM payer_payments p WHERE p.withdrawal_id = w.id AND (p.status = 'claimed' OR p.payer_id = $1))
@@ -34443,7 +34478,7 @@ def payer_bdt_amount(payout_units) -> int:
 async def payer_get_by_bot(bot_id: int):
     async with db_pool.acquire() as conn:
         r = await conn.fetchrow('''
-            SELECT p.payer_id, p.name, p.is_active, p.is_deleted, COALESCE(p.balance, 0) AS balance
+            SELECT p.payer_id, p.name, p.is_active, p.is_deleted, COALESCE(p.balance, 0) AS balance, COALESCE(p.method, 'upi') AS method
             FROM payer_bots pb JOIN payers p ON p.payer_id = pb.payer_id WHERE pb.bot_id = $1
         ''', bot_id)
     return dict(r) if r else None
@@ -34462,7 +34497,7 @@ async def payer_claim_name(withdrawal_id: int):
 
 async def payer_get_payment(pid: int, payer_id: int):
     async with db_pool.acquire() as conn:
-        r = await conn.fetchrow("SELECT * FROM payer_payments WHERE id = $1 AND payer_id = $2", pid, payer_id)
+        r = await conn.fetchrow("SELECT pp.*, COALESCE(pr.method, 'upi') AS method FROM payer_payments pp JOIN payers pr ON pr.payer_id = pp.payer_id WHERE pp.id = $1 AND pp.payer_id = $2", pid, payer_id)
     return dict(r) if r else None
 
 async def payer_claim_next(payer_id: int):
@@ -34474,16 +34509,18 @@ async def payer_claim_next(payer_id: int):
                     "SELECT id FROM payer_payments WHERE payer_id = $1 AND status = 'claimed' ORDER BY id DESC LIMIT 1", payer_id)
                 if active:
                     return active['id']
+                _method = str(await conn.fetchval("SELECT method FROM payers WHERE payer_id = $1", payer_id) or 'upi').lower()
                 w = await conn.fetchrow(
                     "SELECT w.id, w.amount, w.payment_address FROM withdrawals w WHERE " + _PAYER_AVAIL_WHERE +
-                    " ORDER BY w.id ASC LIMIT 1 FOR UPDATE OF w SKIP LOCKED", payer_id)
+                    " ORDER BY w.id ASC LIMIT 1 FOR UPDATE OF w SKIP LOCKED", payer_id, payer_pat(_method))
                 if not w:
                     return None
+                _disp = payer_bdt_amount(w['amount']) if _method == 'bkash' else payer_inr_amount(w['amount'])
                 return await conn.fetchval(
-                    "INSERT INTO payer_payments (withdrawal_id, payer_id, status, upi_id, amount_inr, commission, claimed_at) "
-                    "VALUES ($1, $2, 'claimed', $3, $4, $5, $6) RETURNING id",
-                    w['id'], payer_id, str(w['payment_address']).strip(), payer_inr_amount(w['amount']),
-                    _pd(PAYER_CFG.get("commission", 4.0)), datetime.utcnow())
+                    "INSERT INTO payer_payments (withdrawal_id, payer_id, status, upi_id, amount_inr, amount_usd, commission, claimed_at) "
+                    "VALUES ($1, $2, 'claimed', $3, $4, $5, $6, $7) RETURNING id",
+                    w['id'], payer_id, str(w['payment_address']).strip(), _disp,
+                    _pd(to_usd(w['amount'])), _pd(payer_comm_amt(_method)), datetime.utcnow())
     except asyncpg.exceptions.UniqueViolationError:
         # lost a race for the same withdrawal / the payer already got one in parallel
         async with db_pool.acquire() as conn:
@@ -34569,19 +34606,21 @@ def payer_back_kb(cb="py:home", label="🏠 Menu"):
 
 async def payer_home_payload(payer_id: int, name: str):
     async with db_pool.acquire() as conn:
+        method = str(await conn.fetchval("SELECT method FROM payers WHERE payer_id = $1", payer_id) or 'upi').lower()
         bal = await conn.fetchval("SELECT COALESCE(balance, 0) FROM payers WHERE payer_id = $1", payer_id) or 0
         done = await conn.fetchval("SELECT COUNT(*) FROM payer_payments WHERE payer_id = $1 AND status = 'paid'", payer_id) or 0
         active = await conn.fetchval("SELECT id FROM payer_payments WHERE payer_id = $1 AND status = 'claimed' LIMIT 1", payer_id)
-        avail = await conn.fetchval("SELECT COUNT(*) FROM withdrawals w WHERE " + _PAYER_AVAIL_WHERE, payer_id) or 0
+        avail = await conn.fetchval("SELECT COUNT(*) FROM withdrawals w WHERE " + _PAYER_AVAIL_WHERE, payer_id, payer_pat(method)) or 0
+    word = payer_pay_label(method)
     text = (
         f"💳 <b>PAYER CONSOLE</b>\n{WK_LINE}\n"
         f"Welcome back, <b>{_esc(name or 'Payer')}</b> 👋\n\n"
-        f"<blockquote>💰 <b>Balance:</b> <code>{_rs(bal)}</code>\n"
-        f"📥 <b>UPI withdrawals waiting:</b> <code>{avail}</code>\n"
+        f"<blockquote>💰 <b>Balance:</b> <code>{payer_money(method, bal)}</code>\n"
+        f"📥 <b>{word} withdrawals waiting:</b> <code>{avail}</code>\n"
         f"✅ <b>Payments done:</b> <code>{done}</code>\n"
-        f"🎁 <b>Commission per payment:</b> <code>{_rs(PAYER_CFG.get('commission', 4.0))}</code></blockquote>\n"
+        f"🎁 <b>Commission per payment:</b> <code>{payer_money(method, payer_comm_amt(method))}</code></blockquote>\n"
         + ("▶️ <b>You have a payment in progress.</b>\n" if active else "")
-        + "🔐 <i>Secure session • UPI payouts only</i>"
+        + f"🔐 <i>Secure session • {word} payouts only</i>"
     )
     return text, payer_menu_kb(bool(active))
 
@@ -34620,6 +34659,15 @@ async def payer_show_home(msg, py: dict, edit: bool = True):
 def payer_panel_text(p: dict, qr_ok: bool = True) -> str:
     amt = int(p['amount_inr'])
     comm = float(p.get('commission') or 0)
+    method = str(p.get('method') or 'upi').lower()
+    if method == 'bkash':
+        return (
+            f"📱 <b>bKASH PAYMENT</b>  <code>#{p['withdrawal_id']}</code>\n{WK_LINE}\n"
+            f"<blockquote>📱 <b>bKash Number:</b> <code>{_esc(p.get('upi_id'))}</code>\n"
+            f"💰 <b>Send:</b> ৳<code>{amt}</code></blockquote>\n"
+            f"🎁 <b>You earn:</b> ${float(p.get('amount_usd') or 0):,.2f} + ${comm:,.2f} commission\n{WK_LINE}\n"
+            + "<blockquote>Send money via bKash to the number above (the exact ৳ amount), then tap <b>Paid</b> and send the bKash <b>TrxID</b>.</blockquote>"
+        )
     total = amt + comm
     return (
         f"💳 <b>UPI PAYMENT</b>  <code>#{p['withdrawal_id']}</code>\n{WK_LINE}\n"
@@ -34632,8 +34680,10 @@ def payer_panel_text(p: dict, qr_ok: bool = True) -> str:
     )
 
 def payer_panel_kb(p: dict):
+    method = str(p.get('method') or 'upi').lower()
     kb = InlineKeyboardBuilder()
-    kb.button(text="Copy UPI ID", copy_text=CopyTextButton(text=str(p.get('upi_id') or '')[:256]), style="primary")
+    kb.button(text=("Copy bKash Number" if method == 'bkash' else "Copy UPI ID"),
+              copy_text=CopyTextButton(text=str(p.get('upi_id') or '')[:256]), style="primary")
     kb.button(text="Copy Amount", copy_text=CopyTextButton(text=str(int(p['amount_inr']))), style="primary")
     wk_btn(kb, "✅ Paid", f"py:paid:{p['id']}", "success")
     wk_btn(kb, "🚫 Can't Pay This", f"py:rel:{p['id']}", "danger")
@@ -34656,7 +34706,7 @@ async def payer_send_panel(pbot: Bot, chat_id: int, pid: int, payer_id: int) -> 
             await pbot.delete_message(chat_id, p['panel_msg_id'])
         except Exception:
             pass
-    png = await payer_qr_png(p['upi_id'], p['amount_inr'])
+    png = await payer_qr_png(p['upi_id'], p['amount_inr']) if str(p.get('method') or 'upi').lower() != 'bkash' else None
     if png:
         m = await pbot.send_photo(chat_id, BufferedInputFile(png, filename="upi_qr.png"), caption=payer_panel_text(p, True),
                                   parse_mode=ParseMode.HTML, reply_markup=payer_panel_kb(p), protect_content=True)
@@ -34692,7 +34742,9 @@ async def payer_finalize(pid: int, payer_id: int, utr: str) -> dict:
             await conn.execute(
                 "UPDATE transactions SET type = 'withdrawal', note = $1 WHERE user_id = $2 AND note LIKE $3",
                 "Withdrawal paid", w['user_id'], f"%Withdrawal #{wid}%")
-            credit = float(chk['amount_inr']) + float(chk['commission'] or 0)
+            _pm = str(await conn.fetchval("SELECT method FROM payers WHERE payer_id = $1", payer_id) or 'upi').lower()
+            _base = float(chk['amount_usd'] or 0) if _pm == 'bkash' else float(chk['amount_inr'])
+            credit = _base + float(chk['commission'] or 0)
             await conn.execute(
                 "UPDATE payer_payments SET status = 'paid', utr = $2, finished_at = $3 WHERE id = $1", pid, utr, now)
             balance = await conn.fetchval(
@@ -34723,7 +34775,7 @@ def payer_wd_admin_text(w: dict, status_line: str = None) -> str:
     return (
         f"💸 <b>Payer Withdrawal #{w['id']}</b>\n{WK_LINE}\n"
         f"💳 <b>Payer:</b> {_esc(w.get('name') or 'Payer')} (<code>{w['payer_id']}</code>)\n"
-        f"💰 <b>Amount:</b> <code>{_rs(w['amount'])}</code>\n"
+        f"💰 <b>Amount:</b> <code>{payer_money(w.get('method'), w['amount'])}</code>\n"
         f"🕒 <b>Requested:</b> {fmt_dt(w.get('created_at'))} IST\n"
         + (f"📍 <b>Status:</b> {status_line}\n" if status_line else "")
         + "\n<i>The amount was already deducted from the payer's balance. Pay the payer, then tap Mark Paid.</i>"
@@ -34731,7 +34783,8 @@ def payer_wd_admin_text(w: dict, status_line: str = None) -> str:
 
 async def payer_create_withdrawal(payer_id: int, amount: float) -> dict:
     amount = round(float(amount), 2)
-    min_wd = float(PAYER_CFG.get("min_withdraw", 50.0))
+    _method = await payer_method(payer_id)
+    min_wd = payer_min_amt(_method)
     if amount < max(0.01, min_wd):
         return {"state": "min", "min": min_wd}
     now = datetime.utcnow()
@@ -34750,24 +34803,25 @@ async def payer_create_withdrawal(payer_id: int, amount: float) -> dict:
             name = await conn.fetchval("SELECT name FROM payers WHERE payer_id = $1", payer_id)
     try:
         await bot.send_message(
-            ADMIN_ID, payer_wd_admin_text({"id": wd_id, "payer_id": payer_id, "name": name, "amount": amount, "created_at": now}),
+            ADMIN_ID, payer_wd_admin_text({"id": wd_id, "payer_id": payer_id, "name": name, "amount": amount, "created_at": now, "method": _method}),
             parse_mode=ParseMode.HTML, reply_markup=payer_wd_admin_kb(wd_id))
     except Exception as e:
         print(f"[payer] admin withdrawal notify failed: {e}")
     return {"state": "ok", "id": wd_id, "left": float(left)}
 
 async def _payer_withdraw_confirm(py: dict, amount: float):
+    _m = str(py.get('method') or 'upi').lower()
     async with db_pool.acquire() as conn:
         bal = float(await conn.fetchval("SELECT COALESCE(balance, 0) FROM payers WHERE payer_id = $1", py['payer_id']) or 0)
-    min_wd = float(PAYER_CFG.get("min_withdraw", 50.0))
+    min_wd = payer_min_amt(_m)
     if amount < min_wd:
-        return (f"⚠️ <b>Minimum withdrawal is {_rs(min_wd)}.</b>", payer_back_kb("py:wd", "↩️ Back"))
+        return (f"⚠️ <b>Minimum withdrawal is {payer_money(_m, min_wd)}.</b>", payer_back_kb("py:wd", "↩️ Back"))
     if amount > bal + 0.001:
-        return (f"⚠️ <b>Not enough balance.</b>\nYou have <code>{_rs(bal)}</code>.", payer_back_kb("py:wd", "↩️ Back"))
+        return (f"⚠️ <b>Not enough balance.</b>\nYou have <code>{payer_money(_m, bal)}</code>.", payer_back_kb("py:wd", "↩️ Back"))
     return (
         f"🏧 <b>CONFIRM WITHDRAWAL</b>\n{WK_LINE}\n"
-        f"💰 <b>Amount:</b> <code>{_rs(amount)}</code>\n"
-        f"💳 <b>Balance after:</b> <code>{_rs(bal - amount)}</code>\n\n"
+        f"💰 <b>Amount:</b> <code>{payer_money(_m, amount)}</code>\n"
+        f"💳 <b>Balance after:</b> <code>{payer_money(_m, bal - amount)}</code>\n\n"
         f"<blockquote>The amount is deducted now and your request goes to the admin.</blockquote>",
         payer_confirm_kb(f"py:wdy:{amount:.2f}", "py:wd", "✅ Yes, Withdraw"))
 
@@ -34834,10 +34888,12 @@ async def payer_msg_utr(message: Message, state: FSMContext, py: dict):
         await state.clear()
         await payer_show_home(message, py, edit=False)
         return
+    _m = str(py.get('method') or 'upi').lower()
+    _ref = "TrxID" if _m == 'bkash' else "UTR"
     if not PAYER_UTR_RE.fullmatch(raw):
         try:
             await message.bot.send_message(
-                message.chat.id, "⚠️ That does not look like a UTR. Send the 6–40 character UTR / reference number "
+                message.chat.id, f"⚠️ That does not look like a {_ref}. Send the 6–40 character {_ref} / reference number "
                                  "(letters and digits only).", parse_mode=ParseMode.HTML)
         except Exception:
             pass
@@ -34848,12 +34904,14 @@ async def payer_msg_utr(message: Message, state: FSMContext, py: dict):
         await payer_show_home(message, py, edit=False)
         return
     await state.update_data(utr=raw)
+    _det_label = "bKash Number" if _m == 'bkash' else "UPI ID"
+    _sym = payer_pay_sym(_m)
     await payer_edit_by_id(
         message.bot, message.chat.id, panel_mid, is_photo,
         f"⚠️ <b>CONFIRM PAYMENT</b>  <code>#{p['withdrawal_id']}</code>\n{WK_LINE}\n"
-        f"<blockquote>🏦 <b>UPI ID:</b> <code>{_esc(p['upi_id'])}</code>\n"
-        f"💰 <b>Amount:</b> ₹<code>{int(p['amount_inr'])}</code>\n"
-        f"🧾 <b>UTR:</b> <code>{_esc(raw)}</code></blockquote>\n"
+        f"<blockquote>{'📱' if _m == 'bkash' else '🏦'} <b>{_det_label}:</b> <code>{_esc(p['upi_id'])}</code>\n"
+        f"💰 <b>Amount:</b> {_sym}<code>{int(p['amount_inr'])}</code>\n"
+        f"🧾 <b>{_ref}:</b> <code>{_esc(raw)}</code></blockquote>\n"
         f"<blockquote>Confirm only if you really sent this payment. The user is told it was paid right away "
         f"and this cannot be undone.</blockquote>",
         payer_confirm_kb(f"py:utrok:{pid}", f"py:back:{pid}", "✅ Yes, I Paid"))
@@ -34868,7 +34926,8 @@ async def payer_msg_wd_amount(message: Message, state: FSMContext, py: dict):
     panel_mid = data.get("panel_mid")
     if not re.fullmatch(r"\d{1,9}(\.\d{1,2})?", raw) or float(raw) <= 0:
         try:
-            await message.bot.send_message(message.chat.id, "⚠️ Send the amount in rupees, e.g. <code>250</code>.", parse_mode=ParseMode.HTML)
+            _hint = "the amount in USD, e.g. <code>5</code>" if str(py.get('method') or 'upi').lower() == 'bkash' else "the amount in rupees, e.g. <code>250</code>"
+            await message.bot.send_message(message.chat.id, f"⚠️ Send {_hint}.", parse_mode=ParseMode.HTML)
         except Exception:
             pass
         return
@@ -34899,7 +34958,7 @@ async def payer_cb_router(call: CallbackQuery, state: FSMContext, py: dict):
         await state.clear()
         pid = await payer_claim_next(payer_id)
         if not pid:
-            await call.answer("📭 No UPI withdrawals waiting right now. You will be notified.", show_alert=True)
+            await call.answer(f"📭 No {payer_pay_label(py.get('method'))} withdrawals waiting right now. You will be notified.", show_alert=True)
             await payer_show_home(msg, py)
             return
         await call.answer("💳 Payment ready")
@@ -34925,14 +34984,15 @@ async def payer_cb_router(call: CallbackQuery, state: FSMContext, py: dict):
             done = await conn.fetchrow(
                 "SELECT COUNT(*) AS n, COALESCE(SUM(amount_inr), 0) AS paid FROM payer_payments WHERE payer_id = $1 AND status = 'paid'", payer_id)
             pend = await conn.fetchval("SELECT amount FROM payer_withdrawals WHERE payer_id = $1 AND status = 'pending'", payer_id)
+        _m = str(py.get('method') or 'upi').lower()
         text = (
             f"💰 <b>MY BALANCE</b>\n{WK_LINE}\n"
-            f"<blockquote>💳 <b>Available:</b> <code>{_rs(w['b'])}</code>\n"
-            f"📈 <b>Total earned:</b> <code>{_rs(w['t'])}</code>\n"
-            f"🏧 <b>Withdrawn:</b> <code>{_rs(w['w'])}</code></blockquote>\n"
-            f"✅ Payments done: <code>{done['n']}</code>  •  Paid out: <code>{_rs(done['paid'])}</code>\n"
-            + (f"\n⏳ <b>Pending withdrawal:</b> <code>{_rs(pend)}</code>\n" if pend else "")
-            + f"\n<i>Every payment returns the amount you paid + {_rs(PAYER_CFG.get('commission', 4.0))} commission.</i>")
+            f"<blockquote>💳 <b>Available:</b> <code>{payer_money(_m, w['b'])}</code>\n"
+            f"📈 <b>Total earned:</b> <code>{payer_money(_m, w['t'])}</code>\n"
+            f"🏧 <b>Withdrawn:</b> <code>{payer_money(_m, w['w'])}</code></blockquote>\n"
+            f"✅ Payments done: <code>{done['n']}</code>  •  Paid out: <code>{payer_pay_sym(_m)}{int(done['paid'])}</code>\n"
+            + (f"\n⏳ <b>Pending withdrawal:</b> <code>{payer_money(_m, pend)}</code>\n" if pend else "")
+            + f"\n<i>Every payment returns the amount you paid + {payer_money(_m, payer_comm_amt(_m))} commission.</i>")
         kb = InlineKeyboardBuilder()
         wk_btn(kb, "🏧 Withdraw", "py:wd", "success")
         wk_btn(kb, "🏠 Menu", "py:home", "primary")
@@ -34946,9 +35006,10 @@ async def payer_cb_router(call: CallbackQuery, state: FSMContext, py: dict):
             rows = await conn.fetch(
                 "SELECT withdrawal_id, amount_inr, commission, utr, finished_at FROM payer_payments "
                 "WHERE payer_id = $1 AND status = 'paid' ORDER BY id DESC LIMIT 10", payer_id)
+        _m = str(py.get('method') or 'upi').lower()
         if rows:
             body = "\n".join(
-                f"✅ <code>#{r['withdrawal_id']}</code> · ₹{r['amount_inr']} <b>(+{_rs(r['commission'])})</b> · "
+                f"✅ <code>#{r['withdrawal_id']}</code> · {payer_pay_sym(_m)}{r['amount_inr']} <b>(+{payer_money(_m, r['commission'])})</b> · "
                 f"<code>{_esc(r['utr'])}</code> · {fmt_dt(r['finished_at'])}" for r in rows)
         else:
             body = "<i>No payments yet. Pay your first withdrawal!</i>"
@@ -34961,26 +35022,29 @@ async def payer_cb_router(call: CallbackQuery, state: FSMContext, py: dict):
         async with db_pool.acquire() as conn:
             bal = float(await conn.fetchval("SELECT COALESCE(balance, 0) FROM payers WHERE payer_id = $1", payer_id) or 0)
             pend = await conn.fetchval("SELECT amount FROM payer_withdrawals WHERE payer_id = $1 AND status = 'pending'", payer_id)
-        min_wd = float(PAYER_CFG.get("min_withdraw", 50.0))
+        _m = str(py.get('method') or 'upi').lower()
+        min_wd = payer_min_amt(_m)
         kb = InlineKeyboardBuilder()
         if pend:
-            body = f"⏳ You already have a pending request for <code>{_rs(pend)}</code>.\n<i>Please wait — the admin will pay you.</i>"
+            body = f"⏳ You already have a pending request for <code>{payer_money(_m, pend)}</code>.\n<i>Please wait — the admin will pay you.</i>"
         elif bal < min_wd:
-            body = f"⚠️ Minimum withdrawal is <b>{_rs(min_wd)}</b>.\nKeep paying withdrawals to earn more!"
+            body = f"⚠️ Minimum withdrawal is <b>{payer_money(_m, min_wd)}</b>.\nKeep paying withdrawals to earn more!"
         else:
             body = "Choose how much to withdraw:"
-            wk_btn(kb, f"💸 Withdraw All ({_rs(bal)})", "py:wda", "success")
+            wk_btn(kb, f"💸 Withdraw All ({payer_money(_m, bal)})", "py:wda", "success")
             wk_btn(kb, "✍️ Custom Amount", "py:wdc", "primary")
         wk_btn(kb, "🏠 Menu", "py:home")
         kb.adjust(1)
-        await payer_edit(msg, f"🏧 <b>WITHDRAW BALANCE</b>\n{WK_LINE}\n💳 <b>Balance:</b> <code>{_rs(bal)}</code>   •   Min: <code>{_rs(min_wd)}</code>\n\n{body}", kb.as_markup())
+        await payer_edit(msg, f"🏧 <b>WITHDRAW BALANCE</b>\n{WK_LINE}\n💳 <b>Balance:</b> <code>{payer_money(_m, bal)}</code>   •   Min: <code>{payer_money(_m, min_wd)}</code>\n\n{body}", kb.as_markup())
         return
 
     if act == "wdc":
         await call.answer()
         await state.set_state(PayerBotState.withdraw_amount)
         await state.update_data(panel_mid=msg.message_id)
-        await payer_edit(msg, f"✍️ <b>Custom Amount</b>\n{WK_LINE}\nSend the amount (in ₹) you want to withdraw.", payer_back_kb("py:wd", "↩️ Back"))
+        _m = str(py.get('method') or 'upi').lower()
+        _cur = "USD ($)" if _m == 'bkash' else "₹"
+        await payer_edit(msg, f"✍️ <b>Custom Amount</b>\n{WK_LINE}\nSend the amount (in {_cur}) you want to withdraw.", payer_back_kb("py:wd", "↩️ Back"))
         return
 
     if act == "wda":
@@ -35000,7 +35064,7 @@ async def payer_cb_router(call: CallbackQuery, state: FSMContext, py: dict):
         res = await payer_create_withdrawal(payer_id, amount)
         st = res["state"]
         if st == "min":
-            await call.answer(f"Minimum withdrawal is {_rs(res['min'])}", show_alert=True)
+            await call.answer(f"Minimum withdrawal is {payer_money(py.get('method'), res['min'])}", show_alert=True)
             return
         if st == "pending":
             await call.answer("You already have a pending withdrawal.", show_alert=True)
@@ -35039,10 +35103,13 @@ async def payer_cb_router(call: CallbackQuery, state: FSMContext, py: dict):
         await call.answer()
         await state.set_state(PayerBotState.utr)
         await state.update_data(pid=pid, panel_mid=msg.message_id, is_photo=is_photo, utr=None)
+        _m = str(p.get('method') or 'upi').lower()
+        _ref = "TrxID" if _m == 'bkash' else "UTR"
+        _det = "bKash Number" if _m == 'bkash' else "UPI ID"
         await payer_edit(
-            msg, f"🧾 <b>SEND THE UTR</b>  <code>#{p['withdrawal_id']}</code>\n{WK_LINE}\n"
-                 f"<blockquote>🏦 <b>UPI ID:</b> <code>{_esc(p['upi_id'])}</code>\n💰 <b>Amount:</b> ₹<code>{int(p['amount_inr'])}</code></blockquote>\n"
-                 f"Type the <b>UTR / reference number</b> of your payment now.\n"
+            msg, f"🧾 <b>SEND THE {_ref}</b>  <code>#{p['withdrawal_id']}</code>\n{WK_LINE}\n"
+                 f"<blockquote>{'📱' if _m == 'bkash' else '🏦'} <b>{_det}:</b> <code>{_esc(p['upi_id'])}</code>\n💰 <b>Amount:</b> {payer_pay_sym(_m)}<code>{int(p['amount_inr'])}</code></blockquote>\n"
+                 f"Type the <b>{_ref} / reference number</b> of your payment now.\n"
                  f"<i>Haven't paid yet? Tap Go Back.</i>",
             payer_back_kb(f"py:back:{pid}", "↩️ Go Back"))
         return
@@ -35058,13 +35125,15 @@ async def payer_cb_router(call: CallbackQuery, state: FSMContext, py: dict):
         await call.answer("Recording…")
         res = await payer_finalize(pid, payer_id, utr)
         st = res["state"]
+        _m = str(py.get('method') or 'upi').lower()
+        _ref = "TrxID" if _m == 'bkash' else "UTR"
         if st == "dup":
             await state.update_data(utr=None)
             await state.set_state(PayerBotState.utr)
             await state.update_data(pid=pid, panel_mid=msg.message_id, is_photo=is_photo)
             await payer_edit(
-                msg, f"⚠️ <b>This UTR was already used</b> for another withdrawal.\n{WK_LINE}\n"
-                     f"Send the correct UTR of <b>this</b> payment.", payer_back_kb(f"py:back:{pid}", "↩️ Go Back"))
+                msg, f"⚠️ <b>This {_ref} was already used</b> for another withdrawal.\n{WK_LINE}\n"
+                     f"Send the correct {_ref} of <b>this</b> payment.", payer_back_kb(f"py:back:{pid}", "↩️ Go Back"))
             return
         await state.clear()
         if st == "gone":
@@ -35082,18 +35151,19 @@ async def payer_cb_router(call: CallbackQuery, state: FSMContext, py: dict):
         kb.adjust(2)
         await payer_edit(
             msg, f"✅ <b>PAYMENT RECORDED</b>  <code>#{res['wid']}</code>\n{WK_LINE}\n"
-                 f"<blockquote>🧾 <b>UTR:</b> <code>{_esc(utr)}</code>\n💰 <b>Paid:</b> ₹<code>{res['amount']}</code>\n"
-                 f"🎁 <b>Credited:</b> <code>{_rs(res['credit'])}</code> (+{_rs(res['commission'])} commission)\n"
-                 f"💳 <b>Balance:</b> <code>{_rs(res['balance'])}</code></blockquote>\n"
+                 f"<blockquote>🧾 <b>{_ref}:</b> <code>{_esc(utr)}</code>\n💰 <b>Paid:</b> {payer_pay_sym(_m)}<code>{res['amount']}</code>\n"
+                 f"🎁 <b>Credited:</b> <code>{payer_money(_m, res['credit'])}</code> (+{payer_money(_m, res['commission'])} commission)\n"
+                 f"💳 <b>Balance:</b> <code>{payer_money(_m, res['balance'])}</code></blockquote>\n"
                  f"<i>The user has been notified that the withdrawal is paid.</i>", kb.as_markup())
         try:
+            _det = "bKash Number" if _m == 'bkash' else "UPI ID"
             await send_admin_typed(
                 "admin_payer_payment",
                 f"💳 <b>Payer Paid a Withdrawal</b>\n{WK_LINE}\n"
                 f"💳 <b>Payer:</b> {_esc(py.get('name'))} (<code>{payer_id}</code>)\n"
-                f"🧾 <b>Withdrawal:</b> <code>#{res['wid']}</code>\n🏦 <b>UPI ID:</b> <code>{_esc(res['upi'])}</code>\n"
-                f"💰 <b>Amount:</b> ₹{res['amount']}  •  🧾 <b>UTR:</b> <code>{_esc(utr)}</code>\n"
-                f"🎁 <b>Payer credited:</b> {_rs(res['credit'])}",
+                f"🧾 <b>Withdrawal:</b> <code>#{res['wid']}</code>\n{'📱' if _m == 'bkash' else '🏦'} <b>{_det}:</b> <code>{_esc(res['upi'])}</code>\n"
+                f"💰 <b>Amount:</b> {payer_pay_sym(_m)}{res['amount']}  •  🧾 <b>{_ref}:</b> <code>{_esc(utr)}</code>\n"
+                f"🎁 <b>Payer credited:</b> {payer_money(_m, res['credit'])}",
                 parse_mode=ParseMode.HTML, disable_notification=True)
         except Exception as e:
             print(f"[payer] admin notify failed: {e}")
@@ -35206,7 +35276,7 @@ async def _payer_notify_one(payer_id: int):
         return
     async with db_pool.acquire() as conn:
         w = await conn.fetchrow(
-            "SELECT p.is_active, p.is_deleted, pb.last_notified_at, pb.notify_msg_id FROM payer_bots pb "
+            "SELECT p.is_active, p.is_deleted, COALESCE(p.method,'upi') AS method, pb.last_notified_at, pb.notify_msg_id FROM payer_bots pb "
             "JOIN payers p ON p.payer_id = pb.payer_id WHERE pb.payer_id = $1", payer_id)
         if not w or w['is_deleted'] or not w['is_active']:
             return
@@ -35215,9 +35285,10 @@ async def _payer_notify_one(payer_id: int):
             return
         if await conn.fetchval("SELECT 1 FROM payer_payments WHERE payer_id = $1 AND status = 'claimed' LIMIT 1", payer_id):
             return
-        avail = await conn.fetchval("SELECT COUNT(*) FROM withdrawals w WHERE " + _PAYER_AVAIL_WHERE, payer_id) or 0
+        avail = await conn.fetchval("SELECT COUNT(*) FROM withdrawals w WHERE " + _PAYER_AVAIL_WHERE, payer_id, payer_pat(w['method'])) or 0
     if avail <= 0:
         return
+    word = payer_pay_label(w['method'])
     pbot = rt["bot"]
     if w['notify_msg_id']:
         try:
@@ -35230,8 +35301,8 @@ async def _payer_notify_one(payer_id: int):
     try:
         m = await pbot.send_message(
             payer_id,
-            f"🔔 <b>UPI WITHDRAWALS WAITING</b>\n{WK_LINE}\n"
-            f"<blockquote>💳 <b>{avail}</b> UPI withdrawal{'s' if avail != 1 else ''} waiting to be paid.</blockquote>\n"
+            f"🔔 <b>{word.upper()} WITHDRAWALS WAITING</b>\n{WK_LINE}\n"
+            f"<blockquote>💳 <b>{avail}</b> {word} withdrawal{'s' if avail != 1 else ''} waiting to be paid.</blockquote>\n"
             f"⚡ <i>First come, first served — each withdrawal goes to one payer only.</i>",
             parse_mode=ParseMode.HTML, reply_markup=kb.as_markup())
         new_mid = m.message_id
@@ -35263,19 +35334,23 @@ async def payer_notify_loop():
 async def render_payers_list_text_and_kb():
     async with db_pool.acquire() as conn:
         payers = await conn.fetch(
-            "SELECT p.payer_id, p.name, p.is_active, pb.bot_username FROM payers p "
+            "SELECT p.payer_id, p.name, p.is_active, COALESCE(p.method,'upi') AS method, pb.bot_username FROM payers p "
             "LEFT JOIN payer_bots pb ON pb.payer_id = p.payer_id WHERE p.is_deleted = FALSE ORDER BY p.created_at ASC, p.payer_id ASC")
         pend = await conn.fetchval("SELECT COUNT(*) FROM payer_withdrawals WHERE status = 'pending'") or 0
-        queue = await conn.fetchval(
-            "SELECT COUNT(*) FROM withdrawals WHERE status = 'pending' AND method ILIKE 'UPI' "
-            "AND left(COALESCE(payout_ref, ''), 3) <> '__w' "
-            "AND NOT EXISTS (SELECT 1 FROM payer_payments p WHERE p.withdrawal_id = withdrawals.id AND p.status = 'claimed')") or 0
+        async def _q(pat):
+            return await conn.fetchval(
+                "SELECT COUNT(*) FROM withdrawals WHERE status = 'pending' AND method ILIKE $1 "
+                "AND left(COALESCE(payout_ref, ''), 3) <> '__w' "
+                "AND NOT EXISTS (SELECT 1 FROM payer_payments p WHERE p.withdrawal_id = withdrawals.id AND p.status = 'claimed')", pat) or 0
+        queue_upi = await _q('UPI')
+        queue_bk = await _q('bKash')
     head = f"💳 <b>Manage Payers</b> ({len(payers)})\n{WK_LINE}\n" if payers else f"💳 <b>Manage Payers</b>\n{WK_LINE}\n"
-    head += f"📥 <b>UPI withdrawals waiting for a payer:</b> <code>{queue}</code>\n"
+    head += f"📥 <b>Waiting for a payer:</b> 🇮🇳 UPI <code>{queue_upi}</code> • 🇧🇩 bKash <code>{queue_bk}</code>\n"
     head += ("Select a payer to manage, or add a new payer bot:" if payers else "📭 No payers yet. Tap <b>Add Payer Bot</b> to create one.")
     kb = InlineKeyboardBuilder()
     for idx, p in enumerate(payers, start=1):
-        label = f"#{idx} {p['name'] or 'Payer'}" + (f" • @{p['bot_username']}" if p['bot_username'] else "")
+        _tag = "🇧🇩" if str(p['method']).lower() == 'bkash' else "🇮🇳"
+        label = f"#{idx} {_tag} {p['name'] or 'Payer'}" + (f" • @{p['bot_username']}" if p['bot_username'] else "")
         kb.button(text=label[:60], callback_data=f"padm_view:{p['payer_id']}", style="success" if p['is_active'] else "danger")
     kb.button(text="Add Payer Bot", callback_data="padm_add", style="success")
     kb.button(text="Payer Settings", callback_data="padm_cfg", style="primary")
@@ -35304,7 +35379,7 @@ async def _padm_render_view(payer_id: int):
     async with db_pool.acquire() as conn:
         p = await conn.fetchrow(
             "SELECT p.payer_id, p.name, p.is_active, COALESCE(p.balance,0) AS balance, COALESCE(p.total_earned,0) AS earned, "
-            "COALESCE(p.total_withdrawn,0) AS withdrawn, pb.bot_username FROM payers p "
+            "COALESCE(p.total_withdrawn,0) AS withdrawn, COALESCE(p.method,'upi') AS method, pb.bot_username FROM payers p "
             "LEFT JOIN payer_bots pb ON pb.payer_id = p.payer_id WHERE p.payer_id = $1", payer_id)
         if not p:
             return None, None
@@ -35316,16 +35391,18 @@ async def _padm_render_view(payer_id: int):
         bot_line = f"@{p['bot_username']} — " + (f"{E_GREEN} Running" if payer_id in PAYER_RUNTIMES else f"{E_RED} Stopped")
     else:
         bot_line = "⚪ No bot attached"
+    _m = str(p['method']).lower()
     text = (
         f"💳 <b>Payer Control Panel</b>\n{WK_LINE}\n"
         f"🆔 <b>Payer ID:</b> <code>{p['payer_id']}</code>\n"
         f"🏷 <b>Name:</b> {_esc(p['name'])}\n"
+        f"💱 <b>Method:</b> {'🇧🇩 bKash (৳ • earns $)' if _m == 'bkash' else '🇮🇳 UPI (₹)'}\n"
         f"🤖 <b>Bot:</b> {bot_line}\n"
         f"⚡ <b>Access:</b> {E_GREEN + ' ON' if p['is_active'] else E_RED + ' OFF'}\n{WK_LINE}\n"
-        f"💰 <b>Balance:</b> <code>{_rs(p['balance'])}</code>  (earned <code>{_rs(p['earned'])}</code> • withdrawn <code>{_rs(p['withdrawn'])}</code>)\n"
-        f"✅ <b>Payments done:</b> <code>{done['n']}</code>  •  paid out <code>{_rs(done['paid'])}</code>\n"
+        f"💰 <b>Balance:</b> <code>{payer_money(_m, p['balance'])}</code>  (earned <code>{payer_money(_m, p['earned'])}</code> • withdrawn <code>{payer_money(_m, p['withdrawn'])}</code>)\n"
+        f"✅ <b>Payments done:</b> <code>{done['n']}</code>  •  paid out <code>{payer_pay_sym(_m)}{int(done['paid'])}</code>\n"
         f"📌 <b>Payment in progress:</b> "
-        + (f"#{claim['withdrawal_id']} (₹{claim['amount_inr']})" if claim else "No")
+        + (f"#{claim['withdrawal_id']} ({payer_pay_sym(_m)}{int(claim['amount_inr'])})" if claim else "No")
     )
     kb = InlineKeyboardBuilder()
     kb.button(**(bk("🔴", "Turn Payer OFF") if p['is_active'] else bk("🟢", "Turn Payer ON")), callback_data=f"padm_tog:{payer_id}")
@@ -35514,8 +35591,23 @@ async def padm_got_payer_id(message: Message, state: FSMContext):
     await message.answer(f"➕ <b>Add Payer Bot</b> — Step 3/3\n{WK_LINE}\nSend a <b>display name</b> for this payer.",
                          parse_mode=ParseMode.HTML, reply_markup=kb.as_markup())
 
-async def _padm_finish(target: Message, state: FSMContext, name: str):
+async def _padm_ask_method(target: Message, state: FSMContext, name: str):
+    await state.update_data(pending_name=name)
+    kb = InlineKeyboardBuilder()
+    kb.button(text="🇮🇳 UPI (pays ₹)", callback_data="padm_m:upi", style="primary")
+    kb.button(text="🇧🇩 bKash (pays ৳)", callback_data="padm_m:bkash", style="primary")
+    kb.button(text="Cancel", icon_custom_emoji_id="5210952531676504517", callback_data="padm_back", style="danger")
+    kb.adjust(1)
+    await target.answer(
+        f"➕ <b>Add Payer Bot</b> — Payout method\n{WK_LINE}\n"
+        f"Which method will this bot settle?\n\n"
+        f"<i>UPI withdrawals are paid in ₹ and the payer earns in ₹. "
+        f"bKash withdrawals are paid in ৳ and the payer earns in $.</i>",
+        parse_mode=ParseMode.HTML, reply_markup=kb.as_markup())
+
+async def _padm_finish(target: Message, state: FSMContext, name: str, method: str = "upi"):
     data = await state.get_data()
+    method = 'bkash' if str(method).lower() == 'bkash' else 'upi'
     await state.clear()
     pid, token = data.get("payer_id"), data.get("token")
     if not pid or not token:
@@ -35525,8 +35617,8 @@ async def _padm_finish(target: Message, state: FSMContext, name: str):
     async with db_pool.acquire() as conn:
         async with conn.transaction():
             await conn.execute(
-                "INSERT INTO payers (payer_id, name, is_active, is_deleted) VALUES ($1, $2, TRUE, FALSE) "
-                "ON CONFLICT (payer_id) DO UPDATE SET name = EXCLUDED.name, is_active = TRUE, is_deleted = FALSE", pid, name)
+                "INSERT INTO payers (payer_id, name, is_active, is_deleted, method) VALUES ($1, $2, TRUE, FALSE, $3) "
+                "ON CONFLICT (payer_id) DO UPDATE SET name = EXCLUDED.name, is_active = TRUE, is_deleted = FALSE, method = EXCLUDED.method", pid, name, method)
             await conn.execute(
                 "INSERT INTO payer_bots (payer_id, token, bot_id, bot_username, bot_name) VALUES ($1, $2, $3, $4, $5) "
                 "ON CONFLICT (payer_id) DO UPDATE SET token = EXCLUDED.token, bot_id = EXCLUDED.bot_id, bot_username = EXCLUDED.bot_username, "
@@ -35546,7 +35638,7 @@ async def _padm_finish(target: Message, state: FSMContext, name: str):
             welcomed = False
     await target.answer(
         f"{E_OK if ok else E_NO} <b>Payer {'added & bot is running' if ok else 'saved, but the bot failed to start'}</b>\n{WK_LINE}\n"
-        f"💳 <b>Name:</b> {_esc(name)}\n🆔 <b>Payer ID:</b> <code>{pid}</code>\n🤖 <b>Bot:</b> @{_esc(data.get('bot_username'))}\n\n"
+        f"💳 <b>Name:</b> {_esc(name)}\n🆔 <b>Payer ID:</b> <code>{pid}</code>\n💱 <b>Method:</b> {'🇧🇩 bKash (৳)' if method == 'bkash' else '🇮🇳 UPI (₹)'}\n🤖 <b>Bot:</b> @{_esc(data.get('bot_username'))}\n\n"
         + ("📨 Welcome panel sent to the payer." if welcomed else
            f"ℹ️ Ask the payer to open @{_esc(data.get('bot_username'))} and press <b>Start</b>."),
         parse_mode=ParseMode.HTML)
@@ -35555,28 +35647,39 @@ async def _padm_finish(target: Message, state: FSMContext, name: str):
 async def padm_got_name(message: Message, state: FSMContext):
     if message.from_user.id != ADMIN_ID:
         return
-    await _padm_finish(message, state, " ".join((message.text or "").split()))
+    await _padm_ask_method(message, state, " ".join((message.text or "").split()))
 
 @dp.callback_query(F.data == "padm_skipname", StateFilter(PayerAdminState.waiting_name))
 async def cb_padm_skipname(call: CallbackQuery, state: FSMContext):
     if call.from_user.id != ADMIN_ID:
         return
     await call.answer()
-    await _padm_finish(call.message, state, "")
+    await _padm_ask_method(call.message, state, "")
+
+@dp.callback_query(F.data.startswith("padm_m:"), StateFilter(PayerAdminState.waiting_name))
+async def cb_padm_method(call: CallbackQuery, state: FSMContext):
+    if call.from_user.id != ADMIN_ID:
+        return
+    await call.answer()
+    method = call.data.split(":", 1)[1]
+    data = await state.get_data()
+    await _padm_finish(call.message, state, data.get("pending_name", ""), method)
 
 # ---------- settings: commission + minimum payer withdrawal ----------
 def _padm_cfg_text_kb():
     text = (
         f"⚙️ <b>Payer Settings</b>\n{WK_LINE}\n"
-        f"🎁 <b>Commission per payment:</b> <code>{_rs(PAYER_CFG.get('commission', 4.0))}</code>\n"
-        f"🏧 <b>Minimum payer withdrawal:</b> <code>{_rs(PAYER_CFG.get('min_withdraw', 50.0))}</code>\n\n"
-        f"<i>A payer's balance is credited with the amount he paid + the commission, after every payment.</i>"
+        f"🇮🇳 <b>UPI</b> — commission <code>{_rs(PAYER_CFG.get('commission', 4.0))}</code> • min withdraw <code>{_rs(PAYER_CFG.get('min_withdraw', 50.0))}</code>\n"
+        f"🇧🇩 <b>bKash</b> — commission <code>${float(PAYER_CFG.get('commission_bkash', 0.05)):,.2f}</code> • min withdraw <code>${float(PAYER_CFG.get('min_withdraw_bkash', 2.0)):,.2f}</code>\n\n"
+        f"<i>A payer's balance is credited with the amount he paid + the commission. UPI payers earn in ₹, bKash payers in $.</i>"
     )
     kb = InlineKeyboardBuilder()
-    kb.button(text="Change Commission", callback_data="padm_cfg_c", style="primary")
-    kb.button(text="Change Min Withdraw", callback_data="padm_cfg_m", style="primary")
+    kb.button(text="UPI Commission (₹)", callback_data="padm_cfg_c", style="primary")
+    kb.button(text="UPI Min (₹)", callback_data="padm_cfg_m", style="primary")
+    kb.button(text="bKash Commission ($)", callback_data="padm_cfg_cb", style="primary")
+    kb.button(text="bKash Min ($)", callback_data="padm_cfg_mb", style="primary")
     kb.button(text="Back to Payers", icon_custom_emoji_id="5875082500023258804", callback_data="padm_back")
-    kb.adjust(1)
+    kb.adjust(2, 2, 1)
     return text, kb.as_markup()
 
 @dp.callback_query(F.data == "padm_cfg")
@@ -35633,7 +35736,41 @@ async def padm_got_commission(message: Message, state: FSMContext):
 async def padm_got_min_withdraw(message: Message, state: FSMContext):
     if message.from_user.id != ADMIN_ID:
         return
-    await _padm_cfg_save(message, state, "min_withdraw", 1, 1000000, "Minimum withdrawal")
+    await _padm_cfg_save(message, state, "min_withdraw", 1, 1000000, "UPI minimum withdrawal")
+
+@dp.callback_query(F.data == "padm_cfg_cb")
+async def cb_padm_cfg_cb(call: CallbackQuery, state: FSMContext):
+    if call.from_user.id != ADMIN_ID:
+        return
+    await call.answer()
+    await state.set_state(PayerAdminState.waiting_commission_bkash)
+    await call.message.edit_text(
+        f"🇧🇩 <b>bKash commission per payment</b>\n{WK_LINE}\nCurrent: <code>${float(PAYER_CFG.get('commission_bkash', 0.05)):,.2f}</code>\n\n"
+        f"Send the new commission in <b>USD $</b> (e.g. <code>0.05</code>). Send <code>0</code> for no commission.",
+        parse_mode=ParseMode.HTML, reply_markup=_padm_cancel_kb())
+
+@dp.callback_query(F.data == "padm_cfg_mb")
+async def cb_padm_cfg_mb(call: CallbackQuery, state: FSMContext):
+    if call.from_user.id != ADMIN_ID:
+        return
+    await call.answer()
+    await state.set_state(PayerAdminState.waiting_min_withdraw_bkash)
+    await call.message.edit_text(
+        f"🇧🇩 <b>bKash minimum payer withdrawal</b>\n{WK_LINE}\nCurrent: <code>${float(PAYER_CFG.get('min_withdraw_bkash', 2.0)):,.2f}</code>\n\n"
+        f"Send the new minimum in <b>USD $</b> (e.g. <code>2</code>).",
+        parse_mode=ParseMode.HTML, reply_markup=_padm_cancel_kb())
+
+@dp.message(StateFilter(PayerAdminState.waiting_commission_bkash), F.text)
+async def padm_got_commission_bkash(message: Message, state: FSMContext):
+    if message.from_user.id != ADMIN_ID:
+        return
+    await _padm_cfg_save(message, state, "commission_bkash", 0, 1000, "bKash commission")
+
+@dp.message(StateFilter(PayerAdminState.waiting_min_withdraw_bkash), F.text)
+async def padm_got_min_withdraw_bkash(message: Message, state: FSMContext):
+    if message.from_user.id != ADMIN_ID:
+        return
+    await _padm_cfg_save(message, state, "min_withdraw_bkash", 0, 1000000, "bKash minimum withdrawal")
 
 # ---------- payer withdrawals (their balance -> admin pays them) ----------
 @dp.callback_query(F.data == "padm_wds")
@@ -35643,7 +35780,7 @@ async def cb_padm_wds(call: CallbackQuery):
     await call.answer()
     async with db_pool.acquire() as conn:
         rows = await conn.fetch(
-            "SELECT w.id, w.payer_id, w.amount, w.created_at, p.name FROM payer_withdrawals w "
+            "SELECT w.id, w.payer_id, w.amount, w.created_at, p.name, COALESCE(p.method,'upi') AS method FROM payer_withdrawals w "
             "LEFT JOIN payers p ON p.payer_id = w.payer_id WHERE w.status = 'pending' ORDER BY w.id ASC LIMIT 20")
     if not rows:
         await call.message.answer("📭 No pending payer withdrawals.")
@@ -35665,11 +35802,12 @@ async def cb_pyw_ok(call: CallbackQuery):
         await call.answer("Already processed.", show_alert=True)
         return
     await call.answer("Marked as paid")
+    _m = await payer_method(w['payer_id'])
     try:
         await call.message.edit_text(call.message.html_text + f"\n\n{E_OK} <b>Marked paid</b>", parse_mode=ParseMode.HTML, reply_markup=None)
     except Exception:
         pass
-    await payer_send_to(w['payer_id'], f"✅ <b>Withdrawal completed</b>\nYour request <code>#{wd_id}</code> for <code>{_rs(w['amount'])}</code> was marked as paid by the admin.")
+    await payer_send_to(w['payer_id'], f"✅ <b>Withdrawal completed</b>\nYour request <code>#{wd_id}</code> for <code>{payer_money(_m, w['amount'])}</code> was marked as paid by the admin.")
 
 @dp.callback_query(F.data.startswith("pyw_no:"))
 async def cb_pyw_no(call: CallbackQuery):
@@ -35685,11 +35823,12 @@ async def cb_pyw_no(call: CallbackQuery):
         await call.answer("Already processed.", show_alert=True)
         return
     await call.answer("Rejected & refunded")
+    _m = await payer_method(w['payer_id'])
     try:
         await call.message.edit_text(call.message.html_text + f"\n\n{E_NO} <b>Rejected — balance refunded</b>", parse_mode=ParseMode.HTML, reply_markup=None)
     except Exception:
         pass
-    await payer_send_to(w['payer_id'], f"❌ <b>Withdrawal rejected</b>\nYour request <code>#{wd_id}</code> was rejected. <code>{_rs(w['amount'])}</code> was returned to your balance.")
+    await payer_send_to(w['payer_id'], f"❌ <b>Withdrawal rejected</b>\nYour request <code>#{wd_id}</code> was rejected. <code>{payer_money(_m, w['amount'])}</code> was returned to your balance.")
 
 
 
