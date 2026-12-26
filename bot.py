@@ -11113,7 +11113,7 @@ async def admin_cmd_list_hidden_commands(message: Message, state: FSMContext):
         f"• <code>/sent pending</code> — send <b>all</b> pending Gmails straight to the Holder &amp; post their credentials (+ .txt file if more than 38)\n"
         f"• <code>/adduser 123456789 gmail password</code> — assign <b>one existing Gmail task</b> to a user (must not be Pending / Holder / Released); the user is notified\n"
         f"• <code>/clear all</code> — wipe every user's <b>main balance</b> to 0 (two confirmations required)\n"
-        f"• <code>/file</code> — .xlsx with <b>Gmail + App Password</b> of all Sell Gmails (Pending, Holder, Paid)\n"
+        f"• <code>/file</code> — checks the App Password of all Sell Gmails (Pending, Holder, Paid), then <b>Confirm</b> → .xlsx. Nothing is rejected\n"
         f"• <code>/text</code> — Holder + Pending Gmails as <code>gmail:password:2fakey:app-password</code> lines with a summary first (each Gmail only once)\n"
         f"• <code>/give</code> — Gmails <b>currently in the Holder</b>: pick <b>2FA task | Recovery task | Sell Gmail</b>, output uses your own line format (<code>{{gmail}} {{password}} {{2fa}} {{app}} {{recovery}} {{inbox}} {{link}}</code>, change it with <b>Edit format</b>). Each Gmail only once\n"
         f"• <code>/paid</code> — same for <b>Released &amp; Paid</b> Gmails; never lists a Gmail that <code>/give</code> already gave\n"
@@ -23821,47 +23821,134 @@ async def file_precheck(email: str, app_password: str):
     return False, reason
 
 FILE_STATUSES = {"pending_review": "Pending", "in_holder": "In Holder", "released": "Paid"}
+FILE_LISTS = {}              # {token: {"rows": [(gmail, app password)], "at": time}} - checked, waiting for Confirm
+FILE_LIST_TTL = 6 * 3600
+FILE_RETRY_SECONDS = 2
+_FILE_LOCK = asyncio.Lock()
 
 @dp.message(Command("file"), StateFilter("*"))
 async def admin_file_command(message: Message, state: FSMContext):
-    """/file -> .xlsx (Gmail | App Password) of ALL Sell Gmails: Pending + Holder + Paid, every time.
-    Nothing is checked, rejected or marked. A rejected Gmail was not bought: it stays the user's, so it is only counted."""
+    """/file -> checks the App Password of ALL Sell Gmails (Pending + Holder + Paid), then Confirm sends the .xlsx.
+    Only a report: no Gmail is ever rejected, moved or marked. A rejected Gmail was not bought: it is only counted."""
     if message.from_user.id != ADMIN_ID:
         return
+    if _FILE_LOCK.locked():
+        await message.answer(f"{E_TIME} A /file check is already running - wait for it to finish.", parse_mode=ParseMode.HTML)
+        return
     await state.clear()
+    async with _FILE_LOCK:
+        try:
+            await run_file_check(message)
+        except Exception as e:
+            print(f"/file error: {e}")
+            traceback.print_exc()
+            await message.answer(f"{E_NO} <b>/file failed:</b> <code>{_esc(e)}</code>", parse_mode=ParseMode.HTML)
+
+async def run_file_check(message: Message):
+    async with db_pool.acquire() as conn:
+        rows = await conn.fetch("SELECT email, app_password, status FROM holds WHERE kind='sell' ORDER BY id ASC")
+    items, rejected, no_app = {}, set(), set()
+    for r in rows:
+        key = normalize_gmail(r['email'])
+        if not key:
+            continue
+        if r['status'] not in FILE_STATUSES:
+            rejected.add(key)
+            continue
+        pw = clean_app_password(r['app_password'])
+        if pw:
+            items[key] = (pw, r['status'])          # the newest submission of a Gmail wins
+        else:
+            no_app.add(key)
+    rejected -= set(items) | no_app
+    no_app -= set(items)
+    notes = ([f"• {len(rejected)} rejected - not included (not bought)"] if rejected else []) + (
+        [f"• {len(no_app)} without an App Password"] if no_app else [])
+    if not items:
+        await message.answer(f"{E_EMPTY} <b>No Sell Gmail with an App Password yet.</b>" + "".join("\n" + n for n in notes), parse_mode=ParseMode.HTML)
+        return
+
+    total = len(items)
+    mid = await _flow_edit(message.chat.id, None, f"{E_TIME} <b>Checking App Passwords...</b> 0/{total}", None)
+    results, last_edit = {}, [time.time()]
+    sem = asyncio.Semaphore(FILE_EXPORT_WORKERS)
+
+    async def one(gmail, pw):
+        async with sem:
+            res = await holder_app_password_state(gmail, pw)
+            if res is None:                         # no answer: one more try
+                await asyncio.sleep(FILE_RETRY_SECONDS)
+                res = await holder_app_password_state(gmail, pw)
+            results[gmail] = res
+            if time.time() - last_edit[0] >= 2 and len(results) < total:
+                last_edit[0] = time.time()
+                try:
+                    await bot.edit_message_text(text=f"{E_TIME} <b>Checking App Passwords...</b> {len(results)}/{total}",
+                                                chat_id=message.chat.id, message_id=mid, parse_mode=ParseMode.HTML)
+                except Exception:
+                    pass
+    await asyncio.gather(*(one(g, v[0]) for g, v in items.items()))
+
+    good = [(g, v[0]) for g, v in items.items() if results[g] is True]
+    invalid = [g for g in items if results[g] is False]
+    unknown = [g for g in items if results[g] is None]
+    lines = [f"{E_HOLDER} <b>/file check finished</b>", "━━━━━━━━━━━━━━━━━━", f"{E_OK} <b>Working:</b> <code>{len(good)}</code> of <code>{total}</code>"]
+    lines += [f"• {label}: <code>{n}</code>" for st, label in FILE_STATUSES.items() if (n := sum(1 for g, _pw in good if items[g][1] == st))]
+    for title, icon, group in (("App Password invalid", E_NO, invalid), ("No answer from Google", E_WARN, unknown)):
+        if group:
+            lines += ["", f"{icon} <b>{title}:</b> <code>{len(group)}</code>"]
+            lines += [f"• <code>{_esc(g)}</code> ({FILE_STATUSES[items[g][1]]})" for g in group[:15]]
+            if len(group) > 15:
+                lines.append(f"…and {len(group) - 15} more")
+    if notes:
+        lines += [""] + notes
+    lines += ["", "<i>Nothing was rejected or changed.</i>"]
+    kb = None
+    if good:
+        for k in [k for k, v in FILE_LISTS.items() if time.time() - v["at"] > FILE_LIST_TTL]:
+            FILE_LISTS.pop(k, None)
+        token = secrets.token_hex(4)
+        FILE_LISTS[token] = {"rows": good, "at": time.time()}
+        lines.append(f"Tap <b>Confirm</b> to get the .xlsx with the <b>{len(good)}</b> working Gmail(s).")
+        kb = InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text=f"Confirm ({len(good)})", icon_custom_emoji_id=ICON_OK, callback_data=f"file_ok:{token}", style="success")],
+            [InlineKeyboardButton(text="Cancel", icon_custom_emoji_id=ICON_CANCEL, callback_data=f"file_no:{token}", style="danger")]])
+    await _flow_edit(message.chat.id, mid, "\n".join(lines), kb)
+
+@dp.callback_query(F.data.startswith("file_ok:"))
+async def cb_file_confirm(call: CallbackQuery):
+    if call.from_user.id != ADMIN_ID:
+        await call.answer()
+        return
+    token = call.data.split(":", 1)[1]
+    entry = FILE_LISTS.pop(token, None)             # taken out first, so a double tap sends one file
+    if not entry or time.time() - entry["at"] > FILE_LIST_TTL:
+        await call.answer("This check is too old. Send /file again.", show_alert=True)
+        return
+    await call.answer("Generating the file...")
+    n = len(entry["rows"])
     try:
-        async with db_pool.acquire() as conn:
-            rows = await conn.fetch("SELECT email, app_password, status FROM holds WHERE kind='sell' ORDER BY id ASC")
-        items, rejected, no_app = {}, set(), set()
-        for r in rows:
-            key = normalize_gmail(r['email'])
-            if not key:
-                continue
-            if r['status'] not in FILE_STATUSES:
-                rejected.add(key)
-                continue
-            pw = clean_app_password(r['app_password'])
-            if pw:
-                items[key] = (pw, r['status'])          # the newest submission of a Gmail wins
-            else:
-                no_app.add(key)
-        rejected -= set(items) | no_app
-        no_app -= set(items)
-        notes = ([f"• {len(rejected)} rejected - not included (not bought)"] if rejected else []) + (
-            [f"• {len(no_app)} without an App Password"] if no_app else [])
-        if not items:
-            await message.answer(f"{E_EMPTY} <b>No Sell Gmail with an App Password yet.</b>" + "".join("\n" + n for n in notes), parse_mode=ParseMode.HTML)
-            return
-        counts = [f"• {label}: <code>{n}</code>" for st, label in FILE_STATUSES.items() if (n := sum(1 for v in items.values() if v[1] == st))]
-        stamp = datetime.utcnow().strftime("%Y%m%d_%H%M%S")
-        await message.answer_document(
-            BufferedInputFile(build_simple_xlsx([(g, v[0]) for g, v in items.items()]), filename=f"sell_gmail_app_{len(items)}_{stamp}.xlsx"),
-            caption=f"{E_OK} <b>{len(items)} Sell Gmail(s)</b> - Gmail + App Password\n\n" + "\n".join(counts + notes),
-            parse_mode=ParseMode.HTML)
+        await call.message.answer_document(
+            BufferedInputFile(build_simple_xlsx(entry["rows"]), filename=f"sell_gmail_app_{n}_{datetime.utcnow().strftime('%Y%m%d_%H%M%S')}.xlsx"),
+            caption=f"{E_OK} <b>{n} Sell Gmail(s)</b> - Gmail + App Password (checked)", parse_mode=ParseMode.HTML)
     except Exception as e:
-        print(f"/file error: {e}")
-        traceback.print_exc()
-        await message.answer(f"{E_NO} <b>/file failed:</b> <code>{_esc(e)}</code>", parse_mode=ParseMode.HTML)
+        print(f"/file send error: {e}")
+        FILE_LISTS[token] = entry
+        await call.message.answer(f"{E_NO} <b>The file could not be sent.</b> Tap Confirm again.", parse_mode=ParseMode.HTML)
+        return
+    try:
+        await call.message.edit_reply_markup(reply_markup=None)
+    except Exception:
+        pass
+
+@dp.callback_query(F.data.startswith("file_no:"))
+async def cb_file_cancel(call: CallbackQuery):
+    if call.from_user.id != ADMIN_ID:
+        await call.answer()
+        return
+    FILE_LISTS.pop(call.data.split(":", 1)[1], None)
+    await call.answer("Cancelled")
+    await _flow_edit(call.message.chat.id, call.message.message_id, f"{E_NO} <b>/file cancelled.</b> Nothing was changed.", None)
 
 # ====================================================================================================
 # /text  ->  Holder + Pending Gmails as plain text lines  gmail:password:2fakey:app-password  (each Gmail only once)
