@@ -20100,7 +20100,19 @@ async def ama_file(message: Message, state: FSMContext):
     await ama_preview(message, state, rows)
 
 def ama_text_rows(text: str) -> list:
-    return [[c.strip(' "') for c in re.split(r"[|:;,\t]", ln) if c.strip(' "')] for ln in (text or "").splitlines() if ln.strip()]
+    """Splits each line by ONE separator: the one right after the Gmail (| tab ; , or :). The password may contain any of the other characters, and
+    even the separator itself: the first field is the Gmail, the last two are the 2FA key and the App Password."""
+    out = []
+    for ln in (text or "").splitlines():
+        ln = ln.strip()
+        hit = re.match(r"[^@]*@[\w.]+\"? *([|\t;,:])", ln)
+        sep = hit.group(1) if hit else None
+        cells = [c.strip() for c in ln.split(sep)] if sep else [ln]
+        if len(cells) > 4:
+            cells = [cells[0], sep.join(ln.split(sep)[1:-2]).strip(), cells[-2], cells[-1]]
+        if ln:
+            out.append([c.strip('"') if i != 1 else c for i, c in enumerate(cells) if c])
+    return out
 
 @dp.message(_ADMIN, StateFilter(AutoState.assign_file), F.text, ~F.text.startswith("/"), ~F.text.in_(MENU_BUTTONS))
 async def ama_text(message: Message, state: FSMContext):
