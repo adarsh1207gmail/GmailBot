@@ -11113,7 +11113,7 @@ async def admin_cmd_list_hidden_commands(message: Message, state: FSMContext):
         f"• <code>/sent pending</code> — send <b>all</b> pending Gmails straight to the Holder &amp; post their credentials (+ .txt file if more than 38)\n"
         f"• <code>/adduser 123456789 gmail password</code> — assign <b>one existing Gmail task</b> to a user (must not be Pending / Holder / Released); the user is notified\n"
         f"• <code>/clear all</code> — wipe every user's <b>main balance</b> to 0 (two confirmations required)\n"
-        f"• <code>/file</code> — checks the App Password of all Sell Gmails (Pending, Holder, Paid), then <b>Confirm</b> → .xlsx. Nothing is rejected\n"
+        f"• <code>/file</code> — checks the App Password of all Sell Gmails (Pending, Holder, Paid), then <b>Confirm</b> → .xlsx (rejected Gmails on a second sheet). Nothing is rejected\n"
         f"• <code>/text</code> — Holder + Pending Gmails as <code>gmail:password:2fakey:app-password</code> lines with a summary first (each Gmail only once)\n"
         f"• <code>/give</code> — Gmails <b>currently in the Holder</b>: pick <b>2FA task | Recovery task | Sell Gmail</b>, output uses your own line format (<code>{{gmail}} {{password}} {{2fa}} {{app}} {{recovery}} {{inbox}} {{link}}</code>, change it with <b>Edit format</b>). Each Gmail only once\n"
         f"• <code>/paid</code> — same for <b>Released &amp; Paid</b> Gmails; never lists a Gmail that <code>/give</code> already gave\n"
@@ -24047,38 +24047,44 @@ def _xlsx_cell(ref: str, value: str, style: int = 0) -> str:
     s_attr = f' s="{style}"' if style else ""
     return f'<c r="{ref}" t="inlineStr"{s_attr}><is><t xml:space="preserve">{safe}</t></is></c>'
 
-def build_simple_xlsx(rows: list, headers: tuple = ("Gmail", "App Password"), sheet_name: str = "Gmails") -> bytes:
-    """Writes a real .xlsx (one row per item) using only the standard library - no openpyxl needed.
+def build_simple_xlsx(rows: list, headers: tuple = ("Gmail", "App Password"), sheet_name: str = "Gmails",
+                      extra_sheets: tuple = ()) -> bytes:
+    """extra_sheets: more tabs after the first one, each as (sheet_name, headers, rows).
+    Writes a real .xlsx (one row per item) using only the standard library - no openpyxl needed.
     Every value is stored as text, so an App Password can never be turned into a number/date by Excel."""
     letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
-    sheet_rows = []
-    if headers:
-        cells = "".join(_xlsx_cell(f"{letters[i]}1", h, 1) for i, h in enumerate(headers))
-        sheet_rows.append(f'<row r="1">{cells}</row>')
-    start = 2 if headers else 1
-    for n, row in enumerate(rows, start=start):
-        cells = "".join(_xlsx_cell(f"{letters[i]}{n}", v) for i, v in enumerate(row))
-        sheet_rows.append(f'<row r="{n}">{cells}</row>')
-
-    ncols = len(headers) if headers else (len(rows[0]) if rows else 1)
     widths = [38, 24, 24, 24]
-    cols_xml = "".join(
-        f'<col min="{i + 1}" max="{i + 1}" width="{widths[i] if i < len(widths) else 24}" customWidth="1"/>'
-        for i in range(ncols)
-    )
-    sheet_xml = (
-        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
-        '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
-        f'<cols>{cols_xml}</cols><sheetData>{"".join(sheet_rows)}</sheetData></worksheet>'
-    )
-    safe_name = html.escape(re.sub(r"[\\/*?:\[\]]", "", sheet_name)[:31] or "Sheet1", quote=True)
+    sheets = []          # [(safe tab name, worksheet xml)]
+    for name, head, data in ((sheet_name, headers, rows),) + tuple(extra_sheets):
+        sheet_rows = []
+        if head:
+            cells = "".join(_xlsx_cell(f"{letters[i]}1", h, 1) for i, h in enumerate(head))
+            sheet_rows.append(f'<row r="1">{cells}</row>')
+        start = 2 if head else 1
+        for n, row in enumerate(data, start=start):
+            cells = "".join(_xlsx_cell(f"{letters[i]}{n}", v) for i, v in enumerate(row))
+            sheet_rows.append(f'<row r="{n}">{cells}</row>')
+
+        ncols = len(head) if head else (len(data[0]) if data else 1)
+        cols_xml = "".join(
+            f'<col min="{i + 1}" max="{i + 1}" width="{widths[i] if i < len(widths) else 24}" customWidth="1"/>'
+            for i in range(ncols)
+        )
+        sheet_xml = (
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+            f'<cols>{cols_xml}</cols><sheetData>{"".join(sheet_rows)}</sheetData></worksheet>'
+        )
+        safe_name = html.escape(re.sub(r"[\\/*?:\[\]]", "", name)[:31] or f"Sheet{len(sheets) + 1}", quote=True)
+        sheets.append((safe_name, sheet_xml))
     content_types = (
         '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
         '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
         '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
         '<Default Extension="xml" ContentType="application/xml"/>'
         '<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>'
-        '<Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>'
+        + "".join(f'<Override PartName="/xl/worksheets/sheet{i}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>'
+                  for i in range(1, len(sheets) + 1)) +
         '<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>'
         '</Types>'
     )
@@ -24092,13 +24098,15 @@ def build_simple_xlsx(rows: list, headers: tuple = ("Gmail", "App Password"), sh
         '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
         '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
         'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
-        f'<sheets><sheet name="{safe_name}" sheetId="1" r:id="rId1"/></sheets></workbook>'
+        '<sheets>' + "".join(f'<sheet name="{name}" sheetId="{i}" r:id="rId{i}"/>' for i, (name, _x) in enumerate(sheets, 1)) +
+        '</sheets></workbook>'
     )
     workbook_rels = (
         '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
         '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
-        '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>'
-        '<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>'
+        + "".join(f'<Relationship Id="rId{i}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet{i}.xml"/>'
+                  for i in range(1, len(sheets) + 1)) +
+        f'<Relationship Id="rId{len(sheets) + 1}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>'
         '</Relationships>'
     )
     styles = (
@@ -24121,7 +24129,8 @@ def build_simple_xlsx(rows: list, headers: tuple = ("Gmail", "App Password"), sh
         zf.writestr("xl/workbook.xml", workbook)
         zf.writestr("xl/_rels/workbook.xml.rels", workbook_rels)
         zf.writestr("xl/styles.xml", styles)
-        zf.writestr("xl/worksheets/sheet1.xml", sheet_xml)
+        for i, (_name, sheet_xml) in enumerate(sheets, 1):
+            zf.writestr(f"xl/worksheets/sheet{i}.xml", sheet_xml)
     return buf.getvalue()
 
 def _file_login_check_sync(email: str, app_password: str):
@@ -24149,7 +24158,7 @@ async def file_precheck(email: str, app_password: str):
     return False, reason
 
 FILE_STATUSES = {"pending_review": "Pending", "in_holder": "In Holder", "released": "Paid"}
-FILE_LISTS = {}              # {token: {"rows": [(gmail, app password)], "at": time}} - checked, waiting for Confirm
+FILE_LISTS = {}              # {token: {"rows": [(gmail, app password)], "rejected": [(gmail, reason)], "at": time}} - waiting for Confirm
 FILE_LIST_TTL = 6 * 3600
 FILE_RETRY_SECONDS = 2
 _FILE_LOCK = asyncio.Lock()
@@ -24157,7 +24166,8 @@ _FILE_LOCK = asyncio.Lock()
 @dp.message(Command("file"), StateFilter("*"))
 async def admin_file_command(message: Message, state: FSMContext):
     """/file -> checks the App Password of ALL Sell Gmails (Pending + Holder + Paid), then Confirm sends the .xlsx.
-    Only a report: no Gmail is ever rejected, moved or marked. A rejected Gmail was not bought: it is only counted."""
+    Only a report: no Gmail is ever rejected, moved or marked. A rejected Gmail was not bought: it goes on a separate
+    "Rejected" sheet with its address and reason only (no password)."""
     if message.from_user.id != ADMIN_ID:
         return
     if _FILE_LOCK.locked():
@@ -24174,25 +24184,24 @@ async def admin_file_command(message: Message, state: FSMContext):
 
 async def run_file_check(message: Message):
     async with db_pool.acquire() as conn:
-        rows = await conn.fetch("SELECT email, app_password, status FROM holds WHERE kind='sell' ORDER BY id ASC")
-    items, rejected, no_app = {}, set(), set()
+        rows = await conn.fetch("SELECT email, app_password, status, reject_reason FROM holds WHERE kind='sell' ORDER BY id ASC")
+    items, rejected, no_app = {}, {}, set()
     for r in rows:
         key = normalize_gmail(r['email'])
         if not key:
             continue
         if r['status'] not in FILE_STATUSES:
-            rejected.add(key)
+            rejected[key] = r['reject_reason'] or ""  # the newest reason of a Gmail wins
             continue
         pw = clean_app_password(r['app_password'])
         if pw:
             items[key] = (pw, r['status'])          # the newest submission of a Gmail wins
         else:
             no_app.add(key)
-    rejected -= set(items) | no_app
+    rejected = [(g, why) for g, why in rejected.items() if g not in items and g not in no_app]
     no_app -= set(items)
-    notes = ([f"• {len(rejected)} rejected - not included (not bought)"] if rejected else []) + (
-        [f"• {len(no_app)} without an App Password"] if no_app else [])
-    if not items:
+    notes = [f"• {len(no_app)} without an App Password"] if no_app else []
+    if not items and not rejected:
         await message.answer(f"{E_EMPTY} <b>No Sell Gmail with an App Password yet.</b>" + "".join("\n" + n for n in notes), parse_mode=ParseMode.HTML)
         return
 
@@ -24228,18 +24237,23 @@ async def run_file_check(message: Message):
             lines += [f"• <code>{_esc(g)}</code> ({FILE_STATUSES[items[g][1]]})" for g in group[:15]]
             if len(group) > 15:
                 lines.append(f"…and {len(group) - 15} more")
+    if rejected:
+        lines += ["", f"{E_RED} <b>Rejected:</b> <code>{len(rejected)}</code>"]
+        lines += [f"• <code>{_esc(g)}</code>" for g, _why in rejected[:15]]
+        if len(rejected) > 15:
+            lines.append(f"…and {len(rejected) - 15} more (all are in the file)")
     if notes:
         lines += [""] + notes
     lines += ["", "<i>Nothing was rejected or changed.</i>"]
     kb = None
-    if good:
+    if good or rejected:
         for k in [k for k, v in FILE_LISTS.items() if time.time() - v["at"] > FILE_LIST_TTL]:
             FILE_LISTS.pop(k, None)
         token = secrets.token_hex(4)
-        FILE_LISTS[token] = {"rows": good, "at": time.time()}
-        lines.append(f"Tap <b>Confirm</b> to get the .xlsx with the <b>{len(good)}</b> working Gmail(s).")
+        FILE_LISTS[token] = {"rows": good, "rejected": rejected, "at": time.time()}
+        lines.append(f"Tap <b>Confirm</b> to get the .xlsx with <b>{len(good)}</b> working and <b>{len(rejected)}</b> rejected Gmail(s).")
         kb = InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text=f"Confirm ({len(good)})", icon_custom_emoji_id=ICON_OK, callback_data=f"file_ok:{token}", style="success")],
+            [InlineKeyboardButton(text=f"Confirm ({len(good) + len(rejected)})", icon_custom_emoji_id=ICON_OK, callback_data=f"file_ok:{token}", style="success")],
             [InlineKeyboardButton(text="Cancel", icon_custom_emoji_id=ICON_CANCEL, callback_data=f"file_no:{token}", style="danger")]])
     await _flow_edit(message.chat.id, mid, "\n".join(lines), kb)
 
@@ -24255,10 +24269,13 @@ async def cb_file_confirm(call: CallbackQuery):
         return
     await call.answer("Generating the file...")
     n = len(entry["rows"])
+    bad = entry["rejected"]
+    extra = (("Rejected", ("Gmail", "Reason"), bad),) if bad else ()
     try:
         await call.message.answer_document(
-            BufferedInputFile(build_simple_xlsx(entry["rows"]), filename=f"sell_gmail_app_{n}_{datetime.utcnow().strftime('%Y%m%d_%H%M%S')}.xlsx"),
-            caption=f"{E_OK} <b>{n} Sell Gmail(s)</b> - Gmail + App Password (checked)", parse_mode=ParseMode.HTML)
+            BufferedInputFile(build_simple_xlsx(entry["rows"], extra_sheets=extra), filename=f"sell_gmail_app_{n}_{datetime.utcnow().strftime('%Y%m%d_%H%M%S')}.xlsx"),
+            caption=(f"{E_OK} <b>{n} Sell Gmail(s)</b> - Gmail + App Password (checked)"
+                     + (f"\n{E_RED} <b>{len(bad)} rejected</b> - on the \"Rejected\" sheet" if bad else "")), parse_mode=ParseMode.HTML)
     except Exception as e:
         print(f"/file send error: {e}")
         FILE_LISTS[token] = entry
