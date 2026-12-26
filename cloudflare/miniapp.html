@@ -200,8 +200,8 @@ const ICONS = {
 };
 // The official UPI logo (NPCI's file, public domain on Wikimedia Commons). Falls back to a text tile if it can't load.
 const UPI_LOGO = "https://upload.wikimedia.org/wikipedia/commons/6/6f/UPI_logo.svg";
-// bKash logo (set to the real brand asset when bKash is wired into the Mini App). Empty -> pink "bKash" wordmark fallback.
-const BKASH_LOGO = "";
+// bKash's official logo (trademark, used only to identify the payment method). Falls back to a pink "bKash" wordmark if it can't load.
+const BKASH_LOGO = "https://logotyp.us/file/bkash.svg";
 const tg = window.Telegram && window.Telegram.WebApp;
 const DEMO = new URLSearchParams(location.search).has("demo");
 let S = null, cur = null, busy = false;
@@ -246,6 +246,7 @@ function upiApps(){
   return `<span class="apps"><i>${ICONS.gpay.replace("<svg",'<svg fill="#4285F4"')}</i><i>${ICONS.phonepe.replace("<svg",'<svg fill="#5F259F"')}</i><i>${ICONS.paytm.replace("<svg",'<svg fill="#20336B"')}</i></span>`;
 }
 function sub(m){
+  if(m.key==="bkash") return `bKash · Bangladesh`;
   if(m.key==="upi") return `${upiApps()} Any UPI app`;
   if(m.key==="usdt") return `Tether · BNB Smart Chain`;
   if(m.key==="ltc") return `Litecoin network`;
@@ -306,7 +307,7 @@ function render(){
     return `<div class="m glass ${dis?"dis":""}" data-k="${m.key}">
       ${tile(m.key)}
       <div class="mi"><div class="n">${esc(m.label)}${m.key==="usdt"?`<span class="net">BEP-20</span>`:""}</div><div class="s">${dis && !blocked && m.reason ? esc(m.reason) : sub(m)}</div></div>
-      <div class="mr"><div class="get">${esc(m.payout)}</div>${m.inr && S.currency!=="INR" ? `<div class="inr">≈ ${esc(m.inr)}</div>` : ""}<div class="fee ${m.fee_zero?"zero":""}">${m.fee_zero?"No fee":"Fee "+esc(m.fee)}</div></div>
+      <div class="mr"><div class="get">${esc(m.payout)}</div>${m.bdt ? `<div class="inr">≈ ${esc(m.bdt)}</div>` : (m.inr && S.currency!=="INR" ? `<div class="inr">≈ ${esc(m.inr)}</div>` : "")}<div class="fee ${m.fee_zero?"zero":""}">${m.fee_zero?"No fee":"Fee "+esc(m.fee)}</div></div>
       <div class="chev">›</div></div>`;
   }).join("");
   const hist = (S.history||[]).length ? S.history.map(h=>`<div class="h"><div class="t">${esc(h.method)}<small><span class="code-ref">${esc(h.id)}</span> · ${esc(h.date)}</small>${refChip(h.ref)}</div><div class="a">${esc(h.amount)}</div><span class="pill ${esc(h.status)}">${esc(h.status)}</span></div>`).join("") : `<div class="empty">No withdrawals yet</div>`;
@@ -403,10 +404,11 @@ function openSheet(key){
     <div class="sum"><div class="row"><span>Withdraw amount</span><b>${esc(S.balance)}</b></div>
       <div class="row"><span>Fee</span><b>${cur.fee_zero?"No fee":esc(cur.fee)}</b></div>
       <div class="row total"><span>You receive</span><b>${esc(cur.payout)}</b></div>
+      ${cur.bdt ? `<div class="row inr"><span>🇧🇩 You get in BDT</span><b>${esc(cur.bdt)}</b></div>` : ""}
       ${cur.inr ? `${S.currency!=="INR" ? `<div class="row inr"><span>🇮🇳 You get in INR</span><b>${esc(cur.inr)}</b></div>` : ""}<div class="row rate"><span>Rate</span><b>${esc(S.rate||"")}</b></div>` : ""}
       ${cur.usdt ? `<div class="row inr"><span>You get in USDT</span><b>${esc(cur.usdt)}</b></div>` : ""}</div>
     <div class="warn">Double-check your details · payments can't be reversed</div>
-    <button class="btn" id="go">Withdraw ${esc(cur.inr && S.currency!=="INR" ? cur.inr : cur.payout)}</button>`;
+    <button class="btn" id="go">Withdraw ${esc(cur.bdt ? cur.bdt : (cur.inr && S.currency!=="INR" ? cur.inr : cur.payout))}</button>`;
   document.getElementById("scrim").classList.add("on"); document.getElementById("sheet").classList.add("on"); sfx("open");
   document.getElementById("x").onclick = closeSheet;
   document.getElementById("go").onclick = submit;
@@ -450,7 +452,7 @@ async function submit(){
   const wait = 1100 - (Date.now() - t0); if(wait > 0) await new Promise(res=>setTimeout(res, wait));
   proc.classList.remove("on");
   busy = false;
-  if(!r.ok){ go.disabled = false; go.textContent = `Withdraw ${cur.inr && S.currency!=="INR" ? cur.inr : cur.payout}`;
+  if(!r.ok){ go.disabled = false; go.textContent = `Withdraw ${cur.bdt ? cur.bdt : (cur.inr && S.currency!=="INR" ? cur.inr : cur.payout)}`;
     if(r.error==="offline") return bad("The bot is restarting. Please try again in a few seconds.");
     return bad(r.error || "Couldn't submit. Please try again."); }
   closeSheet(); haptic("ok"); success(r.data); confetti();
@@ -462,6 +464,7 @@ function success(d){
     <p>${d.instant?"Your payout was sent instantly.":"We'll message you in the bot as soon as it's paid."}</p>
     <div class="receipt glass rise" style="--d:250ms">
       <div class="row"><span>Amount</span><b>${esc(d.payout)}</b></div>
+      ${d.bdt ? `<div class="row"><span>In BDT</span><b>${esc(d.bdt)}</b></div>` : ""}
       ${d.inr ? `<div class="row"><span>In INR</span><b>${esc(d.inr)}</b></div>` : ""}
       <div class="row"><span>Method</span><b>${esc(d.method)}</b></div>
       <div class="row"><span>Reference</span><b class="code-ref">${esc(d.id)}</b></div>

@@ -25920,6 +25920,9 @@ _MA_SPECS = {
     "upi": {"label": "UPI", "input": {"label": "UPI ID", "placeholder": "username@upi", "mode": "email",
             "hint": "Example: 9876543210@paytm", "pattern": r"^[A-Za-z0-9._\-]{2,64}@[A-Za-z0-9]{2,32}$",
             "error": "That is not a valid UPI ID"}},
+    "bkash": {"label": "bKash", "input": {"label": "bKash number", "placeholder": "01XXXXXXXXX", "mode": "tel",
+              "hint": "11 digits, starts with 01", "pattern": r"^(?:\+?88)?01[3-9]\d{8}$",
+              "error": "Not a valid bKash number"}},
     "usdt": {"label": "USDT", "input": {"label": "USDT BEP-20 address", "placeholder": "0x…", "mono": True,
              "hint": "Starts with 0x · 42 characters · BNB Smart Chain only", "pattern": r"^0x[a-fA-F0-9]{40}$",
              "error": "Not a valid BEP-20 address"}},
@@ -26049,6 +26052,11 @@ def miniapp_inr(units) -> str:
     return f"₹{to_usd(units) * get_fx_rate('INR'):,.2f}"
 
 
+def miniapp_bdt(units) -> str:
+    """Internal units -> the ৳ BDT amount a bKash payer sends (floored to a whole taka)."""
+    return f"৳{int(to_usd(units) * get_fx_rate('BDT')):,}"
+
+
 async def miniapp_notify_received(uid: int, key: str, row) -> None:
     """The chat message after a Mini App withdrawal: 'We received your withdrawal request' + the details."""
     ud = await get_user_data(uid)
@@ -26070,6 +26078,8 @@ async def miniapp_notify_received(uid: int, key: str, row) -> None:
         f'{E_MONEY} <b>You receive:</b> {format_currency(float(row["amount"] or 0), curr)}\n'
         + (f'🇮🇳 <b>In INR:</b> {miniapp_inr(row["amount"])} <i>(1 USDT = ₹{get_fx_rate("INR"):,.2f})</i>\n'
            if mk in _MA_INR_KEYS and norm_currency(curr) != "INR" else "")
+        + (f'🇧🇩 <b>In BDT:</b> {miniapp_bdt(row["amount"])} <i>(1 USDT = ৳{get_fx_rate("BDT"):,.2f})</i>\n'
+           if mk == "bkash" else "")
         + f'{tg("5350387571199319521", "🏷")} <b>Fee:</b> {format_currency(fee, curr) if fee > 0 else "No fee"}\n'
         f'{E_TIME} <b>Status:</b> Processing\n\n'
         "<i>We'll message you here as soon as it's paid.</i>"
@@ -26137,7 +26147,7 @@ async def miniapp_state(uid: int, tg_user: dict) -> dict:
         hist = await conn.fetch("SELECT id, amount, method, status, created_at, payout_ref FROM withdrawals WHERE user_id=$1 "
                                 "ORDER BY id DESC LIMIT 8", uid)
     methods = []
-    for key in ("upi", "usdt", "ltc", "redeem", "ultra"):
+    for key in ("upi", "bkash", "usdt", "ltc", "redeem", "ultra"):
         if key == "ultra" and not ULTRA_STATUS:
             continue
         spec = _MA_SPECS[key]
@@ -26148,6 +26158,8 @@ async def miniapp_state(uid: int, tg_user: dict) -> dict:
              "reason": "" if payout > 0 else "Balance doesn't cover the fee"}
         if key in _MA_INR_KEYS:
             m["inr"] = miniapp_inr(max(payout, 0))
+        elif key == "bkash":
+            m["bdt"] = miniapp_bdt(max(payout, 0))
         elif key == "usdt":
             m["usdt"] = f"{to_usd(max(payout, 0)):,.2f} USDT"
         if spec.get("input"):
@@ -26212,6 +26224,7 @@ async def miniapp_withdraw(uid: int, tg_user: dict, body: dict) -> dict:
         _mk = method_key_from_db(row['method']) or key
         return {"ok": True, "data": {"id": wref_code(row['id']), "payout": format_currency(float(row['amount'] or 0), curr),
                                      "inr": (miniapp_inr(row['amount']) if _mk in _MA_INR_KEYS and norm_currency(curr) != "INR" else ""),
+                                     "bdt": (miniapp_bdt(row['amount']) if _mk == "bkash" else ""),
                                      "method": method_pretty_label(row['method']), "instant": row['status'] == 'paid'}}
     err = fake.alerts[-1] if fake.alerts else (fake.texts[-1] if fake.texts else "")
     return {"ok": False, "error": _ma_plain(err)}
