@@ -24155,28 +24155,52 @@ FILE_LIST_TTL = 6 * 3600
 FILE_RETRY_SECONDS = 2
 _FILE_LOCK = asyncio.Lock()
 
+FILE_KINDS = {"sell": ["sell"], "task": ["task"], "both": ["sell", "task"]}
+
 @dp.message(Command("file"), StateFilter("*"))
 async def admin_file_command(message: Message, state: FSMContext):
-    """/file -> checks the App Password of ALL Sell Gmails (Pending + Holder + Paid), then Confirm sends the .xlsx.
-    Only a report: no Gmail is ever rejected, moved or marked. A rejected Gmail was not bought: it is only counted."""
+    """/file -> asks Sell / Task / Both, then checks the App Password of those Gmails (Pending + Holder + Paid)
+    and Confirm sends the .xlsx. Only a report: no Gmail is ever rejected, moved or marked."""
     if message.from_user.id != ADMIN_ID:
         return
-    if _FILE_LOCK.locked():
-        await message.answer(f"{E_TIME} A /file check is already running - wait for it to finish.", parse_mode=ParseMode.HTML)
-        return
     await state.clear()
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="📥 Sell", callback_data="file_kind:sell"),
+         InlineKeyboardButton(text="📋 Task", callback_data="file_kind:task")],
+        [InlineKeyboardButton(text="🗂 Both", callback_data="file_kind:both")]])
+    await message.answer(
+        f"{E_HOLDER} <b>/file — which accounts?</b>\n"
+        f"Check the App Password of <b>Sell</b>, <b>Task</b>, or <b>both</b>, then Confirm to get the .xlsx.",
+        parse_mode=ParseMode.HTML, reply_markup=kb)
+
+@dp.callback_query(F.data.startswith("file_kind:"))
+async def cb_file_kind(call: CallbackQuery):
+    if call.from_user.id != ADMIN_ID:
+        await call.answer()
+        return
+    kinds = FILE_KINDS.get(call.data.split(":", 1)[1], ["sell"])
+    if _FILE_LOCK.locked():
+        await call.answer("A /file check is already running - wait for it to finish.", show_alert=True)
+        return
+    await call.answer()
+    try:
+        await call.message.edit_reply_markup(reply_markup=None)
+    except Exception:
+        pass
     async with _FILE_LOCK:
         try:
-            await run_file_check(message)
+            await run_file_check(call.message, kinds)
         except Exception as e:
             print(f"/file error: {e}")
             traceback.print_exc()
-            await message.answer(f"{E_NO} <b>/file failed:</b> <code>{_esc(e)}</code>", parse_mode=ParseMode.HTML)
+            await call.message.answer(f"{E_NO} <b>/file failed:</b> <code>{_esc(e)}</code>", parse_mode=ParseMode.HTML)
 
-async def run_file_check(message: Message):
+async def run_file_check(message: Message, kinds=("sell",)):
+    kinds = list(kinds)
+    kind_label = {("sell",): "Sell", ("task",): "Task"}.get(tuple(kinds), "Sell/Task")
     async with db_pool.acquire() as conn:
-        rows = await conn.fetch("SELECT id, email, app_password, status, file_bad_at FROM holds WHERE kind='sell' ORDER BY id ASC")
-        given_rows = await conn.fetch("SELECT email FROM holds WHERE file_exported_at IS NOT NULL")
+        rows = await conn.fetch("SELECT id, email, app_password, status, file_bad_at FROM holds WHERE kind = ANY($1::text[]) ORDER BY id ASC", kinds)
+        given_rows = await conn.fetch("SELECT email FROM holds WHERE file_exported_at IS NOT NULL AND kind = ANY($1::text[])", kinds)
     already = {normalize_gmail(r['email']) for r in given_rows if r['email']}
     items, rejected, no_app, given_skip, bad_seen = {}, set(), set(), set(), set()   # items[key] = (app password, status, hold id)
     for r in rows:
@@ -24205,7 +24229,7 @@ async def run_file_check(message: Message):
         [f"• {len(rejected)} rejected - not included (not bought)"] if rejected else []) + (
         [f"• {len(no_app)} without an App Password"] if no_app else [])
     if not items:
-        await message.answer(f"{E_EMPTY} <b>No new Sell Gmail to give.</b>" + "".join("\n" + n for n in notes), parse_mode=ParseMode.HTML)
+        await message.answer(f"{E_EMPTY} <b>No new {kind_label} Gmail to give.</b>" + "".join("\n" + n for n in notes), parse_mode=ParseMode.HTML)
         return
 
     total = len(items)
@@ -24256,7 +24280,7 @@ async def run_file_check(message: Message):
         for k in [k for k, v in FILE_LISTS.items() if time.time() - v["at"] > FILE_LIST_TTL]:
             FILE_LISTS.pop(k, None)
         token = secrets.token_hex(4)
-        FILE_LISTS[token] = {"rows": good, "ids": good_ids, "at": time.time()}
+        FILE_LISTS[token] = {"rows": good, "ids": good_ids, "kinds": kinds, "at": time.time()}
         lines.append(f"Tap <b>Confirm</b> to get the .xlsx with the <b>{len(good)}</b> working Gmail(s).")
         kb = InlineKeyboardMarkup(inline_keyboard=[
             [InlineKeyboardButton(text=f"Confirm ({len(good)})", icon_custom_emoji_id=ICON_OK, callback_data=f"file_ok:{token}", style="success")],
@@ -24275,10 +24299,13 @@ async def cb_file_confirm(call: CallbackQuery):
         return
     await call.answer("Generating the file...")
     n = len(entry["rows"])
+    fk = entry.get("kinds") or ["sell"]
+    fpref = "sell" if fk == ["sell"] else "task" if fk == ["task"] else "gmail"
+    flabel = {("sell",): "Sell", ("task",): "Task"}.get(tuple(fk), "Sell/Task")
     try:
         await call.message.answer_document(
-            BufferedInputFile(build_simple_xlsx(entry["rows"]), filename=f"sell_gmail_app_{n}_{datetime.utcnow().strftime('%Y%m%d_%H%M%S')}.xlsx"),
-            caption=f"{E_OK} <b>{n} Sell Gmail(s)</b> - Gmail + App Password (checked)", parse_mode=ParseMode.HTML)
+            BufferedInputFile(build_simple_xlsx(entry["rows"]), filename=f"{fpref}_gmail_app_{n}_{datetime.utcnow().strftime('%Y%m%d_%H%M%S')}.xlsx"),
+            caption=f"{E_OK} <b>{n} {flabel} Gmail(s)</b> - Gmail + App Password (checked)", parse_mode=ParseMode.HTML)
     except Exception as e:
         print(f"/file send error: {e}")
         FILE_LISTS[token] = entry
