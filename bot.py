@@ -35692,22 +35692,36 @@ def pg_parse_prize(text: str) -> Optional[float]:
     return v if 0.01 <= v <= 100000 else None
 
 # ---------- requirement checks ----------
+# characters users' names/bios often carry that break a plain substring match
+_PG_STRIP = dict.fromkeys(
+    [0x200b, 0x200c, 0x200d, 0x2060, 0xfeff, 0x00ad, 0x200e, 0x200f,
+     0x202a, 0x202b, 0x202c, 0x202d, 0x202e] + list(range(0xfe00, 0xfe10)),
+    None)
+
+def _pg_norm(text) -> str:
+    """Fold full-width / stylish-font letters to plain ASCII (NFKC) and drop zero-width / direction marks,
+    so a copied '@Bot' tag or referral link still matches however the user's keyboard rendered it."""
+    return unicodedata.normalize("NFKC", str(text or "")).translate(_PG_STRIP)
+
 def pg_name_ok(first, last) -> bool:
     if not BOT_USERNAME:
-        return False
+        return True                                   # identity not loaded yet: never disqualify a valid user
     tag = f"@{BOT_USERNAME}".lower()
-    spaced = f"{first or ''} {last or ''}".lower()
-    joined = f"{first or ''}{last or ''}".lower()
+    spaced = _pg_norm(f"{first or ''} {last or ''}").lower()
+    joined = _pg_norm(f"{first or ''}{last or ''}").lower()
     return tag in spaced or tag in joined
 
 def pg_ref_link(uid: int) -> str:
     return f"t.me/{cur_bot_username()}?start={uid}"
 
 def pg_bio_ok(bio, uid: int) -> bool:
-    if not bio or not BOT_USERNAME:
+    if not BOT_USERNAME:
+        return True                                   # identity not loaded yet: never disqualify a valid user
+    if not bio:
         return False
-    pat = r"(?:https?://)?(?:www\.)?(?:t|telegram)\.me/" + re.escape(BOT_USERNAME) + r"\?start=" + str(int(uid)) + r"(?!\d)"
-    return re.search(pat, bio, re.I) is not None
+    text = _pg_norm(bio)
+    pat = r"(?:https?://)?(?:www\.)?(?:t|telegram)\.me/" + re.escape(BOT_USERNAME) + r"/?\?start=" + str(int(uid)) + r"(?!\d)"
+    return re.search(pat, text, re.I) is not None
 
 async def pg_fetch_profile(uid: int) -> dict:
     """Live name / bio of a user straight from Telegram. ok=False when Telegram could not tell (user left, blocked...)."""
@@ -35735,6 +35749,8 @@ async def pg_count_tasks(conn, uid: int, since) -> int:
 
 async def pg_evaluate(g: dict, user) -> dict:
     """Checks every requirement of the giveaway for one user, live."""
+    if not BOT_USERNAME:
+        await refresh_bot_identity()
     uid = user.id
     prof = await pg_fetch_profile(uid)
     first = prof["first"] if prof["ok"] else (user.first_name or "")
@@ -36113,6 +36129,8 @@ async def pg_recheck_entry(g: dict, e, final: bool = False) -> str:
 
 async def pg_sweep(g: dict, final: bool = False) -> dict:
     """Re-checks every participant (about 25 per second). Returns how many were removed / re-entered."""
+    if not BOT_USERNAME:
+        await refresh_bot_identity()
     async with db_pool.acquire() as conn:
         rows = await conn.fetch("SELECT user_id, status, full_name FROM pg_entries WHERE giveaway_id=$1", g["id"])
     removed = restored = 0
