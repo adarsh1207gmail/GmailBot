@@ -19910,6 +19910,10 @@ async def am_process_sale(row: dict) -> int:
     if h.get('task_type') == 'recovery':
         await am_mark(sid, 'skipped', "Recovery-email task - never sold to G-Miner")
         return 0
+    async with db_pool.acquire() as conn:
+        if await conn.fetchval("SELECT 1 FROM am_assigned WHERE email=$1 AND status IN ('queued', 'selling', 'success') LIMIT 1", normalize_gmail(h['email'])):
+            await am_mark(sid, 'skipped', "Sent by the admin with Assign Accounts")
+            return 0
     if not all(str(h.get(k) or "").strip() for k in ('email', 'gmail_password', 'twofa_key', 'app_password')):
         await am_mark(sid, 'error', "Missing credentials")
         await am_manual_card(hid, "Credentials are incomplete - cannot be sold automatically.")
@@ -20038,27 +20042,33 @@ def ama_parse(rows: list) -> list:
             out.append((g, None, None, app))
     return out
 
+async def ama_blocked(conn, g: str, own_id: int = 0):
+    """Why an assigned Gmail must not be sent, or None. The list works on its own (Pending, Holder, Paid, unknown Gmails are
+    all fine); only a Gmail whose user was rejected - so never paid - and one G-Miner already has are held back."""
+    if await conn.fetchval("SELECT 1 FROM auto_sales WHERE status IN ('success', 'selling') AND COALESCE(target,'miner')='miner' "
+                           "AND hold_id IN (SELECT id FROM holds WHERE email=$1) LIMIT 1", g) or await conn.fetchval(
+                           "SELECT 1 FROM am_assigned WHERE email=$1 AND id <> $2 AND status IN ('success', 'queued', 'selling') LIMIT 1", g, own_id):
+        return "Already accepted by G-Miner or in the list"
+    st = [r['status'] for r in await conn.fetch("SELECT DISTINCT status FROM holds WHERE email=$1", g)]
+    if st and all(x == 'rejected' for x in st):
+        return "Rejected - the user was not paid for it"
+    return None
+
 async def ama_prepare(rows: list) -> tuple:
     """Fills in the REAL password / 2FA key of Gmails the bot bought. Nothing is ever made up: an account without its real
     credentials is not sent. -> (ready, [(gmail, why not)])"""
     ready, skipped = [], []
     async with db_pool.acquire() as conn:
         for g, pw, tw, app in rows:
-            if await conn.fetchval("SELECT 1 FROM auto_sales WHERE status IN ('success', 'queued', 'selling') AND COALESCE(target,'miner')='miner' "
-                                   "AND hold_id IN (SELECT id FROM holds WHERE email=$1) LIMIT 1", g) or await conn.fetchval(
-                                   "SELECT 1 FROM am_assigned WHERE email=$1 AND status IN ('success', 'queued', 'selling') LIMIT 1", g):
-                skipped.append((g, "Already sold to G-Miner or in its queue"))
+            why = await ama_blocked(conn, g)
+            if why:
+                skipped.append((g, why))
                 continue
-            h = await conn.fetchrow("SELECT status, gmail_password, twofa_key, app_password FROM holds WHERE email=$1 "
-                                    "ORDER BY (status IN ('in_holder', 'released')) DESC, id DESC LIMIT 1", g)
-            if h and h['status'] == 'rejected':
-                skipped.append((g, "Rejected in this bot - it was not bought"))
-                continue
-            if h and h['status'] == 'pending_review':
-                skipped.append((g, "Still in Pending Reviews - use Queue Pending"))
-                continue
-            if h:
-                pw, tw, app = pw or h['gmail_password'], tw or h['twofa_key'], app or clean_app_password(h['app_password'])
+            if not (pw and tw and app):         # short form: the real details of a Gmail this bot has
+                h = await conn.fetchrow("SELECT gmail_password, twofa_key, app_password FROM holds WHERE email=$1 AND status <> 'rejected' "
+                                        "ORDER BY id DESC LIMIT 1", g)
+                if h:
+                    pw, tw, app = pw or h['gmail_password'], tw or h['twofa_key'], app or clean_app_password(h['app_password'])
             missing = [n for n, v in (("password", pw), ("2FA key", tw), ("App Password", app)) if not str(v or "").strip()]
             if missing:
                 skipped.append((g, "Missing: " + ", ".join(missing)))
@@ -20077,8 +20087,8 @@ async def cb_ama_home(call: CallbackQuery, state: FSMContext):
     await _edit_or_send(call, (
         "📤 <b>Assign Accounts to G-Miner</b>\n━━━━━━━━━━━━━━━━━━\n\n"
         "Send an <b>Excel (.xlsx)</b>, .txt or .csv file, or paste the list:\n"
-        "• <code>gmail | app password</code>\n• <code>gmail | password | 2fa key | app password</code>\n\n"
-        "With the short form, the real password and 2FA key are filled in from the Gmails this bot already bought.\n\n"
+        "<code>gmail | password | 2fa key | app password</code>\n\n"
+        "Any Gmail works, also ones that are not in this bot or are still in Pending Reviews.\n\n"
         f"<i>Max {AMA_MAX} per list. You confirm before anything is sent.</i>"), gkb([gback("am_home")]))
 
 @dp.message(_ADMIN, StateFilter(AutoState.assign_file), F.document)
@@ -20227,6 +20237,11 @@ async def ama_mark(row: dict, status: str, reason: str = None, inc: int = 0):
 async def ama_process(row: dict) -> int:
     """Sells one assigned account. Returns extra seconds to rest."""
     global AM_SELLING_EMAIL
+    async with db_pool.acquire() as conn:           # asked again: it may have been rejected / sold since the list was sent
+        why = await ama_blocked(conn, row['email'], row['id'])
+    if why:
+        await ama_mark(row, 'stopped', why)
+        return 0
     client = await am_get_client()
     try:
         if client is None:
@@ -20242,7 +20257,7 @@ async def ama_process(row: dict) -> int:
     finally:
         AM_SELLING_EMAIL = None
     if res["status"] == "success":
-        await ama_mark(row, 'success')
+        await ama_mark(row, 'success', await ama_after_sale(row['email']))
     elif res["status"] == "rejected":
         await ama_mark(row, 'rejected', res["reason"] or "Rejected")
     elif not res.get("final_sent") and int(row['attempts'] or 0) + 1 < AM_MAX_ATTEMPTS:
@@ -20251,6 +20266,22 @@ async def ama_process(row: dict) -> int:
     else:
         await ama_mark(row, 'unclear', res["reason"] + (" - the last step was sent, check G-Miner" if res.get("final_sent") else ""), inc=1)
     return 0
+
+async def ama_after_sale(email: str):
+    """The sold Gmail still waits in Pending Reviews: its user gets the same as with a normal Automation sale (Sell -> Holder)."""
+    try:
+        async with db_pool.acquire() as conn:
+            h = await conn.fetchrow("SELECT id, kind FROM holds WHERE email=$1 AND status='pending_review' ORDER BY id DESC LIMIT 1", email)
+            if not h:
+                return None
+            await conn.execute("DELETE FROM auto_sales WHERE hold_id=$1 AND status='queued'", h['id'])
+            if h['kind'] == 'task':
+                return "Task is still in Pending Reviews - send it to the Holder"
+            await move_hold_to_holder(conn, h['id'])
+        return "Moved from Pending to the Holder"
+    except Exception as e:
+        print(f"[assign] after sale: {type(e).__name__}: {e}")
+        return "Accepted - check it in Pending Reviews"
 
 async def ama_waiting() -> bool:
     async with db_pool.acquire() as conn:
