@@ -19157,6 +19157,7 @@ class AutoState(StatesGroup):
     wd_custom = State()
     miner_user = State()
     farmer_user = State()
+    assign_file = State()       # G-Miner: the admin sends accounts himself
 
 
 AM_WINDOWS = (12, 24, 48, 72)          # hours shown in the stats table
@@ -19978,7 +19979,277 @@ async def am_process_sale(row: dict) -> int:
     return 0
 
 
+# ---------- ASSIGN: the admin gives accounts to G-Miner himself (Excel / text) and gets a result file ----------
+AMA_MAX = 300
+AMA_LABEL = {"success": "Accepted", "rejected": "Rejected", "unclear": "Unclear", "stopped": "Not sent"}
+AMA_ICON = {"success": "✅", "rejected": "❌", "unclear": "⚠️", "stopped": "⏹"}
+
+async def ama_init():
+    async with db_pool.acquire() as conn:
+        await conn.execute("CREATE TABLE IF NOT EXISTS am_assigned (id SERIAL PRIMARY KEY, batch TEXT NOT NULL, chat_id BIGINT, card_id BIGINT, "
+                           "email TEXT NOT NULL, password TEXT, twofa TEXT, app TEXT, status TEXT NOT NULL DEFAULT 'draft', reason TEXT, "
+                           "attempts INT DEFAULT 0, created_at TIMESTAMP DEFAULT (now() AT TIME ZONE 'UTC'), finished_at TIMESTAMP)")
+        await conn.execute("CREATE INDEX IF NOT EXISTS idx_am_assigned_status ON am_assigned(status, id)")
+        await conn.execute("DELETE FROM am_assigned WHERE status='draft' AND created_at < (now() AT TIME ZONE 'UTC') - interval '1 day'")
+        stuck = await conn.fetch("UPDATE am_assigned SET status='unclear', password=NULL, twofa=NULL, app=NULL, finished_at=(now() AT TIME ZONE 'UTC'), "
+                                 "reason='Bot restarted during the sale - check G-Miner' WHERE status='selling' RETURNING batch")
+    for b in {r['batch'] for r in stuck}:
+        _am_spawn(ama_progress(b))
+
+def read_xlsx_rows(data: bytes) -> list:
+    """Rows of every sheet of an .xlsx as lists of cell texts (standard library only)."""
+    import xml.etree.ElementTree as ET
+    tag = lambda el: el.tag.rsplit("}", 1)[-1]
+    texts = lambda el: "".join(t.text or "" for t in el.iter() if tag(t) == "t")
+    out = []
+    with zipfile.ZipFile(io.BytesIO(data)) as zf:
+        if sum(i.file_size for i in zf.infolist()) > 60 * 1024 * 1024:
+            raise ValueError("file too large")
+        names = zf.namelist()
+        shared = [texts(si) for si in ET.fromstring(zf.read("xl/sharedStrings.xml")) if tag(si) == "si"] if "xl/sharedStrings.xml" in names else []
+        for name in sorted(n for n in names if re.fullmatch(r"xl/worksheets/[^/]+\.xml", n)):
+            for row in (r for r in ET.fromstring(zf.read(name)).iter() if tag(r) == "row"):
+                cells = []
+                for c in (c for c in row if tag(c) == "c"):
+                    v = next((x.text or "" for x in c if tag(x) == "v"), "")
+                    t = c.get("t")
+                    val = texts(c) if t == "inlineStr" else (shared[int(v)] if t == "s" and v.isdigit() and int(v) < len(shared) else v)
+                    if val.strip():
+                        cells.append(val.strip())
+                if cells:
+                    out.append(cells)
+    return out
+
+def ama_parse(rows: list) -> list:
+    """-> [(gmail, password|None, 2fa|None, app|None)]. A row is 'gmail | app' or 'gmail | password | 2fa | app'."""
+    out, seen = [], set()
+    for cells in rows:
+        if not cells or "@" not in cells[0]:
+            continue
+        g = normalize_gmail(cells[0])
+        if not re.fullmatch(r"[a-z0-9]{6,30}@gmail\.com", g) or g in seen:
+            continue
+        seen.add(g)
+        app = clean_app_password(cells[-1]) if len(cells) > 1 else ""
+        app = app if valid_app_password(app) else None
+        if len(cells) >= 4:
+            out.append((g, cells[1], extract_secret(cells[2]), app))
+        else:
+            out.append((g, None, None, app))
+    return out
+
+async def ama_prepare(rows: list) -> tuple:
+    """Fills in the REAL password / 2FA key of Gmails the bot bought. Nothing is ever made up: an account without its real
+    credentials is not sent. -> (ready, [(gmail, why not)])"""
+    ready, skipped = [], []
+    async with db_pool.acquire() as conn:
+        for g, pw, tw, app in rows:
+            if await conn.fetchval("SELECT 1 FROM auto_sales WHERE status IN ('success', 'queued', 'selling') AND COALESCE(target,'miner')='miner' "
+                                   "AND hold_id IN (SELECT id FROM holds WHERE email=$1) LIMIT 1", g) or await conn.fetchval(
+                                   "SELECT 1 FROM am_assigned WHERE email=$1 AND status IN ('success', 'queued', 'selling') LIMIT 1", g):
+                skipped.append((g, "Already sold to G-Miner or in its queue"))
+                continue
+            h = await conn.fetchrow("SELECT status, gmail_password, twofa_key, app_password FROM holds WHERE email=$1 "
+                                    "ORDER BY (status IN ('in_holder', 'released')) DESC, id DESC LIMIT 1", g)
+            if h and h['status'] == 'rejected':
+                skipped.append((g, "Rejected in this bot - it was not bought"))
+                continue
+            if h and h['status'] == 'pending_review':
+                skipped.append((g, "Still in Pending Reviews - use Queue Pending"))
+                continue
+            if h:
+                pw, tw, app = pw or h['gmail_password'], tw or h['twofa_key'], app or clean_app_password(h['app_password'])
+            missing = [n for n, v in (("password", pw), ("2FA key", tw), ("App Password", app)) if not str(v or "").strip()]
+            if missing:
+                skipped.append((g, "Missing: " + ", ".join(missing)))
+                continue
+            ready.append((g, str(pw).strip(), ss_norm_2fa(tw), app))
+    return ready, skipped
+
+@dp.callback_query(_ADMIN, F.data == "ama_home")
+async def cb_ama_home(call: CallbackQuery, state: FSMContext):
+    await call.answer()
+    if not await ss_get("am_session") or not await am_miner_username():
+        await bot.send_message(call.message.chat.id, f"{E_WARN} Log in the Telegram account and set the G-Miner bot username first (Automation → Account / Settings).",
+                               parse_mode=ParseMode.HTML)
+        return
+    await state.set_state(AutoState.assign_file)
+    await _edit_or_send(call, (
+        "📤 <b>Assign Accounts to G-Miner</b>\n━━━━━━━━━━━━━━━━━━\n\n"
+        "Send an <b>Excel (.xlsx)</b>, .txt or .csv file, or paste the list:\n"
+        "• <code>gmail | app password</code>\n• <code>gmail | password | 2fa key | app password</code>\n\n"
+        "With the short form, the real password and 2FA key are filled in from the Gmails this bot already bought.\n\n"
+        f"<i>Max {AMA_MAX} per list. You confirm before anything is sent.</i>"), gkb([gback("am_home")]))
+
+@dp.message(_ADMIN, StateFilter(AutoState.assign_file), F.document)
+async def ama_file(message: Message, state: FSMContext):
+    doc = message.document
+    fname = (doc.file_name or "").lower()
+    if doc.file_size and doc.file_size > PENALTY_FILE_MAX_BYTES:
+        await message.answer(f"{E_NO} That file is too large (max {PENALTY_FILE_MAX_BYTES // (1024 * 1024)} MB).", parse_mode=ParseMode.HTML)
+        return
+    try:
+        buf = io.BytesIO()
+        await bot.download(doc.file_id, destination=buf)
+        rows = read_xlsx_rows(buf.getvalue()) if fname.endswith((".xlsx", ".xlsm")) else ama_text_rows(buf.getvalue().decode("utf-8-sig", errors="replace"))
+    except Exception as e:
+        print(f"[assign] file error: {type(e).__name__}: {e}")
+        await message.answer(f"{E_NO} Could not read that file. Send a real .xlsx, .txt or .csv.", parse_mode=ParseMode.HTML)
+        return
+    delete_user_input(message)
+    await ama_preview(message, state, rows)
+
+def ama_text_rows(text: str) -> list:
+    return [[c.strip(' "') for c in re.split(r"[|:;,\t]", ln) if c.strip(' "')] for ln in (text or "").splitlines() if ln.strip()]
+
+@dp.message(_ADMIN, StateFilter(AutoState.assign_file), F.text, ~F.text.startswith("/"), ~F.text.in_(MENU_BUTTONS))
+async def ama_text(message: Message, state: FSMContext):
+    delete_user_input(message)
+    await ama_preview(message, state, ama_text_rows(message.text))
+
+async def ama_preview(message: Message, state: FSMContext, rows: list):
+    items = ama_parse(rows)
+    if not items:
+        await message.answer(f"{E_NO} <b>No Gmail found.</b> Each row must start with the Gmail address. Send it again.", parse_mode=ParseMode.HTML)
+        return
+    if len(items) > AMA_MAX:
+        await message.answer(f"{E_NO} {len(items)} Gmails found - the limit is {AMA_MAX} per list. Send a smaller one.", parse_mode=ParseMode.HTML)
+        return
+    ready, skipped = await ama_prepare(items)
+    await state.clear()
+    lines = ["📤 <b>Assign Accounts to G-Miner</b>", "━━━━━━━━━━━━━━━━━━", f"✅ <b>Ready:</b> <code>{len(ready)}</code> of <code>{len(items)}</code>"]
+    if skipped:
+        lines += ["", f"⚠️ <b>Will not be sent:</b> <code>{len(skipped)}</code>"]
+        lines += [f"• <code>{_esc(g)}</code> — <i>{_esc(why)}</i>" for g, why in skipped[:20]]
+        if len(skipped) > 20:
+            lines.append(f"…and {len(skipped) - 20} more")
+    rows_kb = []
+    if ready:
+        batch = secrets.token_hex(4)
+        async with db_pool.acquire() as conn:
+            await conn.executemany("INSERT INTO am_assigned (batch, chat_id, email, password, twofa, app) VALUES ($1,$2,$3,$4,$5,$6)",
+                                   [(batch, message.chat.id, *r) for r in ready])
+        lines += ["", f"⏱ About {max(1, round(len(ready) * (AM_SELL_GAP + 20) / 60))} min. New reviews of your users are sold first."]
+        rows_kb.append([bbtn("✅", f"Send {len(ready)} to G-Miner", f"ama_go:{batch}", "success")])
+        rows_kb.append([bbtn("❌", "Cancel", f"ama_no:{batch}", "danger")])
+    else:
+        rows_kb.append([gback("am_home")])
+    await message.answer("\n".join(lines), parse_mode=ParseMode.HTML, reply_markup=gkb(*rows_kb))
+
+@dp.callback_query(_ADMIN, F.data.startswith("ama_go:"))
+async def cb_ama_go(call: CallbackQuery):
+    batch = call.data.split(":", 1)[1]
+    async with db_pool.acquire() as conn:
+        await conn.execute("DELETE FROM am_assigned d WHERE batch=$1 AND status='draft' AND EXISTS (SELECT 1 FROM am_assigned o "
+                           "WHERE o.email=d.email AND o.status IN ('queued', 'selling', 'success'))", batch)      # sent from another list meanwhile
+        got = await conn.fetch("UPDATE am_assigned SET status='queued', card_id=$2 WHERE batch=$1 AND status='draft' RETURNING id", batch, call.message.message_id)
+    if not got:
+        await call.answer("This list was already sent or cancelled.", show_alert=True)
+        return
+    await call.answer(f"{len(got)} account(s) queued")
+    await ama_progress(batch)
+    _am_wake()
+
+@dp.callback_query(_ADMIN, F.data.startswith("ama_no:"))
+async def cb_ama_no(call: CallbackQuery, state: FSMContext):
+    async with db_pool.acquire() as conn:
+        await conn.execute("DELETE FROM am_assigned WHERE batch=$1 AND status='draft'", call.data.split(":", 1)[1])
+    await cb_am_home(call, state)
+
+@dp.callback_query(_ADMIN, F.data.startswith("ama_stop:"))
+async def cb_ama_stop(call: CallbackQuery):
+    """Stops the rest of a batch; the account being sold right now still finishes."""
+    batch = call.data.split(":", 1)[1]
+    async with db_pool.acquire() as conn:
+        got = await conn.fetch("UPDATE am_assigned SET status='stopped', reason='Stopped by admin', password=NULL, twofa=NULL, app=NULL, "
+                               "finished_at=(now() AT TIME ZONE 'UTC') WHERE batch=$1 AND status='queued' RETURNING id", batch)
+    await call.answer(f"Stopped - {len(got)} account(s) not sent" if got else "Nothing left to stop.")
+    if got:
+        await ama_progress(batch)
+
+async def ama_progress(batch: str):
+    """Updates the batch card; when the last account is done, sends the result file."""
+    async with db_pool.acquire() as conn:
+        rows = await conn.fetch("SELECT * FROM am_assigned WHERE batch=$1 ORDER BY id", batch)
+    if not rows:
+        return
+    n = lambda st: sum(1 for r in rows if r['status'] == st)
+    left, total = n('queued') + n('selling'), len(rows)
+    chat_id, card = rows[0]['chat_id'], rows[0]['card_id']
+    lines = ["📤 <b>G-Miner - Assigned Accounts</b>", "━━━━━━━━━━━━━━━━━━", f"{render_bulk_progress_bar(total - left, total)} {total - left}/{total}", ""]
+    lines += [f"{AMA_ICON[st]} <b>{AMA_LABEL[st]}:</b> <code>{n(st)}</code>" for st in AMA_LABEL if st != "stopped" or n(st)]
+    done = sorted((r for r in rows if r['finished_at'] and r['status'] != 'stopped'), key=lambda r: r['finished_at'])[-5:]
+    if done and left:
+        lines += ["", "<b>Latest:</b>"] + [f"{AMA_ICON[r['status']]} <code>{_esc(r['email'])}</code>" + (f" — <i>{_esc(r['reason'][:80])}</i>" if r['reason'] else "") for r in done]
+    kb = gkb([bbtn("⏹", "Stop", f"ama_stop:{batch}", "danger")]) if left else gkb([gback("am_home")])
+    text = "\n".join(lines)
+    try:
+        await bot.edit_message_text(text=text, chat_id=chat_id, message_id=card, parse_mode=ParseMode.HTML, reply_markup=kb)
+    except Exception as e:
+        if "not modified" not in str(e):
+            print(f"[assign] card: {type(e).__name__}")
+    if left:
+        return
+    async with _am_lock("ama_report"):
+        key = f"ama_done_{batch}"
+        if await ss_get(key):
+            return
+        table = [(r['email'], AMA_LABEL.get(r['status'], r['status']), r['reason'] or "") for r in rows]
+        try:
+            await bot.send_document(chat_id, BufferedInputFile(build_simple_xlsx(table, ("Gmail", "Result", "Reason"), "Results"), filename=f"gminer_result_{batch}.xlsx"),
+                                    caption="🤖 <b>G-Miner finished</b>\n\n" + "\n".join(f"{AMA_ICON[st]} {AMA_LABEL[st]}: <code>{n(st)}</code>" for st in AMA_LABEL if n(st)),
+                                    parse_mode=ParseMode.HTML)
+            await ss_set(key, "1")
+        except Exception as e:
+            print(f"[assign] report: {type(e).__name__}: {e}")
+
+async def ama_mark(row: dict, status: str, reason: str = None, inc: int = 0):
+    final = status in AMA_LABEL
+    async with db_pool.acquire() as conn:
+        await conn.execute("UPDATE am_assigned SET status=$2::text, reason=$3, attempts=attempts+$4"
+                           + (", finished_at=(now() AT TIME ZONE 'UTC'), password=NULL, twofa=NULL, app=NULL" if final else "") + " WHERE id=$1",
+                           row['id'], status, (reason or "")[:300] or None, inc)
+    if final:
+        await ama_progress(row['batch'])
+
+async def ama_process(row: dict) -> int:
+    """Sells one assigned account. Returns extra seconds to rest."""
+    global AM_SELLING_EMAIL
+    client = await am_get_client()
+    try:
+        if client is None:
+            raise RuntimeError("the Telegram account is not logged in")
+        bot_ent = await am_miner_entity(client)
+    except Exception as e:
+        await ama_mark(row, 'queued', "Waiting for the G-Miner account")
+        await am_alert("am_entity", f"⚠️ <b>Assigned accounts are waiting</b>\nG-Miner cannot be reached: {_esc(e)}\nCheck <b>Automation → Account</b>.")
+        return 60
+    AM_SELLING_EMAIL = row['email']
+    try:
+        res = await am_sell_account(client, bot_ent, row['email'], row['password'], row['twofa'], row['app'])
+    finally:
+        AM_SELLING_EMAIL = None
+    if res["status"] == "success":
+        await ama_mark(row, 'success')
+    elif res["status"] == "rejected":
+        await ama_mark(row, 'rejected', res["reason"] or "Rejected")
+    elif not res.get("final_sent") and int(row['attempts'] or 0) + 1 < AM_MAX_ATTEMPTS:
+        await ama_mark(row, 'queued', res["reason"], inc=1)
+        return 30
+    else:
+        await ama_mark(row, 'unclear', res["reason"] + (" - the last step was sent, check G-Miner" if res.get("final_sent") else ""), inc=1)
+    return 0
+
+async def ama_waiting() -> bool:
+    async with db_pool.acquire() as conn:
+        return bool(await conn.fetchval("SELECT 1 FROM am_assigned WHERE status='queued' LIMIT 1"))
+
+
 async def am_sale_worker():
+    try:
+        await ama_init()
+    except Exception as e:
+        print(f"[assign] startup error: {type(e).__name__}: {e}")
     try:
         async with db_pool.acquire() as conn:
             stuck = await conn.fetch(
@@ -19994,7 +20265,8 @@ async def am_sale_worker():
     last_end = 0.0
     while True:
         try:
-            if not AM_TELETHON_OK or not await am_is_on():
+            on = AM_TELETHON_OK and await am_is_on()
+            if not on and not (AM_TELETHON_OK and await ama_waiting()):       # accounts the admin assigned run even when it is OFF
                 await _am_sleep_or_wake(15)
                 continue
             if AM_WD_WAITING:                       # a withdrawal is next in line
@@ -20007,11 +20279,23 @@ async def am_sale_worker():
             extra = 0
             took = False
             async with _am_lock("chat"):
+                row = mine = None
                 async with db_pool.acquire() as conn:
-                    row = await conn.fetchrow(
-                        "UPDATE auto_sales SET status='selling', started_at=$1 WHERE id = ("
-                        "SELECT id FROM auto_sales WHERE status='queued' AND COALESCE(target,'miner')='miner' ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED"
-                        ") RETURNING *", datetime.utcnow())
+                    if on:
+                        row = await conn.fetchrow(
+                            "UPDATE auto_sales SET status='selling', started_at=$1 WHERE id = ("
+                            "SELECT id FROM auto_sales WHERE status='queued' AND COALESCE(target,'miner')='miner' ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED"
+                            ") RETURNING *", datetime.utcnow())
+                    if not row:
+                        mine = await conn.fetchrow("UPDATE am_assigned SET status='selling' WHERE id = (SELECT id FROM am_assigned "
+                                                   "WHERE status='queued' ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING *")
+                if mine:
+                    took = True
+                    try:
+                        extra = await ama_process(dict(mine))
+                    except Exception as e:
+                        print(f"[assign] sale error: {type(e).__name__}: {e}")
+                        await ama_mark(dict(mine), 'unclear', f"{type(e).__name__} - check G-Miner", inc=1)
                 if row:
                     took = True
                     try:
@@ -20884,6 +21168,7 @@ async def am_panel() -> Tuple[str, InlineKeyboardMarkup]:
         [bbtn("💸", f"Auto-Withdraw: {'ON' if wd_on else 'OFF'}", "am_wd", "success" if wd_on else "primary"),
          bbtn("📜", "Withdraw Report", "am_wr:1", "primary")],
         [bbtn("📥", f"Queue Pending ({unqueued})", "am_qpend", "primary"), bbtn("📋", "Recent", "am_recent", "primary")],
+        [bbtn("📤", "Assign Accounts", "ama_home", "success")],
         [bbtn("📋", f"Gtask: {'ON' if gt_on else 'OFF'}", "gt_home", "success" if gt_on else "primary")],
         [bbtn("🔄", "Refresh", "am_home", "primary")],
         [gback("back_admin_menu")],
