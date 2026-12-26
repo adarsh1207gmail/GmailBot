@@ -3925,6 +3925,7 @@ async def init_db():
         await conn.execute("ALTER TABLE holds ADD COLUMN IF NOT EXISTS bulk_tag TEXT DEFAULT NULL")
         # /file export: set when a Gmail + App Password was handed to the admin, so it is never given twice
         await conn.execute("ALTER TABLE holds ADD COLUMN IF NOT EXISTS file_exported_at TIMESTAMP DEFAULT NULL")
+        await conn.execute("ALTER TABLE holds ADD COLUMN IF NOT EXISTS file_bad_at TIMESTAMP DEFAULT NULL")
         # /text export: set when a Gmail line (gmail:password:2fakey:app-password) was handed to the admin, so it is never listed twice
         await conn.execute("ALTER TABLE holds ADD COLUMN IF NOT EXISTS text_exported_at TIMESTAMP DEFAULT NULL")
         # /export (Task Gmails only): set when a Gmail was handed to the admin by /export, so it is never exported twice
@@ -24174,10 +24175,10 @@ async def admin_file_command(message: Message, state: FSMContext):
 
 async def run_file_check(message: Message):
     async with db_pool.acquire() as conn:
-        rows = await conn.fetch("SELECT id, email, app_password, status FROM holds WHERE kind='sell' ORDER BY id ASC")
+        rows = await conn.fetch("SELECT id, email, app_password, status, file_bad_at FROM holds WHERE kind='sell' ORDER BY id ASC")
         given_rows = await conn.fetch("SELECT email FROM holds WHERE file_exported_at IS NOT NULL")
     already = {normalize_gmail(r['email']) for r in given_rows if r['email']}
-    items, rejected, no_app, given_skip = {}, set(), set(), set()      # items[key] = (app password, status, hold id)
+    items, rejected, no_app, given_skip, bad_seen = {}, set(), set(), set(), set()   # items[key] = (app password, status, hold id)
     for r in rows:
         key = normalize_gmail(r['email'])
         if not key:
@@ -24188,14 +24189,19 @@ async def run_file_check(message: Message):
         if key in already:
             given_skip.add(key)
             continue
+        if r['file_bad_at'] is not None:              # this submission was already checked and the App Password failed
+            bad_seen.add(key)
+            continue
         pw = clean_app_password(r['app_password'])
         if pw:
             items[key] = (pw, r['status'], r['id'])   # the newest submission of a Gmail wins
         else:
             no_app.add(key)
-    rejected -= set(items) | no_app | given_skip
+    bad_skip = bad_seen - set(items) - given_skip     # a newer submission of the same Gmail is still checked
+    rejected -= set(items) | no_app | given_skip | bad_skip
     no_app -= set(items)
     notes = ([f"• {len(given_skip)} already given before - skipped"] if given_skip else []) + (
+        [f"• {len(bad_skip)} invalid before - skipped"] if bad_skip else []) + (
         [f"• {len(rejected)} rejected - not included (not bought)"] if rejected else []) + (
         [f"• {len(no_app)} without an App Password"] if no_app else [])
     if not items:
@@ -24226,6 +24232,13 @@ async def run_file_check(message: Message):
     good = [(g, v[0]) for g, v in items.items() if results[g] is True]
     good_ids = [items[g][2] for g in items if results[g] is True]
     invalid = [g for g in items if results[g] is False]
+    bad_ids = [items[g][2] for g in invalid]
+    if bad_ids:
+        try:
+            async with db_pool.acquire() as conn:
+                await conn.execute("UPDATE holds SET file_bad_at=$2 WHERE id = ANY($1::int[])", bad_ids, datetime.utcnow())
+        except Exception as e:
+            print(f"/file bad-mark error: {e}")
     unknown = [g for g in items if results[g] is None]
     lines = [f"{E_HOLDER} <b>/file check finished</b>", "━━━━━━━━━━━━━━━━━━", f"{E_OK} <b>Working:</b> <code>{len(good)}</code> of <code>{total}</code>"]
     lines += [f"• {label}: <code>{n}</code>" for st, label in FILE_STATUSES.items() if (n := sum(1 for g, _pw in good if items[g][1] == st))]
