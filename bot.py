@@ -771,6 +771,8 @@ def _classify_rcpt_reply(code: int, msg) -> tuple:
         return GMAIL_LIVE, ""
     if "over quota" in low or "5.2.2" in low or "4.2.2" in low or "mailbox full" in low:
         return GMAIL_LIVE, ""
+    if "receiving mail" in low:             # "...is receiving mail too quickly / at a rate that prevents..." -> a working mailbox
+        return GMAIL_LIVE, ""
     if code in (550, 551, 553, 554):
         if "disabled" in low or "5.2.1" in low or "disableduser" in low or "suspended" in low:
             return GMAIL_DISABLED, ""
@@ -782,8 +784,13 @@ def _classify_rcpt_reply(code: int, msg) -> tuple:
         return GMAIL_DISABLED, ""           # Google refused this address for any other reason than 'exists'
     return GMAIL_UNKNOWN, f"Google mail server gave an unclear answer (SMTP {code})"
 
-def _smtp_probe_host(host: str, email: str) -> tuple:
-    """One RCPT probe against one host. Nothing is ever sent. Returns (state, reason, connection_failed)."""
+_MX_HONEST_UNTIL = {}       # host -> unix time until which its "exists" answers are trusted
+_MX_HONEST_SECONDS = 300
+
+def _smtp_probe_host(host: str, email: str, raw: list = None) -> tuple:
+    """One RCPT probe against one host. Nothing is ever sent. Returns (state, reason, connection_failed).
+    "Exists" only counts when the same host says "does not exist" to an address that cannot exist - a server that says yes
+    to everything proves nothing. Google's own words are appended to `raw`."""
     try:
         with _SMTP4(host, 25, timeout=MANUAL_VALIDATOR_TIMEOUT) as server:
             server.ehlo(MANUAL_VALIDATOR_HELO)
@@ -791,11 +798,21 @@ def _smtp_probe_host(host: str, email: str) -> tuple:
             if code != 250:
                 return GMAIL_UNKNOWN, f"Google mail server refused the verification probe (SMTP {code})", False
             code, msg = server.rcpt(email)
+            state, why = _classify_rcpt_reply(code, msg)
+            if raw is not None:
+                said = msg.decode("utf-8", "replace") if isinstance(msg, (bytes, bytearray)) else str(msg)
+                raw.append(f"{code} {' '.join(said.split())}"[:160])
+            if state == GMAIL_LIVE and _MX_HONEST_UNTIL.get(host, 0) < time.time():
+                fake = "zq" + "".join(secrets.choice(string.ascii_lowercase + string.digits) for _ in range(26)) + "@gmail.com"
+                fcode, _fm = server.rcpt(fake)
+                if fcode in (250, 251):
+                    return GMAIL_UNKNOWN, "Google's mail server says 'exists' to every address right now, so its answer proves nothing", False
+                if fcode in (550, 551, 553, 554):
+                    _MX_HONEST_UNTIL[host] = time.time() + _MX_HONEST_SECONDS
             try:
                 server.rset()
             except Exception:
                 pass
-            state, why = _classify_rcpt_reply(code, msg)
             return state, why, False
     except (socket.timeout, TimeoutError):
         return GMAIL_UNKNOWN, "Gmail check timed out (the connection to Google's mail server is blocked or too slow)", True
@@ -827,14 +844,14 @@ def _mx_order() -> list:
     bad = [h for h in hosts if _MX_BAD_UNTIL.get(h, 0) > now]
     return good + bad
 
-def _manual_smtp_classify(email: str, why: list = None) -> str:
+def _manual_smtp_classify(email: str, why: list = None, raw: list = None) -> str:
     """Upgraded manual validator: returns GMAIL_LIVE / GMAIL_DISABLED / GMAIL_UNREGISTERED / GMAIL_UNKNOWN.
     Tries the healthiest Gmail MX first and moves on to the next host ONLY when the connection itself failed
     (hosts that failed recently are tried last). The plain-text reason for an UNKNOWN answer is appended to `why`."""
     last_reason = ""
     failed_hosts = 0
     for host in _mx_order():
-        state, reason, conn_failed = _smtp_probe_host(host, email)
+        state, reason, conn_failed = _smtp_probe_host(host, email, raw)
         if state != GMAIL_UNKNOWN:
             _MX_BAD_UNTIL.pop(host, None)
             return state
@@ -3536,6 +3553,7 @@ class AdminState(StatesGroup):
     waiting_for_validator_key = State()
     waiting_for_transfer_admin_id = State()
     waiting_for_support_reply = State()
+    waiting_for_gmail_check = State()        # /check
     waiting_for_change_tasks_rate = State()
     waiting_for_change_sell_rate = State()
     waiting_for_change_min_withdraw = State()
@@ -12716,7 +12734,7 @@ def _manual_smtp_state(email: str, why: list = None):
         return False
     return None
 
-async def _netnit_gmail_state(email: str, why: list = None):
+async def _netnit_gmail_state(email: str, why: list = None, raw: list = None):
     """True / False from the third-party validator, None when it could not give an answer."""
     def _w(msg: str):
         if why is not None:
@@ -12737,6 +12755,8 @@ async def _netnit_gmail_state(email: str, why: list = None):
                 for res in data.get("results", []):
                     if str(res.get("email", "")).strip().lower() == email:
                         st = str(res.get("status", "")).strip().lower()
+                        if raw is not None:
+                            raw.append(st)
                         if st in ("good", "valid", "deliverable", "live"):
                             return True
                         if st not in ("", "unknown", "error", "timeout", "retry", "pending", "checking", "processing", "limit",
@@ -12788,9 +12808,18 @@ async def holder_gmail_exists_state(email: str, why: list = None):
 def _app_password_state_sync(email: str, app_password: str, why: list = None):
     """The shared App Password check for the Holder; the reason of a None answer is appended to `why`."""
     state, reason = gmail_login_state(email, app_password)
-    if state is None and why is not None:
+    if state is not True and why is not None:
         why.append(reason)
     return state
+
+def login_refusal_kind(reason: str) -> str:
+    """What a refused login says about the account: 'disabled', 'phone' (Google wants a verification first) or ''."""
+    low = str(reason or "").lower()
+    if "account disabled" in low or "account has been disabled" in low or "account is disabled" in low or "suspended" in low:
+        return "disabled"
+    if "5.7.14" in low or "web browser" in low or "webalert" in low or "verify your" in low:
+        return "phone"
+    return ""
 
 async def holder_app_password_state(email: str, app_password: str, why: list = None):
     try:
@@ -12837,12 +12866,24 @@ async def holder_precheck_detailed(email: str, app_password: str):
         pw_why = []
         pw_state = await holder_app_password_state(email, str(app_password), pw_why)
         if pw_state is False:
+            said = (pw_why[0] if pw_why else "refused by Google")[:150]
+            kind = login_refusal_kind(said)
+            if kind:                        # Google itself says the account is closed or locked behind a verification
+                return [AUTO_REJECT_REASON_UNAVAILABLE], False, [("Account disabled" if kind == "disabled" else "Needs a phone / verification") + f" | {said}"]
             if gmail_state is True:
                 # a Gmail that was disabled a moment ago: the address is asked again before the password gets the blame
                 await asyncio.sleep(HOLDER_ADDRESS_RETRY_SECONDS)
                 if await holder_gmail_exists_state(email, []) is False:
                     return [AUTO_REJECT_REASON_UNAVAILABLE], False, ["Address: not available"]
-                return [AUTO_REJECT_REASON_CREDENTIALS], False, ["Address: exists | App Password: refused by Google"]
+                by = "Manual"
+                if holder_check_mode() == "third":      # second opinion from Google's mail server (free)
+                    by = "Third Party"
+                    st = await manual_gmail_state(email)
+                    if st in (GMAIL_DISABLED, GMAIL_UNREGISTERED):
+                        return [AUTO_REJECT_REASON_UNAVAILABLE], False, ["Address: not available (Manual, Third Party said exists)"]
+                    if st == GMAIL_LIVE:
+                        by = "Third Party + Manual"
+                return [AUTO_REJECT_REASON_CREDENTIALS], False, [f"Address: exists ({by}) | App Password: {said}"]
             # address unknown + login refused: it can be a disabled Gmail or a changed password -> never guess the reason
             return [], True, ["App Password was refused, but the address could not be checked ("
                               + (gmail_why[0] if gmail_why else "the validator gave no answer")
@@ -13014,6 +13055,140 @@ async def auto_release_worker():
         except Exception as e:
             print(f"Auto release worker error: {e}")
         await asyncio.sleep(AUTO_RELEASE_INTERVAL)
+
+# ---------- /check: the admin checks any Gmail address ----------
+CHECK_MAX = 20
+_CHECK_LISTS = {}            # {token: [emails]} - for the "check with ..." buttons
+
+async def gmail_check_report(email: str, mode: str) -> str:
+    """One Gmail, one result line: Exists / Disabled / Needs a phone / Does not exist / No answer."""
+    raw, why = [], []
+    note = ""
+    if mode == "third":
+        if not EMAILABLE_API_KEY:
+            state, why = "none", ["No Third-Party API key is set (Validator → Change API Key)"]
+        else:
+            res = await _netnit_gmail_state(email, why, raw)
+            word = raw[0] if raw else ""
+            state = ("ok" if res is True else "none" if res is None else
+                     "phone" if any(x in word for x in ("verif", "phone", "challenge", "checkpoint")) else
+                     "gone" if any(x in word for x in ("unreg", "not_found", "notfound", "not found", "not_exist", "nonexist")) else
+                     "disabled" if any(x in word for x in ("disab", "suspend", "banned")) else "bad")
+            note = f"API answer: {word}" if word else ""
+    else:
+        try:
+            st = await run_net_check(_manual_smtp_classify, email, why, raw, timeout=25.0)
+        except Exception as e:
+            st, why = GMAIL_UNKNOWN, [f"Gmail check did not finish in time ({type(e).__name__})"]
+        state = {GMAIL_LIVE: "ok", GMAIL_DISABLED: "disabled", GMAIL_UNREGISTERED: "gone"}.get(st, "none")
+        note = f"Google: {raw[0]}" if raw else ""
+    # Gmails the bot already has: the App Password shows what the address alone cannot (locked behind a phone verification)
+    login = ""
+    if state in ("ok", "none"):
+        async with db_pool.acquire() as conn:
+            pw = await conn.fetchval("SELECT app_password FROM holds WHERE email=$1 AND COALESCE(app_password, '') <> '' ORDER BY id DESC LIMIT 1", email)
+        if pw:
+            pw_why = []
+            ok = await holder_app_password_state(email, pw, pw_why)
+            kind = login_refusal_kind(pw_why[0]) if ok is False and pw_why else ""
+            if ok is True:
+                state, login = "ok", "App Password: works"
+            elif kind:
+                state, login = kind, f"Login: {pw_why[0]}"
+            else:
+                login = "App Password: " + ("invalid" if ok is False else "no answer")
+    label = {"ok": f"{E_OK} <b>Exists</b>", "disabled": f"{E_NO} <b>Disabled</b>", "phone": f"{E_WARN} <b>Needs a phone</b>",
+             "gone": f"{E_NO} <b>Does not exist</b>", "bad": f"{E_NO} <b>Not available</b>", "none": f"{E_WARN} <b>No answer</b>"}[state]
+    extra = [x for x in ((why[0] if why and state == "none" else ""), note, login) if x]
+    return f"{E_MAIL} <code>{_esc(email)}</code>\n{label}" + "".join(f"\n<i>{_esc(x[:170])}</i>" for x in extra)
+
+async def _run_gmail_check(chat_id: int, emails: list, mode: str, message_id: int = None):
+    name = "Third Party" if mode == "third" else "Manual"
+    head = f"{E_CHECK} <b>Gmail Check</b> · {name}\n━━━━━━━━━━━━━━━━━━\n\n"
+    mid = await _flow_edit(chat_id, message_id, head + f"{E_TIME} Checking {len(emails)} Gmail(s)...", None)
+    sem = asyncio.Semaphore(3)
+
+    async def one(e):
+        async with sem:
+            try:
+                return await gmail_check_report(e, mode)
+            except Exception as ex:
+                print(f"/check error: {type(ex).__name__}: {ex}")
+                return f"{E_MAIL} <code>{_esc(e)}</code>\n{E_WARN} <b>No answer</b>\n<i>{type(ex).__name__}</i>"
+    results = await asyncio.gather(*(one(e) for e in emails))
+    if len(_CHECK_LISTS) > 200:
+        _CHECK_LISTS.clear()
+    token = secrets.token_hex(4)
+    _CHECK_LISTS[token] = emails
+    other = "manual" if mode == "third" else "third"
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(**bk("🔄", "Check Again"), callback_data=f"gcheck:{mode}:{token}", style="primary")],
+        [InlineKeyboardButton(text=f"Check with {'Third Party' if other == 'third' else 'Manual'}", callback_data=f"gcheck:{other}:{token}")]])
+    pages, cur = [], head
+    for r in results:
+        if len(cur) + len(r) > 3600:
+            pages.append(cur)
+            cur = ""
+        cur += r + "\n\n"
+    pages.append(cur)
+    for i, page in enumerate(pages):
+        last = kb if i == len(pages) - 1 else None
+        if i == 0:
+            await _flow_edit(chat_id, mid, page, last)
+        else:
+            await bot.send_message(chat_id, page, parse_mode=ParseMode.HTML, reply_markup=last)
+
+def _check_parse(text: str) -> list:
+    out = []
+    for x in re.split(r"[\s,;|]+", text or ""):
+        x = x.split(":")[0].strip("<>()")
+        if "@" in x and not x.lower().endswith(("@gmail.com", "@googlemail.com")):
+            continue
+        e = normalize_gmail(x) if x else ""
+        if re.fullmatch(r"[a-z0-9]{1,64}@gmail\.com", e) and e not in out:
+            out.append(e)
+    return out
+
+@dp.message(Command("check"), StateFilter("*"))
+async def admin_check_cmd(message: Message, command: CommandObject, state: FSMContext):
+    """/check a@gmail.com b@gmail.com ... -> is the address alive? (Validator setting decides: Manual or Third Party)"""
+    if message.from_user.id != ADMIN_ID:
+        return
+    emails = _check_parse(command.args)
+    if not emails:
+        await state.set_state(AdminState.waiting_for_gmail_check)
+        await message.answer(f"{E_CHECK} <b>Gmail Check</b>\n\nSend the Gmail address (or up to {CHECK_MAX}, one per line).", parse_mode=ParseMode.HTML)
+        return
+    await _check_go(message, emails)
+
+@dp.message(AdminState.waiting_for_gmail_check, F.text, ~F.text.startswith("/"), ~F.text.in_(MENU_BUTTONS))
+async def admin_check_input(message: Message, state: FSMContext):
+    if message.from_user.id != ADMIN_ID:
+        return
+    emails = _check_parse(message.text)
+    if not emails:
+        await message.answer(f"{E_NO} No Gmail address found. Send it like <code>example@gmail.com</code>.", parse_mode=ParseMode.HTML)
+        return
+    await state.clear()
+    await _check_go(message, emails)
+
+async def _check_go(message: Message, emails: list):
+    if len(emails) > CHECK_MAX:
+        await message.answer(f"{E_WARN} Checking the first {CHECK_MAX} of {len(emails)}.", parse_mode=ParseMode.HTML)
+    await _run_gmail_check(message.chat.id, emails[:CHECK_MAX], holder_check_mode())
+
+@dp.callback_query(F.data.startswith("gcheck:"))
+async def cb_gmail_check(call: CallbackQuery):
+    if call.from_user.id != ADMIN_ID:
+        await call.answer()
+        return
+    _p, mode, token = call.data.split(":")
+    emails = _CHECK_LISTS.get(token)
+    if not emails:
+        await call.answer("This list is too old. Send /check again.", show_alert=True)
+        return
+    await call.answer()
+    await _run_gmail_check(call.message.chat.id, emails, "third" if mode == "third" else "manual", call.message.message_id)
 
 # ---------- CHECK NOW (Holder): checks every Holder Gmail now, rejects the changed ones, releases NOTHING ----------
 _HOLD_CHECK_RUNNING = [False]
