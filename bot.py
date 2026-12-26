@@ -35825,7 +35825,6 @@ def pg_header_lines(g: dict, parts: int) -> list:
     lines = [
         f"<blockquote>💎 <b>Prize:</b> {pg_money(g['prize_usd'])} × {n} winner{'s' if n > 1 else ''}\n"
         f"💰 <b>Total Pool:</b> {pg_money(total)}</blockquote>",
-        f"👥 <b>Participants:</b> {parts}",
         f"⏳ <b>Ends:</b> {fmt_dt(g['ends_at'])} IST",
         f"{pg_time_bar(g)}  •  <i>{fmt_left(g['ends_at'])}</i>",
     ]
@@ -36156,22 +36155,38 @@ async def pg_finalize(gid: int):
             total_parts = int(await conn.fetchval("SELECT COUNT(*) FROM pg_entries WHERE giveaway_id=$1", gid) or 0)
         elig = {r["user_id"]: r for r in elig_rows}
         n = int(g["winners_count"])
-        chosen, skipped_picks, random_filled = [], [], 0
+        chosen, skipped_picks, random_filled, pick_info = [], [], 0, {}
         if g["win_mode"] == "admin":
-            for uid in pg_picks(g):
+            picks = pg_picks(g)
+            async with db_pool.acquire() as conn:
+                banned = {r["user_id"] for r in await conn.fetch(
+                    "SELECT user_id FROM banned_users WHERE user_id = ANY($1::bigint[])", picks)} if picks else set()
+                extra = [u for u in picks if u not in elig and u not in banned]
+                if extra:
+                    for r in await conn.fetch(
+                        "SELECT DISTINCT ON (user_id) user_id, full_name, username FROM pg_entries "
+                        "WHERE user_id = ANY($1::bigint[]) ORDER BY user_id, joined_at DESC", extra):
+                        pick_info[r["user_id"]] = (r["full_name"], r["username"])
+            for uid in picks:
                 if len(chosen) >= n:
                     break
-                if uid in elig and uid not in chosen:
-                    chosen.append(uid)
-                else:
+                if uid in banned or uid in chosen:
                     skipped_picks.append(uid)
+                    continue
+                chosen.append(uid)                     # participant or not, the admin's pick is honoured
         pool = [u for u in elig if u not in chosen]
         need = n - len(chosen)
         if need > 0 and pool:
             take = secrets.SystemRandom().sample(pool, min(need, len(pool)))
             chosen += take
             random_filled = len(take)
-        winners = [{"id": u, "name": elig[u]["full_name"] or "User", "username": elig[u]["username"] or ""} for u in chosen]
+
+        def _winfo(u):
+            if u in elig:
+                return elig[u]["full_name"] or "User", elig[u]["username"] or ""
+            nm, un = pick_info.get(u, ("User", ""))
+            return nm or "User", un or ""
+        winners = [{"id": u, "name": _winfo(u)[0], "username": _winfo(u)[1]} for u in chosen]
 
         prize = float(g["prize_usd"])
         units = usd_to_units(prize)
@@ -36236,7 +36251,7 @@ async def pg_finalize(gid: int):
         wl = "\n".join(f"{pg_rank_icon(i)} <code>{w['id']}</code> • {pg_short(w['name'])}" for i, w in enumerate(winners)) or "—"
         extra = ""
         if skipped_picks:
-            extra += "\n⚠️ Your picks skipped (no longer eligible): " + ", ".join(f"<code>{u}</code>" for u in skipped_picks)
+            extra += "\n⚠️ Your picks skipped (banned): " + ", ".join(f"<code>{u}</code>" for u in skipped_picks)
         if g["win_mode"] == "admin" and random_filled:
             extra += f"\nℹ️ {random_filled} slot(s) were filled randomly (not enough eligible picks)."
         await bot.send_message(
@@ -36321,7 +36336,7 @@ def pg_admin_text(g: dict, stats: dict) -> str:
     if g["win_mode"] == "admin":
         shown = ", ".join(f"<code>{u}</code>" for u in picks) if picks else "<i>none yet — tap Choose Winners</i>"
         lines.append(f"👑 <b>Your picks ({len(picks)}/{n}):</b> {shown}")
-        lines.append("<i>Empty slots are filled randomly at the draw. Users are never told you picked.</i>")
+        lines.append("<i>Empty slots are filled randomly from participants. Users are never told you picked.</i>")
     lines.append("\n<i>Participants are re-checked every 15 min and once more right before the draw.</i>")
     return "\n".join(lines)
 
@@ -36681,8 +36696,8 @@ async def pg_a_picks(call: CallbackQuery, state: FSMContext):
     shown = ", ".join(f"<code>{u}</code>" for u in cur) if cur else "<i>none</i>"
     await _edit_or_send(
         call,
-        f"👑 <b>Choose winners</b>\n{PG_LINE}\nSend up to <b>{n}</b> user ID(s) of <b>active participants</b>, separated by spaces, commas or new lines.\n\n"
-        f"Current picks: {shown}\n<i>Empty slots are filled randomly at the draw. Users are never told you picked.</i>",
+        f"👑 <b>Choose winners</b>\n{PG_LINE}\nSend up to <b>{n}</b> user ID(s), separated by spaces, commas or new lines.\nThey do <b>not</b> have to have joined — you can pick anyone.\n\n"
+        f"Current picks: {shown}\n<i>Empty slots are filled randomly from participants. Users are never told you picked.</i>",
         pg_kb([pg_btn("🗑", "Clear picks", "pga:picks_clear", "danger")], [pg_back("pga:home")])
     )
 
@@ -36718,21 +36733,26 @@ async def pg_a_picks_in(message: Message, state: FSMContext):
         await message.answer(f"❌ This giveaway has only <b>{n}</b> winner slot(s). You sent {len(ids)} IDs.", parse_mode=ParseMode.HTML, reply_markup=pg_kb([pg_back("pga:home")]))
         return
     async with db_pool.acquire() as conn:
-        rows = await conn.fetch("SELECT user_id FROM pg_entries WHERE giveaway_id=$1 AND status='active' AND user_id = ANY($2::bigint[])", g["id"], ids)
-        ok_ids = {r["user_id"] for r in rows}
-        valid = [u for u in ids if u in ok_ids]
-        invalid = [u for u in ids if u not in ok_ids]
+        banned = {r["user_id"] for r in await conn.fetch("SELECT user_id FROM banned_users WHERE user_id = ANY($1::bigint[])", ids)}
+        parts = {r["user_id"] for r in await conn.fetch(
+            "SELECT user_id FROM pg_entries WHERE giveaway_id=$1 AND status='active' AND user_id = ANY($2::bigint[])", g["id"], ids)}
+        valid = [u for u in ids if u not in banned]
+        invalid = [u for u in ids if u in banned]
         if valid:
             await conn.execute("UPDATE pg_giveaways SET admin_picks=$2, win_mode='admin' WHERE id=$1", g["id"], json.dumps(valid))
     if not valid:
-        await message.answer("❌ None of those IDs is an <b>active participant</b>. Check the Participants list and try again.",
+        await message.answer("❌ Those IDs are all banned users. Pick others.",
                              parse_mode=ParseMode.HTML, reply_markup=pg_kb([pg_back("pga:home")]))
         return
     PG_ACTIVE["admin_picks"] = json.dumps(valid)
     PG_ACTIVE["win_mode"] = "admin"
     await state.clear()
-    warn = ("\n⚠️ Skipped (not active participants): " + ", ".join(f"<code>{u}</code>" for u in invalid)) if invalid else ""
-    await message.answer(f"✅ <b>{len(valid)} winner pick(s) saved.</b>{warn}", parse_mode=ParseMode.HTML)
+    non_parts = [u for u in valid if u not in parts]
+    warn = ("\n⚠️ Skipped (banned): " + ", ".join(f"<code>{u}</code>" for u in invalid)) if invalid else ""
+    note = ("\nℹ️ Not current participants, picked anyway: " + ", ".join(f"<code>{u}</code>" for u in non_parts)) if non_parts else ""
+    await message.answer(f"✅ <b>{len(valid)} winner pick(s) saved.</b>{warn}{note}\n"
+                         f"<i>A picked non-participant still gets the prize credited; they see the win message only if they have opened the bot.</i>",
+                         parse_mode=ParseMode.HTML)
     text, kb = await pg_admin_panel()
     await message.answer(text, parse_mode=ParseMode.HTML, reply_markup=kb)
 
