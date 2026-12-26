@@ -60,6 +60,7 @@ body{overflow-x:hidden}
 .tile svg{width:30px;height:30px}
 .tile .badge{position:absolute;right:-5px;bottom:-5px;width:21px;height:21px;border-radius:50%;background:#fff;display:grid;place-items:center;box-shadow:0 1px 4px rgba(0,0,0,.15)}
 .tile .badge svg{width:17px;height:17px}
+.tile .flag{position:absolute;left:-5px;top:-5px;min-width:19px;height:19px;padding:0 2px;border-radius:50%;background:#fff;display:grid;place-items:center;font-size:12px;line-height:1;box-shadow:0 1px 4px rgba(0,0,0,.15)}
 .tile img.lg{width:34px;height:34px;object-fit:contain}
 .tile.upi img.lg{width:42px;height:13px;object-fit:cover;object-position:top}
 .tile.upi .w{font:800 14px/1 "Poppins",system-ui,sans-serif;color:#334155}
@@ -199,6 +200,8 @@ const ICONS = {
 };
 // The official UPI logo (NPCI's file, public domain on Wikimedia Commons). Falls back to a text tile if it can't load.
 const UPI_LOGO = "https://upload.wikimedia.org/wikipedia/commons/6/6f/UPI_logo.svg";
+// bKash logo (set to the real brand asset when bKash is wired into the Mini App). Empty -> pink "bKash" wordmark fallback.
+const BKASH_LOGO = "";
 const tg = window.Telegram && window.Telegram.WebApp;
 const DEMO = new URLSearchParams(location.search).has("demo");
 let S = null, cur = null, busy = false;
@@ -229,11 +232,14 @@ function haptic(kind){try{ if(kind==="ok") sfx("ok"); else if(kind==="error") sf
   if(!tg||!tg.HapticFeedback) return;
   if(kind==="ok"||kind==="error"||kind==="warning") tg.HapticFeedback.notificationOccurred(kind==="ok"?"success":kind);
   else tg.HapticFeedback.impactOccurred(kind||"light"); }catch(e){}}
+const FLAG = { upi:"🇮🇳", bkash:"🇧🇩", redeem:"🇮🇳", ltc:"🌐", usdt:"🌐" };
+function flagBadge(key){ return FLAG[key] ? `<span class="flag">${FLAG[key]}</span>` : ""; }
 function tile(key){
-  if(key==="upi") return `<div class="tile upi"><img class="lg" src="${UPI_LOGO}" alt="UPI" onerror="this.outerHTML='<span class=&quot;w&quot;>UPI</span>'"></div>`;
-  if(key==="usdt") return `<div class="tile">${ICONS.usdt}<span class="badge">${ICONS.bnb}</span></div>`;
-  if(key==="ltc") return `<div class="tile">${ICONS.ltc}</div>`;
-  if(key==="redeem") return `<div class="tile">${ICONS.gplay.replace("<svg",'<svg class="lg" style="width:30px;height:30px"')}</div>`;
+  if(key==="upi") return `<div class="tile upi"><img class="lg" src="${UPI_LOGO}" alt="UPI" onerror="this.outerHTML='<span class=&quot;w&quot;>UPI</span>'">${flagBadge("upi")}</div>`;
+  if(key==="bkash") return `<div class="tile bkash"><img class="lg" src="${BKASH_LOGO}" alt="bKash" onerror="this.outerHTML='<span class=&quot;w&quot; style=&quot;color:#e2136e&quot;>bKash</span>'">${flagBadge("bkash")}</div>`;
+  if(key==="usdt") return `<div class="tile">${ICONS.usdt}<span class="badge">${ICONS.bnb}</span>${flagBadge("usdt")}</div>`;
+  if(key==="ltc") return `<div class="tile">${ICONS.ltc}${flagBadge("ltc")}</div>`;
+  if(key==="redeem") return `<div class="tile">${ICONS.gplay.replace("<svg",'<svg class="lg" style="width:30px;height:30px"')}${flagBadge("redeem")}</div>`;
   return `<div class="tile bolt">${ICONS.bolt}</div>`;
 }
 function upiApps(){
