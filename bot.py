@@ -378,6 +378,19 @@ CFMAIL_ON = bool(CFMAIL_URL and CFMAIL_TOKEN and CFMAIL_DOMAIN)
 CFMAIL_STOCK = 200                # ready addresses kept in the database (they are just names - free and unlimited)
 if CFMAIL_ON:
     RECOVERY_DOMAIN = CFMAIL_DOMAIN
+# Old own-domains whose mail the gw-mail Worker still holds. New addresses are always minted on CFMAIL_DOMAIN;
+# these only let addresses already given to users keep being read/verified after a domain switch.
+CFMAIL_LEGACY_DOMAINS = [d.strip().lower().lstrip("@") for d in (os.getenv("CFMAIL_LEGACY_DOMAINS") or "").split(",") if d.strip()]
+for _d in ("nexabet.online",):    # the previous own domain is always still recognised
+    if _d and _d != CFMAIL_DOMAIN and _d not in CFMAIL_LEGACY_DOMAINS:
+        CFMAIL_LEGACY_DOMAINS.append(_d)
+CFMAIL_DOMAINS = [d for d in ([CFMAIL_DOMAIN] + CFMAIL_LEGACY_DOMAINS) if d]
+
+def cf_domain_match(address) -> bool:
+    """True when an address is on the own Cloudflare mail domain - the current one OR a previous one -
+    so recovery addresses already given out still verify after the domain is switched."""
+    a = str(address or "").strip().lower()
+    return bool(CFMAIL_ON and any(a.endswith("@" + d) for d in CFMAIL_DOMAINS))
 
 # GLOBAL DYNAMIC RATES & DEFAULTS
 DEFAULT_TASK_RATE = 0.52          # USD
@@ -2904,7 +2917,7 @@ async def _rec_inbox_id(account_id: str):
 
 def _rec_is_cf(rec: dict) -> bool:
     """This mailbox lives on the own catch-all domain (read through the Cloudflare Worker)."""
-    return CFMAIL_ON and str((rec or {}).get("address") or "").strip().lower().endswith("@" + CFMAIL_DOMAIN)
+    return cf_domain_match((rec or {}).get("address"))
 
 async def _cf_req(path: str, params=None, timeout: float = 20.0):
     """Cloudflare mail Worker -> (http_status, json_or_None). Never raises; status 0 = network problem."""
@@ -2959,7 +2972,7 @@ def _inbox_token(address: str) -> str:
     return "".join(_INBOX_ABC[b % 62] for b in sig[:24])
 
 def is_own_domain_address(address) -> bool:
-    return bool(CFMAIL_ON and str(address or "").strip().lower().endswith("@" + CFMAIL_DOMAIN))
+    return cf_domain_match(address)
 
 async def _cf_post(path: str, payload: dict, timeout: float = 25.0):
     """POST JSON to the mail Worker -> (http_status, json_or_None). Never raises."""
@@ -26181,7 +26194,7 @@ async def admin_inbox_link(message: Message, command: CommandObject = None):
         return
     q = arg[0].strip().lower()
     gmail, addresses = None, []
-    if q.endswith("@" + CFMAIL_DOMAIN):
+    if cf_domain_match(q):
         addresses = [q]
         async with db_pool.acquire() as conn:
             gmail = await conn.fetchval(
@@ -26199,7 +26212,7 @@ async def admin_inbox_link(message: Message, command: CommandObject = None):
             if a and a not in addresses:
                 addresses.append(a)
     glink = None
-    if gmail and not q.endswith("@" + CFMAIL_DOMAIN):
+    if gmail and not cf_domain_match(q):
         async with db_pool.acquire() as conn:
             has_app = await conn.fetchval(
                 f"SELECT 1 FROM holds WHERE {_sql_norm_gmail('email')}=$1 AND COALESCE(app_password, '') <> '' LIMIT 1", gmail)
@@ -26245,7 +26258,7 @@ async def admin_block_link(message: Message, command: CommandObject = None):
         a = await rec_inbox_block(token=m_rec.group(1))
         if a:
             done.append(f"📬 Recovery inbox link of <code>{_esc(a)}</code>")
-    elif CFMAIL_DOMAIN and q.lower().endswith("@" + CFMAIL_DOMAIN):
+    elif cf_domain_match(q):
         a = await rec_inbox_block(address=q.lower())
         if a:
             done.append(f"📬 Recovery inbox link of <code>{_esc(a)}</code>")
