@@ -469,17 +469,20 @@ BULK_SELL_MAX_ITEMS = 15   # max Gmails per bulk-sell batch (keeps processing ti
 # /sell bulks     -> admin removes the limit: any user can sell unlimited Gmails in one Bulk Sell batch.
 # /sell bulks off -> the BULK_SELL_MAX_ITEMS limit applies again. Stored in bot_settings key 'bulk_unlimited'.
 BULK_UNLIMITED = False
-BULK_FILE_MAX_BYTES = 2 * 1024 * 1024   # safety cap for a .txt list upload (size only - not an item count)
+BULK_FILE_MAX_BYTES = 2 * 1024 * 1024   # safety cap for a file upload (size only - not an item count)
+BULK_TEXT_MAX = 50    # pasted text / .txt file: at most this many Gmails
+BULK_EXCEL_MAX = 200  # Excel (.xlsx) file: at most this many Gmails
 
 def bulk_sell_intro_line() -> str:
     if BULK_UNLIMITED:
-        return '• <b>Bulk Sell</b> — sell <b>unlimited</b> Gmails at once (paste a list or send a <b>.txt</b> file).'
-    return f'• <b>Bulk Sell</b> — sell up to {BULK_SELL_MAX_ITEMS} Gmails at once in one message.'
+        return '• <b>Bulk Sell</b> — sell <b>unlimited</b> Gmails at once (paste a list or send an <b>.xlsx</b> / <b>.txt</b> file).'
+    return f'• <b>Bulk Sell</b> — paste up to {BULK_TEXT_MAX}, or send an <b>Excel (.xlsx)</b> file for up to {BULK_EXCEL_MAX}.'
 
 def bulk_sell_limit_line() -> str:
     if BULK_UNLIMITED:
-        return '📦 <b>Limit:</b> <b>Unlimited</b> — paste your list, or send a <b>.txt file</b> (one Gmail per line) for big batches.'
-    return f'📦 <b>Limit:</b> up to <b>{BULK_SELL_MAX_ITEMS}</b> Gmails per batch.'
+        return '📦 <b>Limit:</b> <b>Unlimited</b> — paste your list, or send an <b>.xlsx</b> / <b>.txt</b> file for big batches.'
+    return (f'📦 <b>Limit:</b> up to <b>{BULK_TEXT_MAX}</b> pasted (or in a .txt), '
+            f'or up to <b>{BULK_EXCEL_MAX}</b> in an <b>Excel (.xlsx)</b> file.')
 
 def generate_bulk_tag() -> str:
     """Short unique tag shared by every item submitted in one Bulk Sell batch, e.g. BULK-H73J9."""
@@ -9886,36 +9889,112 @@ async def process_bulk_sell_input(message: Message, state: FSMContext):
     finally:
         _BULK_PARTS.pop(user_id, None)
     text = "\n".join(t for _mid, t in sorted(parts))
-    await _bulk_start(message, state, text.splitlines())
+    await _bulk_start(message, state, text.splitlines(), max_items=BULK_TEXT_MAX, source="pasted list")
+
+def _bulk_lines_from_xlsx(data: bytes) -> list:
+    """Reads a Bulk Sell .xlsx into 'gmail:password:2fa:app' lines. Accepts either one full record per cell,
+    or the four fields across columns (gmail, password, 2fa, app). Standard library only - no openpyxl."""
+    import xml.etree.ElementTree as ET
+
+    def _local(t):
+        return t.rsplit('}', 1)[-1]
+
+    def _colnum(ref):
+        m = re.match(r"[A-Z]+", (ref or "").upper())
+        n = 0
+        for ch in (m.group(0) if m else ""):
+            n = n * 26 + (ord(ch) - 64)
+        return n
+
+    lines = []
+    with zipfile.ZipFile(io.BytesIO(data)) as zf:
+        if sum(i.file_size for i in zf.infolist()) > 60 * 1024 * 1024:
+            raise ValueError("The spreadsheet is too large once unpacked.")
+        names = zf.namelist()
+        shared = []
+        if "xl/sharedStrings.xml" in names:
+            root = ET.fromstring(zf.read("xl/sharedStrings.xml"))
+            for si in root:
+                if _local(si.tag) == "si":
+                    shared.append("".join((t.text or "") for t in si.iter() if _local(t.tag) == "t"))
+        for name in sorted(n for n in names if re.fullmatch(r"xl/worksheets/[^/]+\.xml", n)):
+            root = ET.fromstring(zf.read(name))
+            for row in root.iter():
+                if _local(row.tag) != "row":
+                    continue
+                cells = {}
+                for c in row:
+                    if _local(c.tag) != "c":
+                        continue
+                    ctype = c.get("t")
+                    val = ""
+                    if ctype == "inlineStr":
+                        val = "".join((t.text or "") for t in c.iter() if _local(t.tag) == "t")
+                    else:
+                        v = next((ch for ch in c if _local(ch.tag) == "v"), None)
+                        if v is not None and v.text is not None:
+                            if ctype == "s":
+                                try:
+                                    val = shared[int(v.text)]
+                                except (ValueError, IndexError):
+                                    val = ""
+                            else:
+                                val = v.text
+                    if val and val.strip():
+                        cells[_colnum(c.get("r"))] = val.strip()
+                if not cells:
+                    continue
+                ordered = [cells[k] for k in sorted(cells)]
+                lines.append(ordered[0] if len(ordered) == 1 else ":".join(ordered))
+    if lines and "@" not in lines[0]:               # drop a header row like "gmail | password | 2fa | app"
+        lines = lines[1:]
+    return lines
 
 @dp.message(UserState.bulk_selling_input, F.document)
 async def process_bulk_sell_file(message: Message, state: FSMContext):
-    """Bulk Sell via a .txt file (one 'gmail:password:2fa_key:app_password' per line)."""
+    """Bulk Sell via a file: an Excel .xlsx (bigger batches) or a .txt list, one account per row/line."""
     doc = message.document
     fname = (doc.file_name or "").lower()
-    if not (fname.endswith(".txt") or (doc.mime_type or "").startswith("text/")):
+    mime = (doc.mime_type or "").lower()
+    is_xlsx = fname.endswith(".xlsx") or "spreadsheetml" in mime
+    is_txt = fname.endswith(".txt") or mime.startswith("text/")
+    if fname.endswith(".xls") and not is_xlsx:
         delete_user_input(message)
-        await _bulk_error(message, state, "Please send a .txt file, or paste the list as a message.")
+        await _bulk_error(message, state, "Old .xls files aren't supported — in Excel use 'Save As' .xlsx, then send it again.")
+        return
+    if not (is_xlsx or is_txt):
+        delete_user_input(message)
+        await _bulk_error(message, state, "Send an Excel (.xlsx) file, a .txt file, or paste the list as a message.")
         return
     if doc.file_size and doc.file_size > BULK_FILE_MAX_BYTES:
         delete_user_input(message)
         await _bulk_error(message, state, f"That file is too large (max {BULK_FILE_MAX_BYTES // (1024 * 1024)} MB). Split it into smaller files.")
         return
-    content = None
+    data = None
     for _attempt in range(3):
         buf = io.BytesIO()
         try:
             await bot.download(doc.file_id, destination=buf)
-            content = buf.getvalue().decode("utf-8-sig", errors="replace")
+            data = buf.getvalue()
             break
         except Exception as e:
             print(f"Bulk sell file download error: {type(e).__name__}")
             await asyncio.sleep(0.5)
     delete_user_input(message)
-    if content is None:
+    if data is None:
         await _bulk_error(message, state, "Could not read that file. Please send it again, or paste the list as a message.")
         return
-    await _bulk_start(message, state, content.splitlines())
+    if is_xlsx:
+        try:
+            lines = _bulk_lines_from_xlsx(data)
+        except Exception as e:
+            print(f"Bulk sell xlsx parse error: {type(e).__name__}: {e}")
+            await _bulk_error(message, state, "Could not read that Excel file. Use a real .xlsx with one account per row.")
+            return
+        await _bulk_start(message, state, lines, max_items=BULK_EXCEL_MAX, source="Excel file")
+    else:
+        content = data.decode("utf-8-sig", errors="replace")
+        await _bulk_start(message, state, content.splitlines(), max_items=BULK_TEXT_MAX, source=".txt file")
 
 @dp.message(UserState.bulk_selling_input, ~F.text)
 async def process_bulk_sell_other(message: Message, state: FSMContext):
@@ -9986,7 +10065,7 @@ async def bulk_jobs_resume():
                 asyncio.create_task(_bulk_run(_bulk_job_from_row(r)))
         asyncio.create_task(_go())
 
-async def _bulk_start(message: Message, state: FSMContext, raw_lines: list):
+async def _bulk_start(message: Message, state: FSMContext, raw_lines: list, max_items: int = None, source: str = "list"):
     user_id, chat_id = message.from_user.id, message.chat.id
     if await state.get_state() != UserState.bulk_selling_input.state:
         return                                  # the user left the step while the list was arriving
@@ -10000,8 +10079,9 @@ async def _bulk_start(message: Message, state: FSMContext, raw_lines: list):
     if not lines:
         await _bulk_error(message, state, "Send at least one line in the format shown below.")
         return
-    if not BULK_UNLIMITED and len(lines) > BULK_SELL_MAX_ITEMS:
-        await _bulk_error(message, state, f"Too many accounts! You sent {len(lines)}, the max per batch is {BULK_SELL_MAX_ITEMS}. Send a smaller list.")
+    cap = max_items if max_items is not None else BULK_SELL_MAX_ITEMS
+    if not BULK_UNLIMITED and len(lines) > cap:
+        await _bulk_error(message, state, f"Too many accounts! You sent {len(lines)}; the max for a {source} is {cap}. Send a smaller batch.")
         return
     ACTIVE_SUBMISSIONS.add(user_id)
     try:
