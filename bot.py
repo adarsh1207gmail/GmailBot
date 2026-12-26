@@ -419,6 +419,7 @@ ULTRA_FEES = 0.0
 BANK_FEES = 0.03
 LTC_FEES = 0.03
 REDEEM_FEES = 0.0
+BKASH_FEES = 0.05        # bKash withdrawal fee (USD) - changeable in Change Values
 
 # ULTRA GATEWAY CONFIGURATION
 ULTRA_TOKEN = os.getenv("ULTRA_TOKEN", "")
@@ -4042,7 +4043,7 @@ async def refresh_bot_identity():
 
 async def load_settings_and_cache():
     global BANNED_USERS_CACHE, MUST_JOIN_CHANNEL, PAYOUT_CHANNEL, PROOF_CHANNEL, JOIN_ALERT_CHANNEL, BOT_USERNAME, BOT_STATUS, BOT_OFF_MESSAGE, REF_STATUS, REF_LB_STATUS, ULTRA_STATUS, SINGLE_TASK_STATUS, SELL_GMAIL_STATUS, EMAILABLE_API_KEY, VALIDATOR_ENABLED, VALIDATOR_PROVIDER, ADMIN_ID
-    global DEFAULT_TASK_RATE, GMAIL_SELL_RATE, MIN_WITHDRAWAL_AMT, DEFAULT_TASK_PASS, DEFAULT_TASK_PASS_STATUS, UPI_FEES, USDT_FEES, ULTRA_FEES, BANK_FEES, LTC_FEES, REDEEM_FEES, ULTRA_TOKEN, ULTRA_KEY
+    global DEFAULT_TASK_RATE, GMAIL_SELL_RATE, MIN_WITHDRAWAL_AMT, DEFAULT_TASK_PASS, DEFAULT_TASK_PASS_STATUS, UPI_FEES, USDT_FEES, ULTRA_FEES, BANK_FEES, LTC_FEES, REDEEM_FEES, BKASH_FEES, ULTRA_TOKEN, ULTRA_KEY
     global TWOFA_TASK_STATUS, TWOFA_SELL_STATUS, HOLD_DAYS, SELL_MAX_AGE_DAYS, SELL_MIN_AGE_DAYS
     global WITHDRAWAL_STATUS
     global TASK_VIDEO_LINK, SELL_VIDEO_LINK, HOWTO_VIDEO_LINK, LOGOUT_GUIDE_LINK
@@ -4182,6 +4183,10 @@ async def load_settings_and_cache():
         redeem_f = await conn.fetchval("SELECT value FROM bot_settings WHERE key='redeem_fees'")
         if redeem_f:
             REDEEM_FEES = float(redeem_f)
+
+        bkash_f = await conn.fetchval("SELECT value FROM bot_settings WHERE key='bkash_fees'")
+        if bkash_f:
+            BKASH_FEES = float(bkash_f)
 
         u_tok = await conn.fetchval("SELECT value FROM bot_settings WHERE key='ultra_token'")
         if u_tok:
@@ -5740,6 +5745,7 @@ def get_pending_reviews_inline_keyboard():
 def get_pending_withdrawals_inline_keyboard():
     kb = InlineKeyboardBuilder()
     kb.button(text="UPI", icon_custom_emoji_id=ICON_UPI, callback_data="admin_view_pending_withdraw_upi", style="primary")
+    kb.button(text="bKash", icon_custom_emoji_id=ICON_BKASH, callback_data="admin_view_pending_withdraw_bkash", style="primary")
     kb.button(text="USDT BEP-20", icon_custom_emoji_id=ICON_USDT_COIN, callback_data="admin_view_pending_withdraw_usdt", style="primary")
     kb.button(text="Bank Transfer", icon_custom_emoji_id=ICON_BANK, callback_data="admin_view_pending_withdraw_bank", style="primary")
     kb.button(text="Litecoin", icon_custom_emoji_id=ICON_LTC, callback_data="admin_view_pending_withdraw_ltc", style="primary")
@@ -5907,6 +5913,7 @@ ICON_USDT_COIN = "5197434882321567830"
 ICON_BANK = "5238132025323444613"
 ICON_LTC = "5382164415019768638"
 ICON_REDEEM = "5807776033167904442"
+ICON_BKASH = "6318916225594295727"
 ICON_ULTRA_GW = "5195033767969839232"
 E_BANK = tg(ICON_BANK, "🏛")
 E_LTC = tg(ICON_LTC, "🪙")
@@ -5946,6 +5953,7 @@ def _fee_label(fee: float, curr: str) -> str:
 def get_withdraw_options_keyboard(curr: str = "USD"):
     kb = InlineKeyboardBuilder()
     kb.button(text=f"Withdraw via UPI ({_fee_label(UPI_FEES, curr)})", icon_custom_emoji_id=ICON_UPI, callback_data="withdraw_upi", style="success")
+    kb.button(text=f"Withdraw via bKash ({_fee_label(BKASH_FEES, curr)})", icon_custom_emoji_id=ICON_BKASH, callback_data="withdraw_bkash", style="success")
     kb.button(text=f"Withdraw via USDT BEP-20 ({_fee_label(USDT_FEES, curr)})", icon_custom_emoji_id=ICON_USDT_COIN, callback_data="withdraw_usdt", style="success")
     kb.button(text=f"Withdraw via Litecoin ({_fee_label(LTC_FEES, curr)})", icon_custom_emoji_id=ICON_LTC, callback_data="withdraw_ltc", style="success")
     kb.button(text=f"Withdraw via Redeem Code - INR ({_fee_label(REDEEM_FEES, curr)})", icon_custom_emoji_id=ICON_REDEEM, callback_data="withdraw_redeem", style="success")
@@ -13506,6 +13514,7 @@ PENDING_METHOD_DEFS = [
     ("bank",   "Bank Transfer", "%Bank%",     ICON_BANK,      "🏛"),
     ("ltc",    "Litecoin",      "%Litecoin%", ICON_LTC,       "🪙"),
     ("redeem", "Redeem Code",   "%Redeem%",   ICON_REDEEM,    "🎁"),
+    ("bkash",  "bKash",         "%bKash%",    ICON_BKASH,     "📱"),
     ("ultra",  "Ultra Gateway", "%Ultra%",    ICON_ULTRA_GW,  "⚡"),
 ]
 
@@ -22971,7 +22980,7 @@ def build_change_values_text() -> str:
         f"<tg-emoji emoji-id=\"5444856076954520455\">💸</tg-emoji> <b>Min. Withdrawal:</b> {money_usd(MIN_WITHDRAWAL_AMT)}\n"
         f"<tg-emoji emoji-id=\"6005570495603282482\">🔑</tg-emoji> <b>Task Password:</b> <code>{DEFAULT_TASK_PASS}</code>\n"
         f"🔒 <b>Password Mode:</b> {'<tg-emoji emoji-id=\"5416081784641168838\">🟢</tg-emoji> Fixed Default' if DEFAULT_TASK_PASS_STATUS else '<tg-emoji emoji-id=\"5411225014148014586\">🔴</tg-emoji> Random'}\n"
-        f"<tg-emoji emoji-id=\"5350387571199319521\">🏷</tg-emoji> <b>Fees:</b> UPI {money_usd(UPI_FEES)} • USDT {money_usd(USDT_FEES)} • Bank {money_usd(BANK_FEES)} • LTC {money_usd(LTC_FEES)} • Redeem {money_usd(REDEEM_FEES)} • Ultra {money_usd(ULTRA_FEES)}\n"
+        f"<tg-emoji emoji-id=\"5350387571199319521\">🏷</tg-emoji> <b>Fees:</b> UPI {money_usd(UPI_FEES)} • bKash {money_usd(BKASH_FEES)} • USDT {money_usd(USDT_FEES)} • Bank {money_usd(BANK_FEES)} • LTC {money_usd(LTC_FEES)} • Redeem {money_usd(REDEEM_FEES)} • Ultra {money_usd(ULTRA_FEES)}\n"
         f"<tg-emoji emoji-id=\"5195033767969839232\">⚡️</tg-emoji> <b>Ultra Token:</b> <code>{ULTRA_TOKEN}</code>\n"
         f"{E_HOLD} <b>Hold Period:</b> {HOLD_DAYS} day(s)\n"
         f"<tg-emoji emoji-id=\"5197269100878907942\">✍️</tg-emoji> <b>Single Tasks:</b> {'<tg-emoji emoji-id=\"5416081784641168838\">🟢</tg-emoji> ON' if SINGLE_TASK_STATUS else '<tg-emoji emoji-id=\"5411225014148014586\">🔴</tg-emoji> OFF (Unlimited)'}\n"
@@ -23503,10 +23512,12 @@ async def cb_admin_change_fees(call: CallbackQuery, state: FSMContext):
         f"• Bank: ${to_usd(BANK_FEES):.2f}\n"
         f"• Litecoin: ${to_usd(LTC_FEES):.2f}\n"
         f"• Redeem Code: ${to_usd(REDEEM_FEES):.2f}\n"
+        f"• bKash: ${to_usd(BKASH_FEES):.2f}\n"
         f"• Ultra: ${to_usd(ULTRA_FEES):.2f}\n\n"
         f"Please send the new fees in <b>USD</b>, line by line:\n"
         f"<i>Example:</i>\n"
         f"<code>upi 0.05</code>\n"
+        f"<code>bkash 0.05</code>\n"
         f"<code>usdt 0.05</code>\n"
         f"<code>bank 0.05</code>\n"
         f"<code>ltc 0.05</code>\n"
@@ -23518,7 +23529,7 @@ async def cb_admin_change_fees(call: CallbackQuery, state: FSMContext):
 @dp.message(AdminState.waiting_for_change_fees, ~F.text.startswith("/"), ~F.text.in_(MENU_BUTTONS))
 async def process_change_fees_step(message: Message, state: FSMContext):
     await cleanup_last_menu(message, state)
-    global UPI_FEES, USDT_FEES, ULTRA_FEES, BANK_FEES, LTC_FEES, REDEEM_FEES
+    global UPI_FEES, USDT_FEES, ULTRA_FEES, BANK_FEES, LTC_FEES, REDEEM_FEES, BKASH_FEES
     lines = message.text.strip().split('\n')
 
     updated = []
@@ -23551,6 +23562,10 @@ async def process_change_fees_step(message: Message, state: FSMContext):
                         REDEEM_FEES = fee_val
                         await conn.execute("INSERT INTO bot_settings (key, value) VALUES ('redeem_fees', $1) ON CONFLICT (key) DO UPDATE SET value = $1", str(fee_val))
                         updated.append(f"Redeem Code Fee: ${to_usd(fee_val):.2f}")
+                    elif method == 'bkash':
+                        BKASH_FEES = fee_val
+                        await conn.execute("INSERT INTO bot_settings (key, value) VALUES ('bkash_fees', $1) ON CONFLICT (key) DO UPDATE SET value = $1", str(fee_val))
+                        updated.append(f"bKash Fee: ${to_usd(fee_val):.2f}")
                     elif method in ['ultra', 'ultragateway']:
                         ULTRA_FEES = fee_val
                         await conn.execute("INSERT INTO bot_settings (key, value) VALUES ('ultra_fees', $1) ON CONFLICT (key) DO UPDATE SET value = $1", str(fee_val))
@@ -25659,6 +25674,7 @@ WITHDRAW_FLOW_META = {
     "ltc":    {"label": "Litecoin",      "icon": ICON_LTC,       "fb": "🪙", "addr_label": "Litecoin Address"},
     "redeem": {"label": "Redeem Code",   "icon": ICON_REDEEM,    "fb": "🎁", "addr_label": "Redeem Code"},
     "ultra":  {"label": "Ultra Gateway", "icon": ICON_ULTRA_GW,  "fb": "⚡", "addr_label": "Ultra Gateway Number"},
+    "bkash":  {"label": "bKash",         "icon": ICON_BKASH,     "fb": "📱", "addr_label": "bKash Number"},
 }
 
 def withdraw_flow_fee(key: str) -> float:
@@ -25669,6 +25685,8 @@ def withdraw_flow_fee(key: str) -> float:
 def withdraw_detail_prompt(key: str) -> str:
     meta = WITHDRAW_FLOW_META[key]
     head = f'{tg(meta["icon"], meta["fb"])} <b>Withdraw via {meta["label"]}</b>\n━━━━━━━━━━━━━━━━━━\n'
+    if key == "bkash":
+        return head + 'Send your <b>bKash Number</b> below:\n\n<i>Example: 01712345678 (11 digits, starts with 01)</i>'
     if key == "upi":
         return head + 'Send your <b>UPI ID</b> below:\n\n<i>Example: username@upi or 9876543210@paytm</i>'
     if key == "usdt":
@@ -25708,6 +25726,12 @@ def validate_withdraw_detail(key: str, text: str):
         if re.fullmatch(r"[A-Za-z0-9+@._\-]{5,40}", t):
             return True, t
         return False, "❌ That does not look like a valid Ultra Gateway number."
+    if key == "bkash":
+        cleaned = re.sub(r"[\s\-]", "", t)
+        m = re.fullmatch(r"(?:\+?88)?(01[3-9]\d{8})", cleaned)
+        if m:
+            return True, m.group(1)
+        return False, "❌ That is not a valid bKash number. Send an 11-digit number starting with 01, e.g. <code>01712345678</code>."
     return False, "❌ Invalid input."
 
 def get_withdraw_cancel_keyboard():
@@ -28364,14 +28388,19 @@ def get_withdraw_admin_keyboard(withdraw_id: int, key=None):
 
 
 def inr_payout_line(key, payout) -> str:
-    """UPI / Bank / Redeem requests: the exact INR amount the admin has to send (net payout after fees)."""
+    """UPI / Bank / Redeem / bKash requests: the whole amount the admin has to send (net payout after fees).
+    The displayed amount is floored to a whole unit (45.9 -> 45, 39.4 -> 39)."""
+    if key == "bkash":
+        rate = get_fx_rate("BDT")
+        amt = int(to_usd(payout) * rate)
+        return f'\n🇧🇩 <b>Send bKash (৳):</b> <b>৳{amt:,}</b> <i>(1 USDT = ৳{rate:,.2f})</i>'
     if key not in ("upi", "bank", "redeem"):
         return ""
     rate = get_fx_rate("INR")
-    inr_amt = to_usd(payout) * rate
+    inr_amt = int(to_usd(payout) * rate)
     if key == "redeem":
-        return f'\n🇮🇳 <b>Code value (INR):</b> <b>₹{inr_amt:,.2f}</b> <i>(1 USDT = ₹{rate:,.2f})</i>'
-    return f'\n🇮🇳 <b>Send INR:</b> <b>₹{inr_amt:,.2f}</b> <i>(1 USDT = ₹{rate:,.2f})</i>'
+        return f'\n🇮🇳 <b>Code value (INR):</b> <b>₹{inr_amt:,}</b> <i>(1 USDT = ₹{rate:,.2f})</i>'
+    return f'\n🇮🇳 <b>Send INR:</b> <b>₹{inr_amt:,}</b> <i>(1 USDT = ₹{rate:,.2f})</i>'
 
 
 def withdrawal_addr_line(key, address) -> str:
@@ -28677,10 +28706,13 @@ WITHDRAW_METHODS = {
     "bank":   {"label": "Bank Transfer", "db": "Bank Transfer", "icon": ICON_BANK,      "fb": "🏛", "field": "bank_details",  "addr_label": "Bank Details",     "need": "bank details",     "ref": "utr"},
     "ltc":    {"label": "Litecoin",      "db": "Litecoin",      "icon": ICON_LTC,       "fb": "🪙", "field": "ltc_address",   "addr_label": "Litecoin Address", "need": "Litecoin address", "ref": None},
     "redeem": {"label": "Redeem Code",   "db": "Redeem Code",   "icon": ICON_REDEEM,    "fb": "🎁", "field": None,            "addr_label": "Redeem Code",      "need": "",                 "ref": "code"},
+    "bkash":  {"label": "bKash",         "db": "bKash",         "icon": ICON_BKASH,     "fb": "📱", "field": "bkash_number", "addr_label": "bKash Number",     "need": "bKash number",     "ref": "utr"},
 }
 
 def method_key_from_db(method_text):
     m = (method_text or "").lower()
+    if "bkash" in m:
+        return "bkash"
     if "upi" in m:
         return "upi"
     if "usdt" in m:
@@ -28695,7 +28727,7 @@ def method_key_from_db(method_text):
 
 def method_fee(method_text) -> float:
     key = method_key_from_db(method_text)
-    return {"upi": UPI_FEES, "usdt": USDT_FEES, "bank": BANK_FEES, "ltc": LTC_FEES, "redeem": REDEEM_FEES}.get(key, ULTRA_FEES)
+    return {"upi": UPI_FEES, "usdt": USDT_FEES, "bank": BANK_FEES, "ltc": LTC_FEES, "redeem": REDEEM_FEES, "bkash": BKASH_FEES}.get(key, ULTRA_FEES)
 
 def method_emoji(method_text) -> str:
     key = method_key_from_db(method_text)
@@ -28818,6 +28850,10 @@ async def process_withdraw_request(call: CallbackQuery, key: str, detail: str):
 @dp.callback_query(F.data == "withdraw_upi")
 async def inline_withdraw_upi_handler(call: CallbackQuery, state: FSMContext):
     await start_withdraw_flow(call, state, "upi")
+
+@dp.callback_query(F.data == "withdraw_bkash")
+async def inline_withdraw_bkash_handler(call: CallbackQuery, state: FSMContext):
+    await start_withdraw_flow(call, state, "bkash")
 
 @dp.callback_query(F.data == "withdraw_usdt")
 async def inline_withdraw_usdt_handler(call: CallbackQuery, state: FSMContext):
@@ -34395,9 +34431,14 @@ _PAYER_AVAIL_WHERE = '''
 '''
 
 def payer_inr_amount(payout_units) -> int:
-    """WHOLE-rupee amount the payer has to send (same maths as the admin's 'Send INR' line, rounded to the nearest rupee)."""
+    """WHOLE-rupee amount the payer has to send (same maths as the admin's 'Send INR' line, floored: 45.9 -> 45)."""
     inr = to_usd(payout_units) * get_fx_rate("INR")
-    return max(1, int(inr + 0.5))
+    return max(1, int(inr))
+
+def payer_bdt_amount(payout_units) -> int:
+    """WHOLE-taka amount a bKash payer has to send (floored: 45.9 -> 45)."""
+    bdt = to_usd(payout_units) * get_fx_rate("BDT")
+    return max(1, int(bdt))
 
 async def payer_get_by_bot(bot_id: int):
     async with db_pool.acquire() as conn:
