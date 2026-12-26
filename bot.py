@@ -9843,19 +9843,19 @@ async def bulk_sell_prompt(user_id: int, error: str = None):
         + f'{E_BOX} <b>Bulk Gmail Sell</b>\n'
         '━━━━━━━━━━━━━━━━━━\n\n'
         f'💸 <b>Rate:</b> {rate_str} / Gmail\n\n'
-        f'📋 Send <b>one Gmail per line</b>, in this exact format:\n'
+        f'{tg("5345835159268641541", "📋")} Send <b>one Gmail per line</b>, in this exact format:\n'
         f'<code>gmail:password:2fa_key:app_password</code>\n\n'
         f'<b>Example:</b>\n'
         f'<code>demo1@gmail.com:Pass@123:KRSXG5CTMVRXEZLUGEZDGNBVGY3TQOJQ:abcduvwxijklopqr\n'
         f'demo2@gmail.com:Pass@456:JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP:mnopabcdqrstuvwx</code>\n\n'
+        f'📊 <b>Excel (.xlsx):</b> one account per row — put the whole '
+        f'<code>gmail:password:2fa_key:app_password</code> in a single cell, '
+        f'<b>or</b> use 4 columns (gmail, password, 2fa, app). A header row is skipped automatically.\n\n'
         + (sell_age_requirement_line() + '\n' if SELL_MAX_AGE_DAYS > 0 else '')
         + f'{bulk_sell_limit_line()}\n\n'
         f'✍️ <b>Send your list now:</b>'
     )
     kb = InlineKeyboardBuilder()
-    _tb = tut_button("twofa", 0)
-    if _tb:
-        kb.add(_tb)
     sell_tutorial_button(kb)
     kb.button(text="Back", icon_custom_emoji_id=ICON_BACK, callback_data="menu_sell_gmail")
     kb.adjust(1)
