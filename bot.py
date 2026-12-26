@@ -9904,9 +9904,13 @@ async def process_bulk_sell_input(message: Message, state: FSMContext):
     text = "\n".join(t for _mid, t in sorted(parts))
     await _bulk_start(message, state, text.splitlines(), max_items=BULK_TEXT_MAX, source="pasted list")
 
+_RX_GMAIL_CELL = re.compile(r"[A-Za-z0-9._%+\-]+@gmail\.com", re.I)
+
 def _bulk_lines_from_xlsx(data: bytes) -> list:
-    """Reads a Bulk Sell .xlsx into 'gmail:password:2fa:app' lines. Accepts either one full record per cell,
-    or the four fields across columns (gmail, password, 2fa, app). Standard library only - no openpyxl."""
+    """Reads a Bulk Sell .xlsx into 'gmail:password:2fa:app' lines, whatever the layout. For each row it finds
+    the cell holding the Gmail and takes it plus the next three fields - so a heading row (no Gmail -> skipped),
+    a serial-number / label first column, extra columns and cell colours are all ignored. Also accepts the whole
+    'gmail:password:2fa:app' packed into one cell (with or without a leading index). Standard library only."""
     import xml.etree.ElementTree as ET
 
     def _local(t):
@@ -9958,9 +9962,19 @@ def _bulk_lines_from_xlsx(data: bytes) -> list:
                 if not cells:
                     continue
                 ordered = [cells[k] for k in sorted(cells)]
-                lines.append(ordered[0] if len(ordered) == 1 else ":".join(ordered))
-    if lines and "@" not in lines[0]:               # drop a header row like "gmail | password | 2fa | app"
-        lines = lines[1:]
+                gi = next((i for i, c in enumerate(ordered) if _RX_GMAIL_CELL.search(c)), None)
+                if gi is None:
+                    continue                        # heading / notes / blank-ish row: no Gmail -> skip it
+                gcell = ordered[gi]
+                if ":" in gcell:                    # the whole record is packed into this one cell
+                    parts = gcell.split(":")
+                    k = next((j for j, p in enumerate(parts) if _RX_GMAIL_CELL.search(p)), 0)
+                    rec = parts[k:]                 # drop a leading index like "1:" before the Gmail
+                    if len(rec) >= 3:
+                        lines.append(":".join(rec))
+                        continue
+                # fields spread across columns: Gmail cell + the next three (skips an index/label first column)
+                lines.append(":".join(ordered[gi:gi + 4]))
     return lines
 
 @dp.message(UserState.bulk_selling_input, F.document)
