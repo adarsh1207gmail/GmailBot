@@ -1262,11 +1262,25 @@ class PremiumEmojiMiddleware(BaseRequestMiddleware):
             print(f"[premium-emoji] skipped: {exc}")
         return await make_request(bot, method)
 
+class LateTapMiddleware(BaseRequestMiddleware):
+    """Telegram refuses to answer a button tap that is some seconds old. That only means the little loading mark is
+    already gone, so it must never stop the handler: the refusal is ignored and the button still does its job."""
+    async def __call__(self, make_request, bot, method):
+        try:
+            return await make_request(bot, method)
+        except TelegramBadRequest as e:
+            low = str(e).lower()
+            if type(method).__name__ == "AnswerCallbackQuery" and ("query is too old" in low or "query id is invalid" in low):
+                return True
+            raise
+
+main_bot.session.middleware(LateTapMiddleware())
 main_bot.session.middleware(PremiumEmojiMiddleware())
 
 def make_bot(token: str) -> Bot:
     """Create an extra Bot (e.g. the worker bot) that also gets premium emoji."""
     b = Bot(token=token)
+    b.session.middleware(LateTapMiddleware())
     b.session.middleware(PremiumEmojiMiddleware())
     return b
 
@@ -6841,6 +6855,7 @@ async def partner_start(owner_id: int):
     pbot = None
     try:
         pbot = Bot(token=p["token"])
+        pbot.session.middleware(LateTapMiddleware())
         pbot.session.middleware(PartnerSanitizeMiddleware())
         await asyncio.wait_for(pbot.get_me(), timeout=20)
         rt = _PartnerRuntime(owner_id, pbot)
@@ -8428,6 +8443,118 @@ async def open_deep_link(action: str, message: Message, state: FSMContext) -> bo
 # START & GLOBAL CANCEL
 # ============================================
 
+# ---- photos / videos the admin saved in the bot. A Telegram file_id only works in the bot that received the file:
+#      users of a partner bot get it re-uploaded once through their bot, and after a change of the bot's token every saved
+#      file must be sent to the new bot again (the admin is told which ones).
+_SAVED_MEDIA_IDS = {}       # (bot id, main-bot file_id) -> that bot's own file_id
+_SAVED_MEDIA_ALERTS = {}    # what -> time of the last alert
+
+
+async def saved_media(chat_id: int, fid: str, filename: str = "video.mp4"):
+    """What to pass to send_photo / send_video for a file saved through the main bot."""
+    target = _bot_for_chat(chat_id)
+    if target.id == main_bot.id:
+        return fid
+    own = _SAVED_MEDIA_IDS.get((target.id, fid))
+    if own:
+        return own
+    buf = io.BytesIO()
+    await main_bot.download(fid, destination=buf)       # Telegram lets bots download files up to 20 MB
+    return BufferedInputFile(buf.getvalue(), filename=filename)
+
+
+def saved_media_store(chat_id: int, fid: str, msg):
+    try:
+        target = _bot_for_chat(chat_id)
+        if target.id == main_bot.id:
+            return
+        m = msg.video or msg.animation or msg.document or (msg.photo[-1] if msg.photo else None)
+        if m:
+            _SAVED_MEDIA_IDS[(target.id, fid)] = m.file_id
+    except Exception:
+        pass
+
+
+async def saved_media_alert(what: str, error, fix: str):
+    """Tells the admin (at most once an hour per item) that a saved video / photo cannot be sent, and why."""
+    now = time.time()
+    if now - _SAVED_MEDIA_ALERTS.get(what, 0) < 3600:
+        return
+    _SAVED_MEDIA_ALERTS[what] = now
+    try:
+        await main_bot.send_message(
+            ADMIN_ID, f"⚠️ <b>A saved file could not be sent</b>\n━━━━━━━━━━━━━━━━━━\n<b>{_esc(what)}</b>\n"
+                      f"Reason: <code>{_esc(str(error)[:300])}</code>\n\nFix: {fix}", parse_mode=ParseMode.HTML)
+    except Exception as e:
+        print(f"[saved media] alert failed: {e}")
+
+
+def saved_media_list() -> list:
+    """[(name, file_id, how to upload it again)]"""
+    out = [(f"Tutorial: {TUT_KINDS.get(k, k)} · {TUT_LANGS.get(l, l)}", fid, "/tutorial") for (k, l), fid in TUTORIAL_VIDEOS.items() if fid]
+    for name, media, cmd in (("App Password Not Found", APP_PASS_NOT_FOUND_MEDIA, "/set app"),
+                             ("Couldn't Verify", TWOFA_NOT_VERIFIED_MEDIA, "/set verify"),
+                             ("How to Set (Recovery Email)", RECOVERY_HOW_MEDIA, "/set how"),
+                             ("Recovery Email help", RECOVERY_HELP_MEDIA, "/set recoveryhelp")):
+        out += [(f"{name} #{i}", m["file_id"], cmd) for i, m in enumerate(media or [], 1)]
+    fid = (START_MSG_MEDIA or "").partition(":")[2]
+    if fid:
+        out.append(("Start message", fid, "Bot Settings - Start Message"))
+    if WK_CFG.get("guide_video_id"):
+        out.append(("Worker video guide", WK_CFG["guide_video_id"], "Manage Workers"))
+    return out
+
+
+async def saved_media_check():
+    """(number checked, broken items). Only asks Telegram about each file - nothing is sent or changed."""
+    items, broken = saved_media_list(), []
+    for name, fid, fix in items:
+        try:
+            await main_bot.get_file(fid)
+        except TelegramBadRequest as e:
+            if "too big" not in str(e).lower():         # over 20 MB: cannot be downloaded, but it can be sent
+                broken.append((name, str(e), fix))
+        except Exception as e:
+            print(f"[saved media] {name}: not checked ({type(e).__name__})")
+        await asyncio.sleep(0.05)
+    return len(items), broken
+
+
+def saved_media_report(total: int, broken: list) -> str:
+    if not broken:
+        return f"✅ <b>Saved videos and photos</b>\nChecked: <b>{total}</b>. All of them work."
+    lines = [f"⚠️ <b>{len(broken)} of {total} saved files do not work in this bot</b>", "━━━━━━━━━━━━━━━━━━"]
+    lines += [f"• {_esc(n)} → {_esc(fix)}" for n, _e, fix in broken[:30]]
+    lines += ["", f"Telegram says: <code>{_esc(broken[0][1][:200])}</code>", "",
+              "This normally happens after the bot moved to a new token: Telegram files belong to the bot that received them. "
+              "Send these files to the bot again with the command next to each one."]
+    return "\n".join(lines)
+
+
+async def saved_media_startup_check():
+    """After a restart: tells the admin which saved files are broken (only when that list changed)."""
+    await asyncio.sleep(20)
+    try:
+        total, broken = await saved_media_check()
+        sig = "|".join(sorted(n for n, _e, _f in broken))
+        if sig != await ss_get("saved_media_broken"):
+            if sig:
+                await main_bot.send_message(ADMIN_ID, saved_media_report(total, broken), parse_mode=ParseMode.HTML)
+            await ss_set("saved_media_broken", sig)
+        print(f"[saved media] {total} checked, {len(broken)} broken")
+    except Exception as e:
+        print(f"[saved media] startup check failed: {e}")
+
+
+@dp.message(Command("mediacheck"), StateFilter("*"))
+async def admin_mediacheck_cmd(message: Message):
+    """/mediacheck -> checks every video / photo saved in the bot (tutorials, help, start message)."""
+    if message.from_user.id != ADMIN_ID:
+        return
+    total, broken = await saved_media_check()
+    await message.answer(saved_media_report(total, broken), parse_mode=ParseMode.HTML)
+
+
 async def send_start_message(chat_id: int, first_name: str = "") -> bool:
     """Sends the admin's /start message (image / GIF / video + text with premium emojis and formatting).
     Returns True when one was sent."""
@@ -8439,7 +8566,18 @@ async def send_start_message(chat_id: int, first_name: str = "") -> bool:
         if fid:
             cap = text if len(text) <= 1024 else None
             send = {"photo": bot.send_photo, "animation": bot.send_animation, "video": bot.send_video}.get(kind, bot.send_photo)
-            await send(chat_id, fid, caption=cap or None, parse_mode=ParseMode.HTML)
+            try:
+                m = await send(chat_id, await saved_media(chat_id, fid, "photo.jpg" if kind == "photo" else "video.mp4"),
+                               caption=cap or None, parse_mode=ParseMode.HTML)
+                saved_media_store(chat_id, fid, m)
+            except TelegramForbiddenError:
+                raise
+            except Exception as e:                  # the picture / video is broken: the text must still arrive
+                print(f"[start message] media: {e}")
+                await saved_media_alert("Start message", e, "Bot Settings - Start Message, send the picture / video again.")
+                if not text:
+                    return False
+                cap = None
             if text and cap is None:
                 await bot.send_message(chat_id, text, parse_mode=ParseMode.HTML, disable_web_page_preview=True)
         elif text:
@@ -23590,27 +23728,32 @@ async def send_not_found_help(chat_id: int, text: str, media: list) -> bool:
     if items:
         caption = text if (text and _nf_plain_len(text) <= 1024) else None
         try:
+            srcs = [await saved_media(chat_id, m["file_id"], "video.mp4" if m.get("type") == "video" else "photo.jpg") for m in items]
             if len(items) == 1:
                 item = items[0]
                 if item.get("type") == "video":
-                    await bot.send_video(chat_id, video=item["file_id"], caption=caption, parse_mode=ParseMode.HTML)
+                    sent = await bot.send_video(chat_id, video=srcs[0], caption=caption, parse_mode=ParseMode.HTML)
                 else:
-                    await bot.send_photo(chat_id, photo=item["file_id"], caption=caption, parse_mode=ParseMode.HTML)
+                    sent = await bot.send_photo(chat_id, photo=srcs[0], caption=caption, parse_mode=ParseMode.HTML)
             else:
                 group = []
                 for i, item in enumerate(items):
                     cap = caption if i == 0 else None
                     pm = ParseMode.HTML if cap else None
                     if item.get("type") == "video":
-                        group.append(InputMediaVideo(media=item["file_id"], caption=cap, parse_mode=pm))
+                        group.append(InputMediaVideo(media=srcs[i], caption=cap, parse_mode=pm))
                     else:
-                        group.append(InputMediaPhoto(media=item["file_id"], caption=cap, parse_mode=pm))
-                await bot.send_media_group(chat_id, media=group)
+                        group.append(InputMediaPhoto(media=srcs[i], caption=cap, parse_mode=pm))
+                sent = await bot.send_media_group(chat_id, media=group)
+            for item, sm in zip(items, sent if isinstance(sent, list) else [sent]):
+                saved_media_store(chat_id, item["file_id"], sm)
             if text and caption is None:            # caption too long for a photo/video -> send it right after
                 await _nf_send_text(chat_id, text)
             return True
         except Exception as e:
             print(f"send_not_found_help media error: {e}")
+            if not isinstance(e, TelegramForbiddenError):
+                await saved_media_alert("Help photos / videos", e, "send /mediacheck to see which ones to upload again.")
     if text:
         return await _nf_send_text(chat_id, text)
     return False
@@ -23787,7 +23930,8 @@ async def admin_file_command(message: Message, state: FSMContext):
     kb = InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="📥 Sell", callback_data="file_kind:sell"),
          InlineKeyboardButton(text="📋 Task", callback_data="file_kind:task")],
-        [InlineKeyboardButton(text="🗂 Both", callback_data="file_kind:both")]])
+        [InlineKeyboardButton(text="🗂 Both", callback_data="file_kind:both")],
+        [InlineKeyboardButton(text="Export history (/file)", callback_data="exh:l:file:0")]])
     await message.answer(
         f"{E_HOLDER} <b>/file — which accounts?</b>\n"
         f"Check the App Password of <b>Sell</b>, <b>Task</b>, or <b>both</b>, then Confirm to get the .xlsx.",
@@ -29738,13 +29882,13 @@ def render_tut_cover(kind: str, lang: str) -> bytes:
     return out.getvalue()
 
 
-_TUT_COVER_ID = {}      # (kind, lang) -> file_id of the cover once Telegram has it
+_TUT_COVER_ID = {}      # (bot id, kind, lang) -> file_id of the cover once Telegram has it
 _TUT_COVER_JPG = {}     # (kind, lang) -> the drawn cover (JPEG bytes)
 
 
-async def tut_cover(kind: str, lang: str):
+async def tut_cover(kind: str, lang: str, bot_id: int):
     """The video cover: Telegram's file_id once it was uploaded, else the freshly drawn JPEG."""
-    fid = _TUT_COVER_ID.get((kind, lang))
+    fid = _TUT_COVER_ID.get((bot_id, kind, lang))
     if fid:
         return fid
     jpg = _TUT_COVER_JPG.get((kind, lang))
@@ -29759,33 +29903,47 @@ async def tut_cover(kind: str, lang: str):
 
 
 async def tut_send(chat_id: int, kind: str, lang: str) -> bool:
-    """Sends one tutorial video with its liquid-glass cover (replacing any tutorial video already in the chat)."""
+    """Sends one tutorial video with its liquid-glass cover (replacing any tutorial video already in the chat).
+    The language picker / old video is removed only AFTER the new video arrived. False = nothing was sent (the admin is told why)."""
     fid = TUTORIAL_VIDEOS.get((kind, lang))
     if not fid:
         return False
-    await tut_clear_chat(chat_id)
     cap = f'{tg(TUT_ICON, "🎬")} <b>{TUT_CAPTION[kind][lang]}</b>'
-    m = None
-    cover = await tut_cover(kind, lang)
-    if cover is not None:
-        try:
-            m = await bot.send_video(chat_id, video=fid, caption=cap, parse_mode=ParseMode.HTML,
-                                     supports_streaming=True, cover=cover)
-            got = getattr(getattr(m, "video", None), "cover", None)
-            if got:
-                _TUT_COVER_ID[(kind, lang)] = got[-1].file_id
-        except Exception as e:
-            print(f"[tutorial] video with cover {kind}/{lang} failed, sending without it: {e}")
-            m = None
-    if m is None:
-        try:
-            m = await bot.send_video(chat_id, video=fid, caption=cap, parse_mode=ParseMode.HTML, supports_streaming=True)
-        except Exception:
+    m = err = None
+    try:
+        bot_id = _bot_for_chat(chat_id).id
+        src = await saved_media(chat_id, fid, f"{kind}_{lang}.mp4")
+        cover = await tut_cover(kind, lang, bot_id)
+        if cover is not None:
             try:
-                m = await bot.send_document(chat_id, document=fid, caption=cap, parse_mode=ParseMode.HTML)
+                m = await bot.send_video(chat_id, video=src, caption=cap, parse_mode=ParseMode.HTML,
+                                         supports_streaming=True, cover=cover)
+                got = getattr(getattr(m, "video", None), "cover", None)
+                if got:
+                    _TUT_COVER_ID[(bot_id, kind, lang)] = got[-1].file_id
+            except TelegramForbiddenError:
+                raise
             except Exception as e:
-                print(f"[tutorial] send {kind}/{lang} failed: {e}")
-                return False
+                print(f"[tutorial] video with cover {kind}/{lang} failed, sending without it: {e}")
+                _TUT_COVER_ID.pop((bot_id, kind, lang), None)
+        if m is None:
+            try:
+                m = await bot.send_video(chat_id, video=src, caption=cap, parse_mode=ParseMode.HTML, supports_streaming=True)
+            except TelegramForbiddenError:
+                raise
+            except Exception as e:
+                err = e
+                m = await bot.send_document(chat_id, document=src, caption=cap, parse_mode=ParseMode.HTML)
+        saved_media_store(chat_id, fid, m)
+    except TelegramForbiddenError:
+        return False                                    # the user blocked the bot
+    except Exception as e:
+        err = err or e
+        print(f"[tutorial] send {kind}/{lang} failed: {err}")
+        await saved_media_alert(f"Tutorial: {TUT_KINDS[kind]} · {TUT_LANGS[lang]}", err,
+                                "send /tutorial, tap this video's slot and upload the video again.")
+        return False
+    await tut_clear_chat(chat_id)
     _TUT_MSGS.setdefault(chat_id, []).append(m.message_id)
     return True
 
@@ -29832,9 +29990,30 @@ async def cb_tutorial_go(call: CallbackQuery):
     if not TUTORIAL_VIDEOS.get((kind, lang)):
         await call.answer("This video is not available.", show_alert=True)
         return
-    await call.answer()
+    await call.answer("Sending the video...")
     await tut_set_lang(call.from_user.id, lang)
-    await tut_send(call.message.chat.id, kind, lang)      # also removes the language picker
+    if await tut_send(call.message.chat.id, kind, lang):
+        try:
+            await call.message.delete()                  # the picker (also after a restart, when it is not remembered)
+        except Exception:
+            pass
+        return
+    if tid:
+        _TUT_HIDDEN.discard((kind, tid))                 # the tutorial button comes back, so he can try again later
+    link = {"create": TASK_VIDEO_LINK, "recovery": TASK_VIDEO_LINK, "sell": SELL_VIDEO_LINK}.get(kind)
+    kb = InlineKeyboardBuilder()
+    if link:
+        kb.button(text="Watch Video", url=link, style="success")
+    for l in tut_langs_for(kind):
+        kb.button(text=TUT_LANGS[l], callback_data=f"tut:go:{kind}:{l}:{tid}", style="primary")
+    kb.button(text="Close", icon_custom_emoji_id=TASK_CANCEL_ICON, callback_data="tut:close", style="danger")
+    kb.adjust(*([1] if link else []), 3, 1)
+    try:
+        await call.message.edit_text(f"{E_WARN} <b>This video could not be sent right now.</b>\n\n"
+                                     "Try another language, or try again in a few minutes.",
+                                     parse_mode=ParseMode.HTML, reply_markup=kb.as_markup())
+    except Exception:
+        pass
 
 
 @dp.callback_query(F.data == "tut:close")
@@ -37072,6 +37251,7 @@ async def main():
     await bulk_jobs_resume()                     # Bulk Sell batches interrupted by a restart continue
     HTTP_SESSION = aiohttp.ClientSession()
     asyncio.create_task(task_availability_worker())   # keeps the Get Task button green/red
+    asyncio.create_task(saved_media_startup_check())  # saved videos / photos still valid in this bot?
     asyncio.create_task(fx_worker())              # live currency rates, refreshed every 24h
     asyncio.create_task(ensure_payout_fonts())    # payout proof image font (one-time, best effort)
     asyncio.create_task(ref_lb_end_watcher())
