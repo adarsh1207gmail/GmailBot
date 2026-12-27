@@ -487,7 +487,12 @@ function demoApi(op, body){
 }
 document.getElementById("ref").onclick = refresh;
 if(tg){ try{ tg.ready(); tg.expand(); tg.setHeaderColor("#f4f6fb"); tg.setBackgroundColor("#f4f6fb"); if(tg.setBottomBarColor) tg.setBottomBarColor("#ffffff"); if(tg.disableVerticalSwipes) tg.disableVerticalSwipes(); }catch(e){} }
-if(!DEMO && (!tg || !tg.initData)) stateScreen("🔒","Open from the bot","Tap the Withdraw button inside Gmail Wallet to open this page.");
+if(!DEMO && (!tg || !tg.initData)){
+  if(tg && !tg.initData)
+    stateScreen("🔄","Please update Telegram","Your Telegram version can't open this page securely. Update Telegram to the latest version, then tap Withdraw again — or send /withdraw to the bot to withdraw inside the chat.","Close",()=>{try{tg.close();}catch(e){}});
+  else
+    stateScreen("🔒","Open from the bot","Tap the Withdraw button inside Gmail Wallet to open this page.");
+}
 else load();
 </script>
 </body>

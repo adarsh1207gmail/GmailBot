@@ -25902,6 +25902,25 @@ async def choose_withdraw_method_handler(call: CallbackQuery):
     except Exception as e:
         print(f"Error choosing withdraw method: {e}")
 
+@dp.message(Command("withdraw"), StateFilter("*"))
+async def withdraw_command(message: Message, state: FSMContext):
+    """Chat fallback for withdrawing — for users whose Telegram can't open the Mini App."""
+    if CURRENT_PARTNER.get() is not None:
+        return
+    await state.clear()
+    user_id = message.from_user.id
+    if not WITHDRAWAL_STATUS:
+        await message.answer("❌ Withdrawals are currently off.")
+        return
+    async with db_pool.acquire() as conn:
+        existing_pending = await conn.fetchrow("SELECT id FROM withdrawals WHERE user_id = $1 AND status = 'pending'", user_id)
+    if existing_pending:
+        await message.answer("⏳ Your previous withdrawal is still pending. Please wait for it to be processed.")
+        return
+    _ud = await get_user_data(user_id)
+    await message.answer(WITHDRAW_MENU_TEXT, parse_mode=ParseMode.HTML,
+                         reply_markup=get_withdraw_options_keyboard((_ud or {}).get('currency') or "USD"))
+
 # ============================================
 # WITHDRAW MINI APP  (Telegram Web App opened by the balance screen's Withdraw button)
 #   The page lives on Cloudflare (cloudflare/app-worker.js). This VPS is behind NAT, so the bot keeps ONE outgoing
