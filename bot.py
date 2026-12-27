@@ -3546,6 +3546,7 @@ class UserState(StatesGroup):
     waiting_for_support = State()
 
 class AdminState(StatesGroup):
+    waiting_for_gmail_search = State()
     waiting_tutorial_video = State()
     waiting_for_bulk_reject = State()
     waiting_for_reject_all_reason = State()
@@ -11379,6 +11380,7 @@ async def admin_cmd_list_hidden_commands(message: Message, state: FSMContext):
         f"• <code>/give</code> — Gmails <b>currently in the Holder</b>: pick <b>2FA task | Recovery task | Sell Gmail</b>, output uses your own line format (<code>{{gmail}} {{password}} {{2fa}} {{app}} {{recovery}} {{inbox}} {{link}}</code>, change it with <b>Edit format</b>). Each Gmail only once\n"
         f"• <code>/paid</code> — same for <b>Released &amp; Paid</b> Gmails; never lists a Gmail that <code>/give</code> already gave\n"
         f"• <code>/all</code> — <b>every</b> Gmail (Released / Pending / Holder / Rejected) as <code>gmail / pass / 2fa / app pass</code> blocks; the Gmail + App Password are checked first and only <b>valid</b> ones are given\n"
+        f"• <code>/search name@gmail.com</code> — <b>everything about a Gmail</b> (up to 100 at once, or a .txt / .xlsx file)\n"
         f"• <code>/exports</code> — <b>export history</b>: every export above with date, type and count; open one to download the same .txt / .xlsx again. <code>/exports 12</code> opens #12, <code>/exports name@gmail.com</code> shows which exports had that Gmail\n\n"
         f"<b>🧰 Tools</b>\n"
         f"• <code>/emojiid</code> — grab premium emoji IDs from a message\n"
@@ -25673,6 +25675,313 @@ async def cb_twofa_couldnt_verify(call: CallbackQuery):
             await call.message.answer(TWOFA_COULDNT_VERIFY_DEFAULT, parse_mode=ParseMode.HTML)
         except Exception as e:
             print(f"[couldnt_verify] could not send help to {uid}: {e}")
+
+# ====================================================================================================
+# /search  ->  EVERYTHING the bot knows about a Gmail (1 - 100 addresses at once, or a .txt / .csv / .xlsx file).
+#              Up to SEARCH_CARD_MAX addresses = one full card each, more = a short list + an .xlsx with every detail.
+#              Read-only: nothing is changed and no Gmail is marked as given.
+# ====================================================================================================
+SEARCH_MAX = 100
+SEARCH_CARD_MAX = 5
+SEARCH_STATUS = {'pending_review': "🟡 Pending Review", 'in_holder': "🟣 In Holder",
+                 'released': f"{E_GREEN} Released & Paid", 'rejected': f"{E_RED} Rejected"}
+SEARCH_TX = {"task": "Task paid", "sell": "Sell paid", "penalty": "Penalty", "partner_margin": "Partner margin", "referral": "Referral reward"}
+SEARCH_HEADERS = ("Gmail", "Status", "Type", "Request", "User ID", "Username", "Password", "2FA Key", "App Password", "Recovery Email",
+                  "Amount (USD)", "Submitted (IST)", "Sent to Holder (IST)", "Release Date (IST)", "Closed (IST)", "Reject Reason",
+                  "Bulk Tag", "Worker", "Partner Bot", "Auto Sell", "Money", "Exports", "Other")
+_SEARCH_FILE_BYTES = 5 * 1024 * 1024
+
+def _search_type(h: dict) -> str:
+    if h['kind'] == 'sell':
+        return "Sell Gmail"
+    return "Recovery task" if h.get('task_type') == 'recovery' else "2FA task"
+
+def _plain(s) -> str:
+    return html.unescape(re.sub(r"<[^>]+>", "", str(s or ""))).strip()
+
+async def search_gmails(gmails: list) -> dict:
+    """{gmail: {"holds", "old", "tasks", "dust", "pen", "exports", "batch"}} for canonical Gmails, newest first."""
+    out = {g: {"holds": [], "old": [], "tasks": [], "dust": [], "pen": [], "exports": [], "batch": []} for g in gmails}
+    def in_text(a):       # the Gmail inside a task's "Email: x | Pass: y" details / "Login to x" title
+        return _sql_norm_gmail(f"substring(lower(COALESCE({a}.details, '') || ' ' || COALESCE({a}.title, '')) from '[a-z0-9._+-]+@gmail[.]com')")
+    in_sell = _sql_norm_gmail("substring(lower(s.details) from '[a-z0-9._+-]+@gmail[.]com')")
+
+    async with db_pool.acquire() as conn:
+        rows = await conn.fetch(
+            f"SELECT h.*, {_sql_norm_gmail('h.email')} AS gkey, s.claimed_by, p.bot_username AS partner_bot FROM holds h "
+            "LEFT JOIN pending_sells s ON (h.kind = 'sell' AND s.id = h.ref_id) LEFT JOIN partners p ON p.owner_id = h.partner_id "
+            f"WHERE {_sql_norm_gmail('h.email')} = ANY($1::text[]) ORDER BY h.id DESC", gmails)
+        by_id = {}
+        for r in rows:
+            h = dict(r, sales=[], miner=[], checks=[], money=[])
+            by_id[h['id']] = h
+            out[h['gkey']]["holds"].append(h)
+        ids = list(by_id)
+        if ids:
+            for r in await conn.fetch("SELECT hold_id, status, target, reason, created_at, finished_at FROM auto_sales WHERE hold_id = ANY($1::int[])", ids):
+                by_id[r['hold_id']]["sales"].append(dict(r))
+            for r in await conn.fetch("SELECT hold_id, status, reason, sent_at FROM gtask_queue WHERE hold_id = ANY($1::int[])", ids):
+                by_id[r['hold_id']]["miner"].append(dict(r))
+            for r in await conn.fetch("SELECT hold_id, worker_id, status, claimed_at FROM worker_checks WHERE hold_id = ANY($1::int[]) ORDER BY id", ids):
+                by_id[r['hold_id']]["checks"].append(dict(r))
+            for r in await conn.fetch("SELECT hold_id, type, amount, created_at FROM transactions WHERE hold_id = ANY($1::int[]) "
+                                      "AND type NOT IN ('hold_add', 'hold_remove') ORDER BY id", ids):
+                by_id[r['hold_id']]["money"].append(dict(r))
+        for r in await conn.fetch(
+                f"SELECT s.id, s.user_id, s.amount, s.status, s.created_at, {in_sell} AS gkey FROM pending_sells s WHERE {in_sell} = ANY($1::text[]) "
+                "AND NOT EXISTS (SELECT 1 FROM holds h WHERE h.kind = 'sell' AND h.ref_id = s.id) ORDER BY s.id DESC", gmails):
+            out[r['gkey']]["old"].append(dict(r))
+        k = in_text("t")
+        for r in await conn.fetch(
+                f"SELECT t.id, t.title, t.details, t.status, t.reward, t.created_at, ta.user_id, ta.assigned_at, ta.task_type, {k} AS gkey "
+                f"FROM tasks t LEFT JOIN task_assignments ta ON ta.task_id = t.id WHERE {k} = ANY($1::text[]) ORDER BY t.id DESC", gmails):
+            out[r['gkey']]["tasks"].append(dict(r))
+        k = in_text("d")
+        for r in await conn.fetch(
+                f"SELECT d.id, d.reason, d.removed_at, {k} AS gkey FROM dustbin_tasks d WHERE {k} = ANY($1::text[]) ORDER BY d.id DESC", gmails):
+            out[r['gkey']]["dust"].append(dict(r))
+        for r in await conn.fetch(
+                f"SELECT user_id, amount, created_at, {_sql_norm_gmail('gmail')} AS gkey FROM penalties WHERE {_sql_norm_gmail('gmail')} = ANY($1::text[])", gmails):
+            out[r['gkey']]["pen"].append(dict(r))
+        for r in await conn.fetch("SELECT id, cmd, created_at, emails FROM export_history WHERE emails && $1::text[] ORDER BY created_at DESC, id DESC", gmails):
+            for g in set(r['emails']) & out.keys():
+                out[g]["exports"].append({"id": r['id'], "cmd": r['cmd'], "created_at": r['created_at']})
+        for r in await conn.fetch(
+                f"SELECT batch_id, worker_id, status, reason, {_sql_norm_gmail('email')} AS gkey FROM worker_batch_items "
+                f"WHERE {_sql_norm_gmail('email')} = ANY($1::text[]) ORDER BY id DESC", gmails):
+            out[r['gkey']]["batch"].append(dict(r))
+    return out
+
+def _search_found(d: dict) -> bool:
+    return any(d.values())
+
+def _search_state(d: dict) -> str:
+    """One-line state (HTML) of a Gmail: its newest submission, else the task / Dustbin / old sell it is in."""
+    if d["holds"]:
+        return SEARCH_STATUS.get(d["holds"][0]['status'], str(d["holds"][0]['status']))
+    if d["tasks"]:
+        return f"Task · {TASK_STATUS_LABEL.get(d['tasks'][0]['status'], d['tasks'][0]['status'])}"
+    if d["old"]:
+        return f"Old sell · {_esc(d['old'][0]['status'])}"
+    if d["dust"]:
+        return "🗑 In the Dustbin"
+    return "Found" if _search_found(d) else "⚪️ Not found"
+
+def _search_worker_lines(h: dict) -> list:
+    out = []
+    if h.get('claimed_by'):
+        out.append(f"claimed by {h['claimed_by']}")
+    out += [f"{c['worker_id']} ({c['status']}, {fmt_dt(c['claimed_at'])})" for c in h["checks"]]
+    return out
+
+def _search_sale_lines(h: dict) -> list:
+    out = []
+    for s in h["sales"]:
+        name = "Gmail Farmer" if s['target'] == 'farmer' else "G-Miner"
+        when = s['finished_at'] or s['created_at']
+        out.append(f"{name}: {s['status']}" + (f" ({s['reason']})" if s['reason'] else "") + (f", {fmt_dt(when)}" if when else ""))
+    for s in h["miner"]:
+        out.append(f"G-Miner task: {s['status']}" + (f" ({s['reason']})" if s['reason'] else "") + (f", {fmt_dt(s['sent_at'])}" if s['sent_at'] else ""))
+    return out
+
+def _search_money_lines(h: dict) -> list:
+    return [f"{SEARCH_TX.get(t['type'], t['type'])} {_signed_usd(float(t['amount'] or 0))}, {fmt_dt(t['created_at'])}" for t in h["money"]]
+
+def _search_export_lines(d: dict) -> list:
+    return [f"{EXH_CMDS.get(x['cmd'], x['cmd'])} #{x['id']}, {fmt_dt(x['created_at'])}" for x in d["exports"]]
+
+def _search_other_lines(d: dict) -> list:
+    out = []
+    for t in d["tasks"]:
+        s = f"Task #{t['id']} · {TASK_STATUS_LABEL.get(t['status'], t['status'])} · reward {money_usd(float(t['reward'] or 0))}"
+        if t['user_id']:
+            s += f" · user {t['user_id']}" + (f", taken {fmt_dt(t['assigned_at'])}" if t['assigned_at'] else "")
+        out.append(s + (f" · added {fmt_dt(t['created_at'])}" if t['created_at'] else ""))
+    for o in d["old"]:
+        out.append(f"Old sell #{o['id']} · {o['status']} · user {o['user_id']} · {money_usd(float(o['amount'] or 0))} · {fmt_dt(o['created_at'])}")
+    for x in d["dust"]:
+        out.append(f"Dustbin #{x['id']} · {fmt_dt(x['removed_at'])}" + (f" · {x['reason']}" if x['reason'] else ""))
+    for p in d["pen"]:
+        out.append(f"Penalty {money_usd(abs(float(p['amount'] or 0)))} · user {p['user_id']} · {fmt_dt(p['created_at'])}")
+    for b in d["batch"]:
+        out.append(f"Worker batch #{b['batch_id']} · worker {b['worker_id']} · {b['status']}" + (f" ({b['reason']})" if b['reason'] else ""))
+    return out
+
+def _search_blocks(g: str, d: dict) -> list:
+    """The full card of one Gmail as text blocks (joined / split by chunk_blocks)."""
+    blocks = [f"{tg(pe_id('🔍'), '🔍')} <b>Gmail details</b>\n{DIV}\n{E_MAIL} <code>{_esc(g)}</code>\n📍 <b>Now:</b> {_search_state(d)}"
+              + (f"\n📋 <b>Submitted:</b> {len(d['holds'])} times" if len(d['holds']) > 1 else "")]
+    for h in d["holds"]:
+        u = f"@{_esc(h['username'])} " if h.get('username') else ""
+        L = [f"<b>{_search_type(h)} #{h['ref_id']}</b> · {SEARCH_STATUS.get(h['status'], _esc(h['status']))}",
+             f"{E_USER} <b>User:</b> {u}(<code>{h['user_id']}</code>)"]
+        if h['status'] != 'rejected':       # logins of rejected (unpaid) Gmails belong to the user and are not listed
+            L.append(f"{E_KEY} <b>Password:</b> <code>{_esc(h.get('gmail_password'))}</code>")
+            if h.get('task_type') != 'recovery':
+                L += [f"{E_LOCK} <b>2FA Key:</b> <code>{_esc(h.get('twofa_key'))}</code>",
+                      f"{E_SHIELD} <b>App Password:</b> <code>{_esc(h.get('app_password'))}</code>"]
+        if h.get('recovery_email'):
+            L.append(f"{tg(RECOVERY_ICON, '📬')} <b>Recovery Email:</b> <code>{_esc(h['recovery_email'])}</code>"
+                     + (f" · verified {fmt_dt(h['rec_verified_at'])}" if h.get('rec_verified_at') else ""))
+        L.append(f"{E_MONEY} <b>Amount:</b> {money_usd(float(h['amount'] or 0))}")
+        for name, col in (("Submitted", 'created_at'), ("Sent to Holder", 'holder_at'), ("Release Date", 'release_at'), ("Closed", 'closed_at')):
+            if h.get(col):
+                left = f" ({fmt_remaining(h[col])})" if col == 'release_at' and h['status'] in ('pending_review', 'in_holder') else ""
+                L.append(f"{E_CAL} <b>{name}:</b> {fmt_dt(h[col])}{left}")
+        if h.get('reject_reason'):
+            L.append(f"💬 <b>Reason:</b> {_esc(h['reject_reason'])}")
+        if h.get('bulk_tag'):
+            L.append(f"🏷 <b>Bulk Tag:</b> <code>#{_esc(h['bulk_tag'])}</code>")
+        if h.get('partner_id'):
+            L.append(f"🤝 <b>Partner bot:</b> @{_esc(h['partner_bot'] or h['partner_id'])} · margin {money_usd(float(h['partner_margin'] or 0))}")
+        for name, vals in (("👷 <b>Worker:</b>", _search_worker_lines(h)), ("⛏ <b>Auto sell:</b>", _search_sale_lines(h)),
+                           (f"{E_CASH} <b>Money:</b>", _search_money_lines(h))):
+            L += [f"{name} {_esc(v)}" for v in vals]
+        blocks.append("\n".join(L))
+    for name, vals in (("📤 <b>Given in exports</b>", _search_export_lines(d)), ("🗂 <b>Other records</b>", _search_other_lines(d))):
+        if vals:
+            blocks.append(name + "\n" + "\n".join(f"• {_esc(v)}" for v in vals[:15]) + (f"\n<i>+{len(vals) - 15} more</i>" if len(vals) > 15 else ""))
+    return blocks
+
+def _search_rows(g: str, d: dict) -> list:
+    """Rows of the .xlsx: one per submission (one row when the Gmail was never submitted)."""
+    exports, other = "; ".join(_search_export_lines(d)), "; ".join(_search_other_lines(d))
+    if not d["holds"]:
+        return [(g, _plain(_search_state(d))) + ("",) * (len(SEARCH_HEADERS) - 4) + (exports, other)]
+    rows = []
+    for h in d["holds"]:
+        show = h['status'] != 'rejected'
+        dt = [fmt_dt(h[c]) if h.get(c) else "" for c in ('created_at', 'holder_at', 'release_at', 'closed_at')]
+        rows.append((g, _plain(SEARCH_STATUS.get(h['status'], h['status'])), _search_type(h), f"#{h['ref_id']}", h['user_id'], h.get('username') or "",
+                     (h.get('gmail_password') or "") if show else "", (h.get('twofa_key') or "") if show else "",
+                     (h.get('app_password') or "") if show else "", h.get('recovery_email') or "",
+                     f"{to_usd(float(h['amount'] or 0)):.2f}", *dt, h.get('reject_reason') or "", h.get('bulk_tag') or "",
+                     "; ".join(_search_worker_lines(h)), (h['partner_bot'] or h['partner_id']) if h.get('partner_id') else "",
+                     "; ".join(_search_sale_lines(h)), "; ".join(_search_money_lines(h)), exports, other))
+    return rows
+
+async def run_gmail_search(message: Message, gmails: list):
+    extra = len(gmails) - SEARCH_MAX
+    gmails = gmails[:SEARCH_MAX]
+    data = await search_gmails(gmails)
+    if len(gmails) <= SEARCH_CARD_MAX:
+        for g in gmails:
+            d = data[g]
+            if not _search_found(d):
+                await message.answer(f"{E_EMPTY} <b>Nothing found for</b> <code>{_esc(g)}</code>", parse_mode=ParseMode.HTML)
+                continue
+            kb = InlineKeyboardBuilder()
+            for h in [x for x in d["holds"] if x['status'] in ('pending_review', 'in_holder')][:3]:
+                kb.button(text=f"Manage {_search_type(h)} #{h['ref_id']}", callback_data=f"srch:h:{h['id']}", style="primary")
+            for t in d["tasks"][:2]:
+                kb.button(text=f"Open Task #{t['id']}", callback_data=f"tm_task:{t['id']}:h")
+            kb.button(text="Search again", icon_custom_emoji_id=pe_id("🔍") or None, callback_data="srch:new")
+            kb.adjust(1)
+            parts = chunk_blocks(_search_blocks(g, d))
+            for i, p in enumerate(parts):
+                await message.answer(p, parse_mode=ParseMode.HTML, disable_web_page_preview=True,
+                                     reply_markup=kb.as_markup() if i == len(parts) - 1 else None)
+                await asyncio.sleep(0.1)
+        return
+    counts = {}
+    for g in gmails:
+        s = _search_state(data[g])
+        counts[s] = counts.get(s, 0) + 1
+    head = (f"{tg(pe_id('🔍'), '🔍')} <b>Gmail search</b>\n{DIV}\n{E_MAIL} <b>Searched:</b> <code>{len(gmails)}</code>\n"
+            + "\n".join(f"{s}: <code>{n}</code>" for s, n in sorted(counts.items(), key=lambda x: -x[1])))
+    if extra > 0:
+        head += f"\n\n{E_WARN} Only the first {SEARCH_MAX} were searched, {extra} left out."
+    lines = []
+    for n, g in enumerate(gmails, 1):
+        d = data[g]
+        uid = d["holds"][0]['user_id'] if d["holds"] else (d["tasks"][0]['user_id'] if d["tasks"] else None)
+        lines.append(f"{n}. <code>{_esc(g)}</code>\n     {_search_state(d)}" + (f" · <code>{uid}</code>" if uid else ""))
+    parts = [head] + chunk_blocks(lines, sep="\n")
+    for p in parts:
+        await message.answer(p, parse_mode=ParseMode.HTML)
+        await asyncio.sleep(0.2)
+    xlsx = build_simple_xlsx([r for g in gmails for r in _search_rows(g, data[g])], headers=SEARCH_HEADERS, sheet_name="Gmail search")
+    await message.answer_document(
+        BufferedInputFile(xlsx, filename=f"gmail_search_{len(gmails)}_{now_ist().strftime('%Y%m%d_%H%M')}.xlsx"),
+        caption=f"{E_DOC} Every detail of these Gmails. For one full card send <code>/search name@gmail.com</code>", parse_mode=ParseMode.HTML)
+
+async def _search_and_report(message: Message, gmails: list):
+    try:
+        await run_gmail_search(message, gmails)
+    except Exception as e:
+        print(f"/search error: {e}")
+        traceback.print_exc()
+        await message.answer(f"{E_NO} <b>/search failed:</b> <code>{_esc(e)}</code>", parse_mode=ParseMode.HTML)
+
+async def _search_prompt(message: Message, state: FSMContext):
+    await state.set_state(AdminState.waiting_for_gmail_search)
+    await message.answer(
+        f"{tg(pe_id('🔍'), '🔍')} <b>Search Gmails</b>\n{DIV}\nSend <b>1 to {SEARCH_MAX}</b> Gmail addresses, or a <b>.txt / .csv / .xlsx</b> file:\n"
+        f"<blockquote><code>name1@gmail.com</code>\n<code>name2@gmail.com</code></blockquote>\n"
+        f"<i>Up to {SEARCH_CARD_MAX}: one full card each. More: a list and an Excel file with every detail.</i>\n\nSend /cancel to stop.",
+        parse_mode=ParseMode.HTML)
+
+@dp.message(Command("search"), StateFilter("*"))
+async def admin_search_command(message: Message, command: CommandObject, state: FSMContext):
+    """/search a@gmail.com b@gmail.com ... -> everything the bot knows about them. /search alone asks for the list."""
+    if message.from_user.id != ADMIN_ID:
+        return
+    await state.clear()
+    gmails = extract_gmails_from_text(command.args)
+    if not gmails:
+        await _search_prompt(message, state)
+        return
+    await _search_and_report(message, gmails)
+
+@dp.message(AdminState.waiting_for_gmail_search, F.text, ~F.text.startswith("/"), ~F.text.in_(MENU_BUTTONS))
+async def admin_search_text(message: Message, state: FSMContext):
+    if message.from_user.id != ADMIN_ID:
+        return
+    gmails = extract_gmails_from_text(message.text)
+    if not gmails:
+        await message.answer(f"{E_NO} <b>No Gmail found in that message.</b> Send the addresses again, or /cancel.", parse_mode=ParseMode.HTML)
+        return
+    await state.clear()
+    await _search_and_report(message, gmails)
+
+@dp.message(AdminState.waiting_for_gmail_search, F.document)
+async def admin_search_file(message: Message, state: FSMContext):
+    if message.from_user.id != ADMIN_ID:
+        return
+    doc = message.document
+    if doc.file_size and doc.file_size > _SEARCH_FILE_BYTES:
+        await message.answer(f"{E_NO} That file is too large (max 5 MB).", parse_mode=ParseMode.HTML)
+        return
+    try:
+        buf = io.BytesIO()
+        await bot.download(doc.file_id, destination=buf)
+        data = buf.getvalue()
+        gmails = extract_gmails_from_text(read_xlsx_text(data) if data[:2] == b"PK" else data.decode("utf-8-sig", errors="replace"))
+    except Exception as e:
+        print(f"/search file error: {e}")
+        gmails = []
+    if not gmails:
+        await message.answer(f"{E_NO} <b>No Gmail found in that file.</b> Send a .txt, .csv or .xlsx with full addresses.", parse_mode=ParseMode.HTML)
+        return
+    await state.clear()
+    await _search_and_report(message, gmails)
+
+@dp.callback_query(F.data.startswith("srch:"))
+async def cb_gmail_search(call: CallbackQuery, state: FSMContext):
+    if call.from_user.id != ADMIN_ID:
+        await call.answer()
+        return
+    if call.data == "srch:new":
+        await call.answer()
+        await state.clear()
+        await _search_prompt(call.message, state)
+        return
+    h = await get_hold(int(call.data.split(":")[2]))
+    if not h or h['status'] not in ('pending_review', 'in_holder'):
+        await call.answer("This Gmail is not Pending or in the Holder any more. Search it again.", show_alert=True)
+        return
+    await call.answer()
+    await call.message.answer(render_hold_card(h), parse_mode=ParseMode.HTML, reply_markup=get_hold_card_keyboard(h))
 
 # ============================================
 # USER INLINE SUBMIT & CANCEL SYSTEM
