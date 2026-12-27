@@ -470,7 +470,7 @@ MENU_BUTTONS = {
     "Cut Balance", "Check Balance", "Top Balances", "Ban User", "Unban User", "Help Center",
     "Broadcast", "Change Values", "Remove Task", "Transactions", "View Stats",
     "Setter", "🔴 Bot Status: OFF", "🟢 Bot Status: ON", "🟢 Ref Status: ON", "🔴 Ref Status: OFF", "Validator", "Transfer Admin",
-    "Manage Workers", "Manage Payers", "Dustbin", "Videos", "Holder", "Referral Panel", "Gift Codes", "Bot Settings", "Website Sync", "Automation",
+    "Manage Workers", "Manage Payers", "Dustbin", "Videos", "Holder", "Referral Panel", "Gift Codes", "Bot Settings", "Automation",
     "Bot Status: ON", "Bot Status: OFF", "Ref Status: ON", "Ref Status: OFF", "Penaltize", "Bot Wallet",
     "Notifications", "Prize Giveaway", "Partners",
     "Task Manager", "Reviews", "Withdrawals", "Users", "Stats", "Workers", "Growth", "Settings", "Automation Center"
@@ -547,7 +547,7 @@ def get_provider_name(provider: str = None) -> str:
 # ============================================
 # Gmail ignores dots and +tags in the local part, so  gmail123@gmail.com  ==  gmail.123@gmail.com  ==  g.m.a.i.l.1.2.3@gmail.com.
 # Every Gmail the bot receives is converted to its dot-free form before it is checked, stored or used anywhere
-# (pending reviews, holds, automation, website sync ...), and duplicate checks ignore dots in already-stored rows too.
+# (pending reviews, holds, automation ...), and duplicate checks ignore dots in already-stored rows too.
 
 def normalize_gmail(raw) -> str:
     """Canonical Gmail: stripped + lowercase, '@gmail.com' added when no domain was given,
@@ -2469,7 +2469,6 @@ async def hold_pager_advance(chat_id: int, message_id: int, handled_id: int) -> 
 
 
 async def notify_admin_new_hold(hold_id: int):
-    await site_sync_enqueue(hold_id, "submit")      # Website Sync (only acts when its trigger is "On submission")
     h = await get_hold(hold_id)
     if not h:
         return
@@ -3820,21 +3819,6 @@ async def init_db():
             )
         ''')
         await conn.execute("CREATE INDEX IF NOT EXISTS idx_gift_claims_user ON gift_claims(user_id)")
-        await conn.execute('''
-            CREATE TABLE IF NOT EXISTS site_sync_queue (
-                id SERIAL PRIMARY KEY,
-                hold_id INTEGER UNIQUE NOT NULL,
-                status TEXT DEFAULT 'pending',
-                attempts INTEGER DEFAULT 0,
-                last_error TEXT,
-                price DOUBLE PRECISION,
-                next_try_at TIMESTAMP,
-                created_at TIMESTAMP,
-                updated_at TIMESTAMP,
-                sent_at TIMESTAMP
-            )
-        ''')
-        await conn.execute("CREATE INDEX IF NOT EXISTS idx_site_sync_status ON site_sync_queue(status, next_try_at)")
         # ---- Automation Center (G-Miner auto-sell + auto-withdraw) ----
         await conn.execute('''
             CREATE TABLE IF NOT EXISTS auto_sales (
@@ -3951,6 +3935,25 @@ async def init_db():
         await conn.execute("ALTER TABLE holds ADD COLUMN IF NOT EXISTS paid_exported_at TIMESTAMP DEFAULT NULL")
         # /give (Gmails currently in the Holder): set when a Gmail was handed to the admin by /give, so it is never given twice
         await conn.execute("ALTER TABLE holds ADD COLUMN IF NOT EXISTS give_exported_at TIMESTAMP DEFAULT NULL")
+        # Export history: every Gmail export (/give, /paid, /export, /text, /file, /all, /sent pending, Send All) with its exact text + .xlsx
+        await conn.execute('''
+            CREATE TABLE IF NOT EXISTS export_history (
+                id SERIAL PRIMARY KEY,
+                cmd TEXT NOT NULL,
+                label TEXT,
+                count INTEGER NOT NULL DEFAULT 0,
+                emails TEXT[] NOT NULL DEFAULT '{}',
+                hold_ids INTEGER[] NOT NULL DEFAULT '{}',
+                txt_name TEXT,
+                txt_body TEXT,
+                xlsx_name TEXT,
+                xlsx_body BYTEA,
+                admin_id BIGINT,
+                created_at TIMESTAMP NOT NULL DEFAULT NOW()
+            )
+        ''')
+        await conn.execute("CREATE INDEX IF NOT EXISTS ix_export_history_cmd ON export_history(cmd, id DESC)")
+        await conn.execute("CREATE INDEX IF NOT EXISTS ix_export_history_emails ON export_history USING GIN (emails)")
         await conn.execute("CREATE INDEX IF NOT EXISTS ix_holds_status_kind ON holds(status, kind)")
         await conn.execute("CREATE INDEX IF NOT EXISTS ix_holds_user ON holds(user_id)")
         # Recovery-email task type: which type a hold / assignment has and which mailbox belongs to it
@@ -11233,7 +11236,8 @@ async def admin_cmd_list_hidden_commands(message: Message, state: FSMContext):
         f"• <code>/text</code> — Holder + Pending Gmails as <code>gmail:password:2fakey:app-password</code> lines with a summary first (each Gmail only once)\n"
         f"• <code>/give</code> — Gmails <b>currently in the Holder</b>: pick <b>2FA task | Recovery task | Sell Gmail</b>, output uses your own line format (<code>{{gmail}} {{password}} {{2fa}} {{app}} {{recovery}} {{inbox}} {{link}}</code>, change it with <b>Edit format</b>). Each Gmail only once\n"
         f"• <code>/paid</code> — same for <b>Released &amp; Paid</b> Gmails; never lists a Gmail that <code>/give</code> already gave\n"
-        f"• <code>/all</code> — <b>every</b> Gmail (Released / Pending / Holder / Rejected) as <code>gmail / pass / 2fa / app pass</code> blocks; the Gmail + App Password are checked first and only <b>valid</b> ones are given\n\n"
+        f"• <code>/all</code> — <b>every</b> Gmail (Released / Pending / Holder / Rejected) as <code>gmail / pass / 2fa / app pass</code> blocks; the Gmail + App Password are checked first and only <b>valid</b> ones are given\n"
+        f"• <code>/exports</code> — <b>export history</b>: every export above with date, type and count; open one to download the same .txt / .xlsx again. <code>/exports 12</code> opens #12, <code>/exports name@gmail.com</code> shows which exports had that Gmail\n\n"
         f"<b>🧰 Tools</b>\n"
         f"• <code>/emojiid</code> — grab premium emoji IDs from a message\n"
         f"• <code>/helpcenter</code> — edit the <b>Help Center</b> questions, links &amp; buttons\n"
@@ -12478,7 +12482,6 @@ async def cb_hold_send(call: CallbackQuery):
         await call.answer("⚠️ This request is already processed!", show_alert=True)
         return
     await call.answer("📥 Sent to Holder")
-    await site_sync_enqueue(hold_id, "approval")    # Website Sync (only acts when its trigger is "On approval")
     if not await hold_pager_advance(call.message.chat.id, call.message.message_id, hold_id):
         await refresh_hold_card_message(call.message.chat.id, call.message.message_id, hold_id)
 
@@ -12503,9 +12506,6 @@ async def cb_hold_send_all(call: CallbackQuery):
             if h:
                 moved.append(h)
 
-    for _mh in moved:
-        await site_sync_enqueue(_mh['id'], "approval")   # Website Sync
-
     if not moved:
         try:
             await call.message.edit_text(f"{E_EMPTY} <b>Nothing left to send - everything was already processed.</b>", parse_mode=ParseMode.HTML, reply_markup=None)
@@ -12525,6 +12525,10 @@ async def cb_hold_send_all(call: CallbackQuery):
     blocks = [_esc(hold_creds_text(h)) for h in moved]
     for chunk in chunk_blocks(blocks, limit=3500, sep="\n\n"):
         await call.message.answer(f"<code>{chunk}</code>", parse_mode=ParseMode.HTML)
+    hid = await log_export("sendall", hold_kind_label(kind), [str(h.get('email') or '') for h in moved], [h['id'] for h in moved],
+                           f"{kind}_gmail_holder_{len(moved)}_{datetime.utcnow().strftime('%Y%m%d_%H%M%S')}.txt",
+                           "\n\n".join(hold_creds_text(h) for h in moved))
+    await exh_notice(call.message, hid)
 
 SENT_PENDING_FILE_OVER = 38     # /sent pending: more than this many Gmails -> a .txt file is sent as well
 
@@ -12550,6 +12554,9 @@ async def post_moved_credentials(message: Message, kind: str, moved: list):
             )
         except Exception as e:
             print(f"/sent pending file error: {e}")
+    hid = await log_export("sent", label, [str(h.get('email') or '') for h in moved], [h['id'] for h in moved],
+                           f"{kind}_gmail_holder_{len(moved)}_{datetime.utcnow().strftime('%Y%m%d_%H%M%S')}.txt", "\n\n".join(blocks))
+    await exh_notice(message, hid)
 
 @dp.message(Command("sent"), StateFilter("*"))
 async def admin_sent_command_router(message: Message, command: CommandObject, state: FSMContext):
@@ -12585,10 +12592,6 @@ async def admin_sent_command_router(message: Message, command: CommandObject, st
                 if h:
                     moved.append(h)
             moved_by_kind[kind] = moved
-
-    for moved in moved_by_kind.values():
-        for _mh in moved:
-            await site_sync_enqueue(_mh['id'], "approval")   # Website Sync (only acts when its trigger is "On approval")
 
     if not any(moved_by_kind.values()):
         await message.answer(f"{E_EMPTY} <b>No pending Gmail to send - nothing is waiting for review.</b>", parse_mode=ParseMode.HTML)
@@ -14334,7 +14337,7 @@ def _group_kb(items, cols=2, back=None):
 GROUP_TOOLS = {
     "Pending Withdrawals", "Bot Wallet", "Manage Payers", "Top Balances",
     "Referral Panel", "Gift Codes", "Prize Giveaway",
-    "Automation Center", "Website Sync", "Validator",
+    "Automation Center", "Validator",
     "Change Values", "Bot Settings", "Setter", "Notifications", "Help Center", "Videos", "Transfer Admin",
     "Bot Status: ON", "Bot Status: OFF", "Ref Status: ON", "Ref Status: OFF",
     "Bulk Reject", "Penaltize", "Pending Reviews", "View Stats", "Manage Workers",
@@ -14379,9 +14382,8 @@ def growth_group_view():
 
 def automation_group_view():
     text = (f"{tg(pe_id('🤖') or '5309832892262654231', '🤖')} <b>Automation</b>\n{DIV}\n"
-            "<i>Auto-selling, the website sync and the Gmail validator.</i>")
+            "<i>Auto-selling and the Gmail validator.</i>")
     return text, _group_kb([("Automation Center", pe_id("⚡") or pe_id("🤖") or None, "success"),
-                            ("Website Sync", pe_id("🌐") or None, "primary"),
                             ("Validator", "5893161718179173515", "primary")], cols=1)
 
 
@@ -18594,47 +18596,10 @@ async def cb_bs_startmsg_clear(call: CallbackQuery, state: FSMContext):
 
 
 # ============================================
-# WEBSITE SYNC (admin): forwards 2FA Gmail sells to the marketplace through the same endpoints its own
-# website uses (logged in with YOUR supplier account).
-#   * Trigger   : "approval"  -> when you press "Send to Holder" (default)
-#                 "auto"      -> the moment a user finishes a sell (before your review!)
-#                 "off"       -> nothing is forwarded (default until you switch it on)
-#   * Credentials stay on the VPS: SITE_TG_ID + SITE_PASSWORD in .env (never stored in the database / chat).
-#   * Safe failure: a CAPTCHA / human check, a changed endpoint or a login problem PAUSES the sync and alerts
-#                   the admin. Nothing tries to get around protections.
+# SHARED HELPERS: .env reader + bot_settings get/set + Gmail/2FA normalisers
+# (used by Automation Center, Gtask, payouts, recovery email ...)
 # ============================================
-class SiteSyncState(StatesGroup):
-    value = State()
-
-SS_DEFAULTS = {
-    "site_sync_mode": "off",
-    "site_fn_submit": "f2a949b9d2a3785963c64c70b0dd982a60c456d170fc452ebd2d987087ab8270",
-    "site_fn_probe": "45f25e8d1a0edc20cb11f5ad3470db8659fc895b92bd8aec99a50da4373bc996",
-    "site_recovery": "russiandepartmentrush@gmail.com",
-    "site_category": "TwoFA",
-    "site_paused": "",
-    "site_delay_h": "6",
-}
-SS_MODES = ("off", "approval", "auto", "delayed")
-SS_MODE_LABEL = {"off": "Off", "approval": "On approval", "auto": "On submission",
-                 "delayed": "After G-Miner sale (delay)"}
-SS_SETTING_LABEL = {
-    "site_recovery": "Recovery email", "site_category": "Category",
-    "site_fn_submit": "Submit function ID", "site_fn_probe": "Test function ID",
-    "site_delay_h": "Delay after G-Miner sale (hours)",
-}
-SS_FN_RE = re.compile(r"[0-9a-f]{64}")
-SS_EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
-SS_DELAY = 6                 # seconds between two submissions
-SS_MAX_ATTEMPTS = 8
-SS_UA = "Mozilla/5.0 (compatible; SiteSyncBot/1.0)"
-_SS_HTTP = None
-_SS_TOKEN: Dict[str, Any] = {"access": None, "refresh": None, "exp": 0.0}
-_SS_LOGIN_LOCK = asyncio.Lock()
-_SS_ALERT_TS: Dict[str, float] = {}
-_SS_REJECT_TS: list = []
-
-# ---------- configuration (env vars, with a .env fallback so it works however the bot is started) ----------
+# env vars, with a .env fallback so it works however the bot is started
 _SS_ENV_FILES_CACHE: Optional[list] = None
 
 
@@ -18715,22 +18680,10 @@ def ss_env(name: str, default: str = "") -> str:
         val = _ss_dotenv().get(name, "")
     return (val or default).strip("\r\n") if name == "SITE_PASSWORD" else (val or default).strip()
 
-def ss_base() -> str:
-    return ss_env("SITE_BASE_URL", "https://oldgmailsellmarket.live").rstrip("/")
-
-def ss_sb_url() -> str:
-    return ss_env("SITE_SUPABASE_URL", "https://vsbbtxjmkvrdpbtnfrxq.supabase.co").rstrip("/")
-
-def ss_sb_key() -> str:   # the site's public "publishable" key (it is embedded in the website itself)
-    return ss_env("SITE_SUPABASE_KEY", "sb_publishable_23F-W086k8OHDmreYQsT-Q_ojbbAr4T")
-
-def ss_has_credentials() -> bool:
-    return bool(ss_env("SITE_TG_ID") and ss_env("SITE_PASSWORD"))
-
 async def ss_get(key: str) -> str:
     async with db_pool.acquire() as conn:
         v = await conn.fetchval("SELECT value FROM bot_settings WHERE key=$1", key)
-    return v if v is not None else SS_DEFAULTS.get(key, "")
+    return v if v is not None else ""
 
 async def ss_set(key: str, value: str):
     async with db_pool.acquire() as conn:
@@ -18738,485 +18691,11 @@ async def ss_set(key: str, value: str):
             "INSERT INTO bot_settings (key, value) VALUES ($1, $2) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
             key, value)
 
-# ---------- the site's data format (seroval JSON used by its server functions) ----------
-def _sv_encode(v) -> dict:
-    if isinstance(v, bool):
-        return {"t": 2, "s": 2 if v else 3}
-    if v is None:
-        return {"t": 2, "s": 0}
-    if isinstance(v, (int, float)):
-        return {"t": 0, "s": v}
-    return {"t": 1, "s": str(v)}
-
-def site_build_body(data: dict) -> dict:
-    return {"t": {"t": 10, "i": 0, "p": {"k": ["data"], "v": [
-        {"t": 10, "i": 1, "p": {"k": list(data.keys()), "v": [_sv_encode(x) for x in data.values()]}, "o": 0}]}, "o": 0},
-        "f": 127, "m": []}
-
-_SV_CONST = {0: None, 1: None, 2: True, 3: False}
-
-def sv_decode(n):
-    if not isinstance(n, dict):
-        return n
-    t = n.get("t")
-    if t in (0, 1):
-        return n.get("s")
-    if t == 2:
-        return _SV_CONST.get(n.get("s"))
-    if t in (10, 11):
-        p = n.get("p") or {}
-        return {k: sv_decode(v) for k, v in zip(p.get("k", []), p.get("v", []))}
-    if t == 9:
-        return [sv_decode(x) for x in n.get("a", [])]
-    if t == 13:
-        return n.get("m") or n.get("s") or "Error"
-    return n.get("s")
-
-def ss_err_text(v) -> str:
-    if isinstance(v, str):
-        s = v
-    elif isinstance(v, dict):
-        s = next((str(v[k]) for k in ("message", "error", "reason", "msg", "detail") if v.get(k)), "") \
-            or json.dumps(v, ensure_ascii=False)
-    else:
-        s = str(v)
-    return re.sub(r"\s+", " ", s).strip()[:300] or "unknown error"
-
-def _ss_looks_blocked(status: int, low: str) -> bool:
-    return status in (403, 429, 503) and any(
-        w in low for w in ("captcha", "cf-chl", "turnstile", "just a moment", "challenge-platform", "verify you are human"))
-
-# ---------- HTTP + login ----------
-async def _ss_http_post(url: str, headers: dict, *, json_body=None, data=None):
-    """The only function that touches aiohttp. Returns (status, headers, text)."""
-    global _SS_HTTP
-    if _SS_HTTP is None or _SS_HTTP.closed:
-        _SS_HTTP = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30))
-    async with _SS_HTTP.post(url, headers=headers, json=json_body, data=data) as r:
-        return r.status, dict(r.headers), await r.text()
-
-async def _ss_token_request(grant: str, payload: dict) -> Tuple[bool, str]:
-    url = f"{ss_sb_url()}/auth/v1/token?grant_type={grant}"
-    try:
-        status, _h, text = await _ss_http_post(url, {"apikey": ss_sb_key(), "content-type": "application/json"}, json_body=payload)
-    except asyncio.TimeoutError:
-        return False, "login timed out"
-    except Exception as e:
-        return False, f"login network error ({type(e).__name__})"
-    try:
-        js = json.loads(text)
-    except Exception:
-        js = {}
-    if status == 200 and isinstance(js, dict) and js.get("access_token"):
-        _SS_TOKEN.update(access=js["access_token"], refresh=js.get("refresh_token"),
-                         exp=time.time() + float(js.get("expires_in") or 3600))
-        return True, "ok"
-    reason = (js.get("error_description") or js.get("msg") or js.get("message") or js.get("error")
-              if isinstance(js, dict) else None) or f"HTTP {status}"
-    return False, f"login failed: {str(reason)[:200]}"
-
-async def ss_login(force: bool = False) -> Tuple[bool, str]:
-    async with _SS_LOGIN_LOCK:
-        if not force and _SS_TOKEN["access"] and _SS_TOKEN["exp"] - time.time() > 120:
-            return True, "session valid"
-        tg, pw = ss_env("SITE_TG_ID"), ss_env("SITE_PASSWORD")
-        if not tg or not pw:
-            return False, "SITE_TG_ID / SITE_PASSWORD are not set in the .env file"
-        if not force and _SS_TOKEN["refresh"]:
-            ok, _ = await _ss_token_request("refresh_token", {"refresh_token": _SS_TOKEN["refresh"]})
-            if ok:
-                return True, "session refreshed"
-        email = ss_env("SITE_LOGIN_EMAIL") or f"tg{tg}@oldgmailsellmarket.app"
-        ok, msg = await _ss_token_request("password", {"email": email, "password": pw, "gotrue_meta_security": {}})
-        if not ok:
-            _SS_TOKEN.update(access=None, refresh=None, exp=0.0)
-        return ok, ("logged in" if ok else msg)
-
-def _ss_headers() -> dict:
-    return {
-        "accept": "application/x-tss-framed, application/x-ndjson, application/json",
-        "content-type": "application/json",
-        "x-tsr-serverfn": "true",
-        "referer": f"{ss_base()}/dashboard",
-        "user-agent": SS_UA,
-        "authorization": f"Bearer {_SS_TOKEN['access']}",
-    }
-
-async def ss_call(fn_id: str, data: dict) -> Tuple[str, Any]:
-    """Calls one site server function. Returns (kind, info); kind = ok | auth | endpoint | blocked | retry | rejected."""
-    ok, msg = await ss_login()
-    if not ok:
-        return "auth", msg
-    url = f"{ss_base()}/_serverFn/{fn_id}"
-    body = json.dumps(site_build_body(data), separators=(",", ":"))
-    status, text = 0, ""
-    for attempt in (1, 2):
-        try:
-            status, _h, text = await _ss_http_post(url, _ss_headers(), data=body)
-        except asyncio.TimeoutError:
-            return "retry", "the site timed out"
-        except Exception as e:
-            return "retry", f"network error ({type(e).__name__})"
-        low = (text or "")[:3000].lower()
-        if status in (401, 403) and not _ss_looks_blocked(status, low):
-            if attempt == 1:
-                ok, msg = await ss_login(force=True)
-                if not ok:
-                    return "auth", msg
-                continue
-            return "auth", f"the site rejected the login token (HTTP {status})"
-        break
-    low = (text or "")[:3000].lower()
-    if _ss_looks_blocked(status, low):
-        return "blocked", f"the site is asking for a human check (HTTP {status})"
-    if status in (404, 405):
-        return "endpoint", f"function not found (HTTP {status}) - the website was probably updated"
-    if status == 429 or status >= 500:
-        return "retry", f"the site is busy (HTTP {status})"
-    try:
-        parsed = sv_decode(json.loads(text))
-    except Exception:
-        return ("endpoint", "unexpected reply (not JSON) - the website was probably updated") if status == 200 \
-            else ("rejected", f"HTTP {status}")
-    if not isinstance(parsed, dict) or ("result" not in parsed and "error" not in parsed):
-        return ("endpoint", "unexpected reply format - the website was probably updated") if status == 200 \
-            else ("rejected", ss_err_text(parsed) if parsed else f"HTTP {status}")
-    if parsed.get("error"):
-        return "rejected", ss_err_text(parsed["error"])
-    res = parsed.get("result")
-    if status != 200:
-        return "rejected", ss_err_text(res) if res else f"HTTP {status}"
-    if isinstance(res, dict) and res.get("ok") is False:
-        return "rejected", ss_err_text(res)
-    return "ok", res
-
-# ---------- queue ----------
 def ss_norm_email(raw: str) -> str:
     return normalize_gmail(raw)
 
 def ss_norm_2fa(raw: str) -> str:
     return re.sub(r"[\s\-]", "", raw or "").upper()
-
-async def site_sync_enqueue(hold_id: int, trigger: str, delay_seconds: int = 0):
-    """trigger: 'approval' (Send to Holder), 'submit' (user finished a sell) or 'delayed' (Automation sold it to
-    G-Miner - forwarded after delay_seconds, 6h by default). Idempotent per hold."""
-    try:
-        mode = await ss_get("site_sync_mode")
-        if (mode == "off" or (mode == "approval" and trigger != "approval")
-                or (mode == "auto" and trigger != "submit") or (mode == "delayed" and trigger != "delayed")):
-            return
-        async with db_pool.acquire() as conn:
-            h = await conn.fetchrow("SELECT kind, twofa_key FROM holds WHERE id=$1", hold_id)
-            if not h or h['kind'] != 'sell' or not (h['twofa_key'] or "").strip():
-                return
-            now = datetime.utcnow()
-            first_try = now + timedelta(seconds=max(int(delay_seconds or 0), 0))
-            await conn.execute(
-                "INSERT INTO site_sync_queue (hold_id, status, created_at, next_try_at, updated_at) "
-                "VALUES ($1, 'pending', $2, $3, $2) ON CONFLICT (hold_id) DO NOTHING", hold_id, now, first_try)
-    except Exception as e:
-        print(f"Site sync enqueue error: {e}")
-
-async def _ss_mark(qid: int, status: str, error: Optional[str] = None, price: Optional[float] = None,
-                   delay: int = 0, add_attempt: bool = False):
-    now = datetime.utcnow()
-    async with db_pool.acquire() as conn:
-        await conn.execute(
-            "UPDATE site_sync_queue SET status=$2, last_error=$3, price=COALESCE($4, price), "
-            "attempts = attempts + $5, next_try_at=$6, updated_at=$7, "
-            "sent_at = CASE WHEN $2='sent' THEN $7 ELSE sent_at END WHERE id=$1",
-            qid, status, error, price, 1 if add_attempt else 0, now + timedelta(seconds=delay), now)
-
-async def _ss_alert(key: str, text: str, every: int = 1800):
-    if time.time() - _SS_ALERT_TS.get(key, 0) < every:
-        return
-    _SS_ALERT_TS[key] = time.time()
-    try:
-        await bot.send_message(ADMIN_ID, text, parse_mode=ParseMode.HTML)
-    except Exception:
-        pass
-
-async def _ss_pause(reason: str):
-    await ss_set("site_paused", reason)
-    await _ss_alert(
-        "pause:" + reason[:40],
-        f"⚠️ <b>Website Sync paused</b>\n━━━━━━━━━━━━━━━━━━\n{_esc(reason)}\n\n"
-        "Nothing is lost - queued accounts stay waiting. Fix the problem, then open <b>Website Sync</b> and tap <b>Resume</b>.")
-
-async def site_forward_one(row: dict):
-    qid, hid = row['id'], row['hold_id']
-    async with db_pool.acquire() as conn:
-        h = await conn.fetchrow("SELECT * FROM holds WHERE id=$1", hid)
-    if not h or h['kind'] != 'sell':
-        await _ss_mark(qid, 'failed', "hold not found / not a sell")
-        return
-    if h['status'] == 'rejected':
-        # rejected after it was queued (admin Reject, auto-release re-check or /file) -> never send it to the website
-        await _ss_mark(qid, 'skipped', "Hold was rejected - not sent to the website")
-        return
-    email, twofa = ss_norm_email(h['email']), ss_norm_2fa(h['twofa_key'])
-    if not twofa:
-        await _ss_mark(qid, 'failed', "no 2FA key stored for this account")
-        return
-    recovery, category, fn = await ss_get("site_recovery"), await ss_get("site_category"), await ss_get("site_fn_submit")
-    kind, info = await ss_call(fn, {"email": email, "password": h['gmail_password'] or "", "recovery": recovery,
-                                    "twoFa": twofa, "category": category})
-    if kind == "ok":
-        price = info.get("price") if isinstance(info, dict) else None
-        await _ss_mark(qid, 'sent', None, float(price) if isinstance(price, (int, float)) else None)
-        return
-    msg = str(info)
-    for secret in (h['gmail_password'], h['twofa_key'], twofa, ss_env("SITE_PASSWORD")):   # never keep secrets in logs
-        if secret and len(secret) >= 4:
-            msg = msg.replace(secret, "***")
-    if kind in ("auth", "endpoint", "blocked"):
-        await _ss_mark(qid, 'pending', msg, delay=0)          # not the account's fault - keep it queued
-        await _ss_pause({"auth": "Login problem: ", "endpoint": "Website changed: ", "blocked": "Human check: "}[kind] + msg)
-    elif kind == "retry":
-        attempts = int(row.get('attempts') or 0) + 1
-        if attempts >= SS_MAX_ATTEMPTS:
-            await _ss_mark(qid, 'failed', f"gave up after {attempts} tries: {msg}", add_attempt=True)
-        else:
-            await _ss_mark(qid, 'pending', msg, delay=min(60 * 2 ** attempts, 3600), add_attempt=True)
-    else:  # rejected by the site
-        await _ss_mark(qid, 'failed', msg, add_attempt=True)
-        now = time.time()
-        _SS_REJECT_TS[:] = [t for t in _SS_REJECT_TS if now - t < 600]
-        if len(_SS_REJECT_TS) < 5:
-            _SS_REJECT_TS.append(now)
-            try:
-                await bot.send_message(
-                    ADMIN_ID, f"❌ <b>Site rejected an account</b>\n━━━━━━━━━━━━━━━━━━\n"
-                              f"📧 <code>{_esc(email)}</code> (hold #{hid})\n📝 {_esc(msg)}", parse_mode=ParseMode.HTML)
-            except Exception:
-                pass
-
-async def site_sync_worker():
-    """Background loop: one account at a time, SS_DELAY seconds apart."""
-    try:
-        async with db_pool.acquire() as conn:
-            await conn.execute("UPDATE site_sync_queue SET status='pending' WHERE status='sending'")
-    except Exception as e:
-        print(f"Site sync startup error: {e}")
-    while True:
-        try:
-            if await ss_get("site_sync_mode") == "off" or await ss_get("site_paused"):
-                await asyncio.sleep(20)
-                continue
-            async with db_pool.acquire() as conn:
-                row = await conn.fetchrow(
-                    "UPDATE site_sync_queue SET status='sending', updated_at=$1 WHERE id = ("
-                    "SELECT id FROM site_sync_queue WHERE status='pending' AND next_try_at <= $1 "
-                    "ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING *", datetime.utcnow())
-            if not row:
-                await asyncio.sleep(10)
-                continue
-            await site_forward_one(dict(row))
-            await asyncio.sleep(SS_DELAY)
-        except asyncio.CancelledError:
-            raise
-        except Exception as e:
-            print(f"Site sync worker error: {e}")
-            await asyncio.sleep(30)
-
-# ---------- admin panel ----------
-async def ss_panel() -> Tuple[str, InlineKeyboardMarkup]:
-    mode, paused = await ss_get("site_sync_mode"), await ss_get("site_paused")
-    recovery, category, fn = await ss_get("site_recovery"), await ss_get("site_category"), await ss_get("site_fn_submit")
-    delay_h = await ss_get("site_delay_h") or "6"
-    async with db_pool.acquire() as conn:
-        counts = {r['status']: r['n'] for r in await conn.fetch(
-            "SELECT status, COUNT(*) AS n FROM site_sync_queue GROUP BY status")}
-        last = await conn.fetchrow(
-            "SELECT last_error FROM site_sync_queue WHERE last_error IS NOT NULL ORDER BY updated_at DESC LIMIT 1")
-    if mode == "off":
-        status = "⚪ <b>Off</b>"
-    elif paused:
-        status = f"🟡 <b>Paused</b> — {_esc(paused)}"
-    else:
-        status = "🟢 <b>Running</b>"
-    creds = "✅ set in .env" if ss_has_credentials() else "❌ add <code>SITE_TG_ID</code> and <code>SITE_PASSWORD</code> to .env"
-    left = int(_SS_TOKEN["exp"] - time.time())
-    session = f"valid ~{max(left // 60, 0)}m" if _SS_TOKEN["access"] and left > 0 else "not logged in yet"
-    pend, sending = counts.get('pending', 0), counts.get('sending', 0)
-    text = (
-        "🌐 <b>Website Sync</b>\n━━━━━━━━━━━━━━━━━━\n"
-        f"📌 <b>Status:</b> {status}\n"
-        f"🔄 <b>Trigger:</b> {SS_MODE_LABEL.get(mode, mode)}"
-        f"{' ⚠️ <i>(before your review!)</i>' if mode == 'auto' else ''}"
-        f"{(' ⏱ <i>(' + _esc(delay_h) + 'h after each G-Miner sale)</i>') if mode == 'delayed' else ''}\n"
-        f"🔑 <b>Login:</b> {creds}\n"
-        f"⏰ <b>Session:</b> {session}\n\n"
-        f"📦 <b>Queue:</b> ⏳ <code>{pend + sending}</code> waiting • ✅ <code>{counts.get('sent', 0)}</code> sent • "
-        f"❌ <code>{counts.get('failed', 0)}</code> failed\n"
-        + (f"⚠️ <b>Last problem:</b> <i>{_esc(last['last_error'][:160])}</i>\n" if last else "")
-        + f"\n🔗 <b>Recovery email:</b> <code>{_esc(recovery)}</code>\n"
-        f"🏷 <b>Category:</b> <code>{_esc(category)}</code>\n"
-        f"⚙️ <b>Submit ID:</b> <code>{_esc(fn[:8])}…{_esc(fn[-6:])}</code>\n━━━━━━━━━━━━━━━━━━\n"
-        "<i>Credentials never leave your VPS. The sync pauses by itself on a human check, a login problem "
-        "or when the website changes.</i>"
-    )
-    rows = [
-        [bbtn("🔄", f"Trigger: {SS_MODE_LABEL.get(mode, mode)}", "ss_mode", "primary")],
-        [bbtn("🔑", "Test Login", "ss_test", "primary"), bbtn("📋", "Queue Log", "ss_log", "primary")],
-        [bbtn("🔄", "Retry Failed", "ss_retry", "primary"),
-         bbtn("✅", "Resume", "ss_resume", "success") if paused else bbtn("🔒", "Pause", "ss_pause", "danger")],
-        [bbtn("⚙️", "Settings", "ss_settings", "primary"), bbtn("🔄", "Refresh", "ss_home", "primary")],
-        [gback("back_admin_menu")],
-    ]
-    return text, gkb(*rows)
-
-@dp.message(_ADMIN, F.text == "Website Sync", StateFilter("*"))
-async def admin_btn_site_sync(message: Message, state: FSMContext):
-    await state.clear()
-    text, kb = await ss_panel()
-    await message.answer(text, parse_mode=ParseMode.HTML, reply_markup=kb)
-
-@dp.callback_query(_ADMIN, F.data == "ss_home")
-async def cb_ss_home(call: CallbackQuery, state: FSMContext):
-    await call.answer()
-    await state.clear()
-    text, kb = await ss_panel()
-    await _edit_or_send(call, text, kb)
-
-@dp.callback_query(_ADMIN, F.data == "ss_mode")
-async def cb_ss_mode(call: CallbackQuery, state: FSMContext):
-    cur = await ss_get("site_sync_mode")
-    new = SS_MODES[(SS_MODES.index(cur) + 1) % len(SS_MODES)] if cur in SS_MODES else "off"
-    await ss_set("site_sync_mode", new)
-    note = {"off": "Forwarding is OFF.",
-            "approval": "Accounts are forwarded after you press Send to Holder.",
-            "auto": "⚠️ Accounts are forwarded the moment a user submits - BEFORE you review them. "
-                    "A rejected account cannot be pulled back from the site.",
-            "delayed": "Accounts sold to G-Miner by Automation are forwarded after the delay (default 6h)."}[new]
-    await call.answer(note, show_alert=(new == "auto"))
-    text, kb = await ss_panel()
-    await _edit_or_send(call, text, kb)
-
-@dp.callback_query(_ADMIN, F.data == "ss_pause")
-async def cb_ss_pause(call: CallbackQuery, state: FSMContext):
-    await ss_set("site_paused", "Paused by admin")
-    await call.answer("⏸ Paused")
-    text, kb = await ss_panel()
-    await _edit_or_send(call, text, kb)
-
-@dp.callback_query(_ADMIN, F.data == "ss_resume")
-async def cb_ss_resume(call: CallbackQuery, state: FSMContext):
-    await ss_set("site_paused", "")
-    await call.answer("▶️ Resumed")
-    text, kb = await ss_panel()
-    await _edit_or_send(call, text, kb)
-
-@dp.callback_query(_ADMIN, F.data == "ss_retry")
-async def cb_ss_retry(call: CallbackQuery, state: FSMContext):
-    async with db_pool.acquire() as conn:
-        n = await conn.fetchval(
-            "WITH u AS (UPDATE site_sync_queue SET status='pending', attempts=0, next_try_at=$1, updated_at=$1 "
-            "WHERE status='failed' RETURNING 1) SELECT COUNT(*) FROM u", datetime.utcnow())
-    await call.answer(f"🔄 {n or 0} failed item(s) queued again")
-    text, kb = await ss_panel()
-    await _edit_or_send(call, text, kb)
-
-@dp.callback_query(_ADMIN, F.data == "ss_test")
-async def cb_ss_test(call: CallbackQuery, state: FSMContext):
-    await call.answer("Testing...")
-    ok, msg = await ss_login(force=True)
-    if not ok:
-        await call.message.answer(f"❌ <b>Login test failed</b>\n{_esc(msg)}", parse_mode=ParseMode.HTML)
-        return
-    lines = ["✅ <b>Login works</b> (token valid ~60 min)"]
-    kind, info = await ss_call(await ss_get("site_fn_probe"), {"read": True})
-    if kind == "ok":
-        lines.append("✅ <b>The site accepted the session</b> - forwarding should work.")
-    elif kind == "auth":
-        lines.append(f"❌ <b>The site rejected the session:</b> {_esc(info)}\n"
-                     "<i>It may use a different login method for submissions - send me the request headers.</i>")
-    elif kind == "endpoint":
-        lines.append("⚠️ The test function ID is outdated (the website was updated). Update the IDs in Settings.")
-    elif kind == "blocked":
-        lines.append(f"⚠️ {_esc(info)}")
-    else:
-        lines.append(f"⚠️ Test call result: {_esc(info)}")
-    await call.message.answer("\n".join(lines), parse_mode=ParseMode.HTML)
-
-@dp.callback_query(_ADMIN, F.data == "ss_log")
-async def cb_ss_log(call: CallbackQuery, state: FSMContext):
-    await call.answer()
-    async with db_pool.acquire() as conn:
-        rows = await conn.fetch(
-            "SELECT q.hold_id, q.status, q.price, q.last_error, q.updated_at, h.email FROM site_sync_queue q "
-            "LEFT JOIN holds h ON h.id = q.hold_id ORDER BY q.id DESC LIMIT 15")
-    icons = {"sent": "✅", "failed": "❌", "pending": "⏳", "sending": "⏳"}
-    lines = []
-    for r in rows:
-        detail = (f"৳{r['price']:g}" if r['price'] is not None else "sent") if r['status'] == 'sent' else \
-                 _esc((r['last_error'] or r['status'])[:70])
-        lines.append(f"{icons.get(r['status'], '•')} <code>#{r['hold_id']}</code> {_esc(r['email'] or '?')} — {detail}")
-    text = ("📋 <b>Website Sync log</b> (latest 15)\n━━━━━━━━━━━━━━━━━━\n" + ("\n".join(lines) or "<i>Nothing yet.</i>"))
-    await _edit_or_send(call, text, gkb([bbtn("🔄", "Refresh", "ss_log", "primary"), gback("ss_home")]))
-
-@dp.callback_query(_ADMIN, F.data == "ss_settings")
-async def cb_ss_settings(call: CallbackQuery, state: FSMContext):
-    await call.answer()
-    await state.clear()
-    text = ("⚙️ <b>Website Sync settings</b>\n━━━━━━━━━━━━━━━━━━\nTap a value to change it.\n\n"
-            "<b>Function IDs</b> change whenever the website is redeployed. If the sync pauses with "
-            "\"Website changed\", capture one new submission in DevTools and send the new 64-character ID here.")
-    rows = [[bbtn("🔗", "Recovery Email", "ss_set:site_recovery", "primary"), bbtn("🏷", "Category", "ss_set:site_category", "primary")],
-            [bbtn("⚙️", "Submit ID", "ss_set:site_fn_submit", "primary"), bbtn("🔑", "Test ID", "ss_set:site_fn_probe", "primary")],
-            [bbtn("⏱", "Delay After G-Miner Sale", "ss_set:site_delay_h", "primary")],
-            [gback("ss_home")]]
-    await _edit_or_send(call, text, gkb(*rows))
-
-@dp.callback_query(_ADMIN, F.data.startswith("ss_set:"))
-async def cb_ss_set(call: CallbackQuery, state: FSMContext):
-    key = call.data.split(":", 1)[1]
-    if key not in SS_SETTING_LABEL:
-        await call.answer()
-        return
-    await call.answer()
-    await state.set_state(SiteSyncState.value)
-    await state.update_data(key=key)
-    cur = await ss_get(key)
-    if key.startswith("site_fn"):
-        hint = "Send the 64-character ID (or paste the whole <code>/_serverFn/…</code> address)."
-    elif key == "site_delay_h":
-        hint = "Send the delay, e.g. <code>6</code> (hours), <code>90m</code> or <code>1.5h</code> (15 min – 7 days)."
-    else:
-        hint = "Send the new value."
-    await call.message.answer(
-        f"✏️ <b>{SS_SETTING_LABEL[key]}</b>\nCurrent: <code>{_esc(cur)}</code>\n\n{hint}",
-        parse_mode=ParseMode.HTML, reply_markup=gkb([bbtn("❌", "Cancel", "ss_home", "danger")]))
-
-@dp.message(_ADMIN, StateFilter(SiteSyncState.value), F.text, ~F.text.startswith("/"), ~F.text.in_(MENU_BUTTONS))
-async def ss_value_input(message: Message, state: FSMContext):
-    key = (await state.get_data()).get("key")
-    raw = message.text.strip()
-    if key in ("site_fn_submit", "site_fn_probe"):
-        m = SS_FN_RE.search(raw.lower())
-        value = m.group(0) if m else None
-        err = "❌ I couldn't find a 64-character ID in that."
-    elif key == "site_recovery":
-        value = raw.lower() if SS_EMAIL_RE.match(raw) else None
-        err = "❌ Send a valid email address."
-    elif key == "site_category":
-        value = raw if re.fullmatch(r"[A-Za-z0-9 _\-]{1,30}", raw) else None
-        err = "❌ 1-30 letters/numbers only."
-    elif key == "site_delay_h":
-        _hrs = am_parse_hours(raw, lo=0.25, hi=168.0)
-        value = f"{_hrs:g}" if _hrs is not None else None
-        err = "❌ Send a delay between 15 minutes and 7 days, e.g. <code>6</code>, <code>90m</code>, <code>1.5h</code>."
-    else:
-        await state.clear()
-        return
-    if not value:
-        await message.answer(err, reply_markup=gkb([bbtn("❌", "Cancel", "ss_home", "danger")]))
-        return
-    await ss_set(key, value)
-    await state.clear()
-    await message.answer(f"✅ <b>{SS_SETTING_LABEL[key]} updated</b>", parse_mode=ParseMode.HTML)
-    text, kb = await ss_panel()
-    await message.answer(text, parse_mode=ParseMode.HTML, reply_markup=kb)
 
 
 # ============================================
@@ -19224,7 +18703,7 @@ async def ss_value_input(message: Message, state: FSMContext):
 #   Admin menu -> "Automation"
 #   * Every Gmail that arrives for review is sold to G-Miner through a logged-in Telegram account
 #       accepted  -> Sell Gmail: moved to the Holder | Task Gmail: stays in Pending Review until the admin / a worker sends it
-#                    to the Holder (+ Website Sync trigger "After G-Miner sale" starts its delay)
+#                    to the Holder
 #       rejected  -> rejected + user notified
 #       unclear   -> left in Pending Reviews and sent to you as a normal review card (nothing is lost)
 #   * Auto-withdraw every 3h / 6h / 12h / 24h / custom (balance - 0.01$), report with time + status
@@ -20065,12 +19544,6 @@ async def am_process_sale(row: dict) -> int:
             async with db_pool.acquire() as conn:
                 await move_hold_to_holder(conn, hid)
         await am_mark(sid, 'success', None)
-        await site_sync_enqueue(hid, "approval")        # Website Sync mode "On approval"
-        try:
-            delay_h = float(await am_get("site_delay_h", "6"))
-        except ValueError:
-            delay_h = 6.0
-        await site_sync_enqueue(hid, "delayed", delay_seconds=int(max(delay_h, 0) * 3600))   # mode "After G-Miner sale"
         await gt_enqueue(hid, h.get('email'))           # Gtask: queued, sent together with the others at the next 6h/6h cycle
         return 0
     if st == "rejected":
@@ -21166,7 +20639,6 @@ async def am_process_farmer_send(row: dict) -> int:
         async with db_pool.acquire() as conn:
             await move_hold_to_holder(conn, hid)
         await am_mark(sid, 'success', None)
-        await site_sync_enqueue(hid, "approval")
         return 0
     if st == "rejected":
         user_reason = am_user_reason(res["reason"])
@@ -21259,7 +20731,6 @@ async def am_panel() -> Tuple[str, InlineKeyboardMarkup]:
     account = await am_get("am_account", "")
     wd_on = await am_wd_is_on()
     hours = await am_wd_hours()
-    mode = await ss_get("site_sync_mode")
     async with db_pool.acquire() as conn:
         counts = {r['status']: r['n'] for r in await conn.fetch(
             "SELECT status, COUNT(*) AS n FROM auto_sales WHERE status IN ('queued','selling') "
@@ -21303,8 +20774,6 @@ async def am_panel() -> Tuple[str, InlineKeyboardMarkup]:
             wd_line = f"🟢 every <b>{am_fmt_hours(hours)}</b> • next in <b>{am_fmt_eta(nxt - time.time())}</b>"
     else:
         wd_line = "🔴 <b>OFF</b>"
-    delay_h = await am_get("site_delay_h", "6")
-    sync_line = f"⏱ {delay_h}h after each sale" if mode == "delayed" else _esc(SS_MODE_LABEL.get(mode, mode))
 
     text = (
         "🤖 <b>Automation Center</b>\n━━━━━━━━━━━━━━━━━━\n"
@@ -21317,7 +20786,6 @@ async def am_panel() -> Tuple[str, InlineKeyboardMarkup]:
         "📊 <b>G-Miner Reviews</b>\n"
         f"<pre>{am_stats_table(stats)}</pre>\n"
         f"💸 <b>Auto-Withdraw:</b> {wd_line}\n"
-        f"🌐 <b>Website Sync:</b> {sync_line}\n"
         f"📋 <b>Gtask:</b> {'🟢 ON' if gt_on else '🔴 OFF'} • <code>{gt_waiting}</code> waiting\n"
         "━━━━━━━━━━━━━━━━━━\n"
         "<i>Accepted → Holder • Rejected → user notified • Unclear → manual review card</i>"
@@ -21789,7 +21257,6 @@ async def cb_am_set(call: CallbackQuery, state: FSMContext):
         [bbtn("🤖", "G-Miner Bot Username", "am_miner", "primary")],
         [bbtn("🌾", "Gmail Farmer Bot Username", "am_farmer_set", "primary")],
         [bbtn("📦", f"Accepts: {'Sell + Task' if kinds == 'both' else 'Sell only'}", "am_kinds", "primary")],
-        [bbtn("🌐", "Website Sync", "ss_home", "primary")],
         [gback("am_home")],
     ]
     await _edit_or_send(call, text, gkb(*rows))
@@ -24090,32 +23557,63 @@ def _get_not_found_content(kind: str):
         return RECOVERY_HELP_TEXT, RECOVERY_HELP_MEDIA
     return TWOFA_NOT_VERIFIED_TEXT, TWOFA_NOT_VERIFIED_MEDIA
 
-async def send_not_found_help(chat_id: int, text: str, media: list):
-    """Sends the configured help content: a single photo/video, an album of several
-    photos/videos (sharing one caption), or plain text — whichever was configured."""
+def _nf_plain_len(text: str) -> int:
+    """Length Telegram counts for an HTML caption (tags removed, entities decoded)."""
+    import html as _h
+    return len(_h.unescape(re.sub(r"<[^>]+>", "", text or "")))
+
+
+async def _nf_send_text(chat_id: int, text: str) -> bool:
+    """Sends help text as HTML; if Telegram refuses the HTML (e.g. a stray < or &), sends it again as plain text."""
     try:
-        if media:
-            items = media[:10]  # Telegram media group hard limit
+        await bot.send_message(chat_id, text, parse_mode=ParseMode.HTML)
+        return True
+    except Exception as e:
+        print(f"send_not_found_help text (HTML) error: {e}")
+    try:
+        import html as _h
+        await bot.send_message(chat_id, _h.unescape(re.sub(r"<[^>]+>", "", text)), parse_mode=None)
+        return True
+    except Exception as e:
+        print(f"send_not_found_help text (plain) error: {e}")
+        return False
+
+
+async def send_not_found_help(chat_id: int, text: str, media: list) -> bool:
+    """Sends the configured help content: a single photo/video, an album of several
+    photos/videos (sharing one caption), or plain text — whichever was configured.
+    Never fails silently: a caption over Telegram's 1024-character limit is sent as its own message,
+    photos/videos that can't be sent (e.g. saved through another bot) fall back to the text alone,
+    and broken HTML falls back to plain text. Returns True when something reached the user."""
+    text = (text or "").strip() or None
+    items = [m for m in (media or []) if isinstance(m, dict) and m.get("file_id")][:10]   # Telegram album limit
+    if items:
+        caption = text if (text and _nf_plain_len(text) <= 1024) else None
+        try:
             if len(items) == 1:
                 item = items[0]
-                if item["type"] == "video":
-                    await bot.send_video(chat_id, video=item["file_id"], caption=text, parse_mode=ParseMode.HTML)
+                if item.get("type") == "video":
+                    await bot.send_video(chat_id, video=item["file_id"], caption=caption, parse_mode=ParseMode.HTML)
                 else:
-                    await bot.send_photo(chat_id, photo=item["file_id"], caption=text, parse_mode=ParseMode.HTML)
+                    await bot.send_photo(chat_id, photo=item["file_id"], caption=caption, parse_mode=ParseMode.HTML)
             else:
                 group = []
                 for i, item in enumerate(items):
-                    caption = text if i == 0 else None
-                    parse_mode = ParseMode.HTML if i == 0 else None
-                    if item["type"] == "video":
-                        group.append(InputMediaVideo(media=item["file_id"], caption=caption, parse_mode=parse_mode))
+                    cap = caption if i == 0 else None
+                    pm = ParseMode.HTML if cap else None
+                    if item.get("type") == "video":
+                        group.append(InputMediaVideo(media=item["file_id"], caption=cap, parse_mode=pm))
                     else:
-                        group.append(InputMediaPhoto(media=item["file_id"], caption=caption, parse_mode=parse_mode))
+                        group.append(InputMediaPhoto(media=item["file_id"], caption=cap, parse_mode=pm))
                 await bot.send_media_group(chat_id, media=group)
-        elif text:
-            await bot.send_message(chat_id, text, parse_mode=ParseMode.HTML)
-    except Exception as e:
-        print(f"send_not_found_help error: {e}")
+            if text and caption is None:            # caption too long for a photo/video -> send it right after
+                await _nf_send_text(chat_id, text)
+            return True
+        except Exception as e:
+            print(f"send_not_found_help media error: {e}")
+    if text:
+        return await _nf_send_text(chat_id, text)
+    return False
 
 @dp.message(Command("no"), StateFilter("*"))
 async def admin_no_command_router(message: Message, command: CommandObject, state: FSMContext):
@@ -24424,9 +23922,11 @@ async def cb_file_confirm(call: CallbackQuery):
     fk = entry.get("kinds") or ["sell"]
     fpref = "sell" if fk == ["sell"] else "task" if fk == ["task"] else "gmail"
     flabel = {("sell",): "Sell", ("task",): "Task"}.get(tuple(fk), "Sell/Task")
+    fstamp = datetime.utcnow().strftime('%Y%m%d_%H%M%S')
+    fxlsx = build_simple_xlsx(entry["rows"])
     try:
         await call.message.answer_document(
-            BufferedInputFile(build_simple_xlsx(entry["rows"]), filename=f"{fpref}_gmail_app_{n}_{datetime.utcnow().strftime('%Y%m%d_%H%M%S')}.xlsx"),
+            BufferedInputFile(fxlsx, filename=f"{fpref}_gmail_app_{n}_{fstamp}.xlsx"),
             caption=f"{E_OK} <b>{n} {flabel} Gmail(s)</b> - Gmail + App Password (checked)", parse_mode=ParseMode.HTML)
     except Exception as e:
         print(f"/file send error: {e}")
@@ -24439,6 +23939,10 @@ async def cb_file_confirm(call: CallbackQuery):
                                entry.get("ids") or [], datetime.utcnow())
     except Exception as e:
         print(f"/file mark error: {e}")
+    hid = await log_export("file", f"{flabel} (App Password checked)", [str(r[0]) for r in entry["rows"]], entry.get("ids") or [],
+                           f"{fpref}_gmail_app_{n}_{fstamp}.txt", "\n".join(":".join(str(c) for c in r) for r in entry["rows"]),
+                           f"{fpref}_gmail_app_{n}_{fstamp}.xlsx", fxlsx)
+    await exh_notice(call.message, hid)
     try:
         await call.message.edit_reply_markup(reply_markup=None)
     except Exception:
@@ -24554,6 +24058,7 @@ async def run_text_export(message: Message, kinds: list):
             await message.answer(f"{E_NO} <b>The list could not be sent</b> - nothing was marked as given, run /text again.", parse_mode=ParseMode.HTML)
             return
         await _mark_text_exported([it[0] for it in items])
+        await _text_log_history(message, kinds, items, stamp)
         return
 
     sent_ids = []
@@ -24568,11 +24073,22 @@ async def run_text_export(message: Message, kinds: list):
         sent_ids.extend(ids)
         await asyncio.sleep(0.4)
     await _mark_text_exported(sent_ids)
+    _sent = set(sent_ids)
+    await _text_log_history(message, kinds, [it for it in items if it[0] in _sent], datetime.utcnow().strftime("%Y%m%d_%H%M%S"))
     if failed:
         await message.answer(
             f"{E_WARN} <b>Sending stopped early.</b> {len(sent_ids)} of {len(items)} Gmail(s) were given - run /text again for the rest.",
             parse_mode=ParseMode.HTML
         )
+
+async def _text_log_history(message: Message, kinds: list, items: list, stamp: str):
+    """Saves what /text gave (items: (hold_id, line, status, kind)) to the export history."""
+    if not items:
+        return
+    label = " + ".join({"sell": "Sell", "task": "Task"}.get(k, k) for k in kinds) + " (Holder + Pending)"
+    hid = await log_export("text", label, [it[1].split(":", 1)[0] for it in items], [it[0] for it in items],
+                           f"gmail_list_{len(items)}_{stamp}.txt", "\n".join(it[1] for it in items))
+    await exh_notice(message, hid)
 
 @dp.message(Command("text"), StateFilter("*"))
 async def admin_text_command(message: Message, command: CommandObject, state: FSMContext):
@@ -24670,12 +24186,15 @@ async def run_task_export(message: Message, want_text: bool, want_xlsx: bool):
                 await message.answer("<pre>" + "\n".join(ch) + "</pre>", parse_mode=ParseMode.HTML)
                 await asyncio.sleep(0.4)
 
+    xlsx_bytes = build_simple_xlsx([it[1] for it in items], headers=None, sheet_name="Task Gmails")
     if want_xlsx:
-        await message.answer_document(BufferedInputFile(
-            build_simple_xlsx([it[1] for it in items], headers=None, sheet_name="Task Gmails"),
-            filename=f"task_gmails_{len(items)}_{stamp}.xlsx"))
+        await message.answer_document(BufferedInputFile(xlsx_bytes, filename=f"task_gmails_{len(items)}_{stamp}.xlsx"))
 
     await _mark_export_done([it[0] for it in items])
+    hid = await log_export("export", "Task Gmails", [it[1][0] for it in items], [it[0] for it in items],
+                           f"task_gmails_{len(items)}_{stamp}.txt", "\n".join(lines),
+                           f"task_gmails_{len(items)}_{stamp}.xlsx", xlsx_bytes)
+    await exh_notice(message, hid)
 
 @dp.message(Command("export"), StateFilter("*"))
 async def admin_export_command(message: Message, command: CommandObject, state: FSMContext):
@@ -24786,7 +24305,8 @@ async def gp_picker(cmd: str, mode: str):
         icon = '5310278924616356636' if t == 'rec' else None
         _kb_btn(kb, f"{label} ({counts[t]})", icon=icon, callback_data=f"gp:{cmd}:{t}:{mode}")
     kb.button(text="✏️ Edit format", callback_data=f"gpem:{cmd}:{mode}")
-    kb.adjust(1, 1, 1, 1)
+    kb.button(text=f"Export history (/{cmd})", callback_data=f"exh:l:{cmd}:0")
+    kb.adjust(1, 1, 1, 1, 1)
     return text, kb.as_markup()
 
 async def gp_run(target: Message, cmd: str, ttype: str, mode: str):
@@ -24853,15 +24373,18 @@ async def gp_run(target: Message, cmd: str, ttype: str, mode: str):
             for ch in chunks:
                 await target.answer("<pre>" + sep.join(ch) + "</pre>", parse_mode=ParseMode.HTML)
                 await asyncio.sleep(0.4)
+    cols = [(_GP_ALIAS.get(m.lower(), m.lower())) for m in _GP_PH_RE.findall(fmt)] or ["gmail", "password"]
+    xlsx_bytes = build_simple_xlsx([tuple(it[1].get(c, "") for c in cols) for it in items], headers=None, sheet_name=label[:30])
     if mode in ("x", "b"):
-        cols = [(_GP_ALIAS.get(m.lower(), m.lower())) for m in _GP_PH_RE.findall(fmt)] or ["gmail", "password"]
-        await target.answer_document(BufferedInputFile(
-            build_simple_xlsx([tuple(it[1].get(c, "") for c in cols) for it in items], headers=None, sheet_name=label[:30]),
-            filename=f"{cmd}_{ttype}_{len(items)}_{stamp}.xlsx"))
+        await target.answer_document(BufferedInputFile(xlsx_bytes, filename=f"{cmd}_{ttype}_{len(items)}_{stamp}.xlsx"))
     if cmd == 'give':
         await _mark_give_done([it[0] for it in items] + dup_ids)
     else:
         await _mark_paid_export_done([it[0] for it in items] + dup_ids)
+    hid = await log_export(cmd, label, [it[1]["gmail"] for it in items], [it[0] for it in items],
+                           f"{cmd}_{ttype}_{len(items)}_{stamp}.txt", sep.join(blocks),
+                           f"{cmd}_{ttype}_{len(items)}_{stamp}.xlsx", xlsx_bytes)
+    await exh_notice(target, hid)
 
 _GP_LOCKS = {}
 async def gp_run_locked(target: Message, cmd: str, ttype: str, mode: str):
@@ -25145,6 +24668,9 @@ async def run_all_export(message: Message):
         for ch in chunks:
             await message.answer("<pre>" + "\n\n".join(ch) + "</pre>", parse_mode=ParseMode.HTML)
             await asyncio.sleep(0.4)
+    hid = await log_export("all", "Valid Gmails (any status, checked)", [b[1].split("\n", 1)[0] for b in blocks], [b[0] for b in blocks],
+                           f"all_gmails_{len(blocks)}_{stamp}.txt", "\n\n".join(texts))
+    await exh_notice(message, hid)
 
 @dp.message(Command("all"), StateFilter("*"))
 async def admin_all_command(message: Message, command: CommandObject, state: FSMContext):
@@ -25165,6 +24691,234 @@ async def admin_all_command(message: Message, command: CommandObject, state: FSM
             print(f"/all error: {e}")
             traceback.print_exc()
             await message.answer(f"{E_NO} <b>/all failed:</b> <code>{_esc(e)}</code>", parse_mode=ParseMode.HTML)
+
+# ====================================================================================================
+# /exports  ->  EXPORT HISTORY. Every Gmail export (/give, /paid, /export, /text, /file, /all, /sent pending and
+#               the Send All button) is saved with its exact text (+ the .xlsx when it has one): when, which type,
+#               how many and which Gmails. Open any export to download the same file again - downloading again
+#               never marks, moves or changes anything.
+#               /exports = list (filter by command) | /exports 12 = open #12 | /exports name@gmail.com = search
+# ====================================================================================================
+EXH_CMDS = {             # cmd -> name shown to the admin
+    "give": "/give", "paid": "/paid", "file": "/file", "text": "/text",
+    "export": "/export", "all": "/all", "sent": "/sent pending", "sendall": "Send All",
+}
+EXH_FILTERS = ["*", "give", "paid", "file", "text", "export", "all", "sent", "sendall"]
+EXH_PAGE = 8
+EXH_SEARCH_LIMIT = 20
+
+async def log_export(cmd: str, label: str, emails: list, hold_ids: list, txt_name: str, txt_body: str,
+                     xlsx_name: str = None, xlsx_body: bytes = None):
+    """Saves one export to the history and returns its number (None if saving failed - the export itself is never affected)."""
+    try:
+        clean = [normalize_gmail(e) or str(e).strip().lower() for e in emails if str(e or "").strip()]
+        ids = [int(i) for i in (hold_ids or []) if i is not None]
+        async with db_pool.acquire() as conn:
+            return await conn.fetchval(
+                "INSERT INTO export_history (cmd, label, count, emails, hold_ids, txt_name, txt_body, xlsx_name, xlsx_body, admin_id, created_at) "
+                "VALUES ($1, $2, $3, $4::text[], $5::int[], $6, $7, $8, $9, $10, $11) RETURNING id",
+                cmd, label, len(clean), clean, ids, txt_name, txt_body, xlsx_name, xlsx_body, ADMIN_ID, datetime.utcnow())
+    except Exception as e:
+        print(f"[export-history] save error ({cmd}): {e}")
+        return None
+
+async def exh_notice(target: Message, hid):
+    if not hid:
+        return
+    try:
+        await target.answer(f"{E_DOC} Saved to <b>export history</b> as <code>#{hid}</code> — open it again with <code>/exports {hid}</code>",
+                            parse_mode=ParseMode.HTML)
+    except Exception as e:
+        print(f"[export-history] notice error: {e}")
+
+def _exh_btn_text(r) -> str:
+    return f"#{r['id']} · {EXH_CMDS.get(r['cmd'], r['cmd'])} · {r['label'] or '-'} · {r['count']}"[:60]
+
+def _exh_row_text(r) -> str:
+    return (f"<b>#{r['id']}</b> · {_esc(EXH_CMDS.get(r['cmd'], r['cmd']))} · {_esc(r['label'] or '-')} · "
+            f"<b>{r['count']}</b> Gmail(s)\n      {E_CAL} {fmt_dt(r['created_at'])}")
+
+async def exh_list_view(flt: str = "*", page: int = 0):
+    flt = flt if flt in EXH_FILTERS else "*"
+    where, args = ("", []) if flt == "*" else ("WHERE cmd = $1", [flt])
+    async with db_pool.acquire() as conn:
+        stats = await conn.fetchrow(f"SELECT COUNT(*) AS n, COALESCE(SUM(count), 0) AS g FROM export_history {where}", *args)
+        total = stats['n'] or 0
+        pages = max(1, (total + EXH_PAGE - 1) // EXH_PAGE)
+        page = max(0, min(page, pages - 1))
+        rows = await conn.fetch(
+            f"SELECT id, cmd, label, count, created_at FROM export_history {where} ORDER BY id DESC LIMIT {EXH_PAGE} OFFSET {page * EXH_PAGE}", *args)
+    shown = "All exports" if flt == "*" else EXH_CMDS[flt]
+    lines = [f"{E_DOC} <b>Export history</b>", "━━━━━━━━━━━━━━━━━━",
+             f"{E_BOX} <b>{_esc(shown)}:</b> <code>{total}</code> export(s) · <code>{stats['g']}</code> Gmail(s)", ""]
+    if rows:
+        lines += [_exh_row_text(r) for r in rows]
+        lines += ["", f"<i>Page {page + 1}/{pages} · tap an export to see it and download its file again.</i>"]
+    else:
+        lines.append(f"{E_EMPTY} No exports saved yet." if flt == "*" else f"{E_EMPTY} No {_esc(shown)} exports saved yet.")
+    kb = InlineKeyboardBuilder()
+    for r in rows:
+        kb.button(text=_exh_btn_text(r), callback_data=f"exh:v:{r['id']}:{flt}:{page}")
+    for f in EXH_FILTERS:
+        name = "All" if f == "*" else EXH_CMDS[f]
+        kb.button(text=(f"• {name}" if f == flt else name), callback_data=f"exh:l:{f}:0")
+    nav = 0
+    if page > 0:
+        kb.button(text="◀️ Prev", callback_data=f"exh:l:{flt}:{page - 1}")
+        nav += 1
+    if page < pages - 1:
+        kb.button(text="Next ▶️", callback_data=f"exh:l:{flt}:{page + 1}")
+        nav += 1
+    kb.adjust(*([1] * len(rows)), 3, 3, 3, *([nav] if nav else []))
+    return "\n".join(lines), kb.as_markup()
+
+async def exh_detail_view(hid: int, flt: str = "*", page: int = 0):
+    async with db_pool.acquire() as conn:
+        r = await conn.fetchrow(
+            "SELECT id, cmd, label, count, emails, created_at, txt_name, xlsx_name, "
+            "txt_body IS NOT NULL AS has_t, xlsx_body IS NOT NULL AS has_x FROM export_history WHERE id = $1", hid)
+    if not r:
+        return None, None
+    files = " + ".join(x for x, ok in ((".txt", r['has_t']), (".xlsx", r['has_x'])) if ok) or "-"
+    emails = list(r['emails'] or [])
+    lines = [f"{E_DOC} <b>Export #{r['id']}</b>", "━━━━━━━━━━━━━━━━━━",
+             f"• <b>Command:</b> {_esc(EXH_CMDS.get(r['cmd'], r['cmd']))}",
+             f"• <b>Type:</b> {_esc(r['label'] or '-')}",
+             f"• {E_BOX} <b>Gmails:</b> <code>{r['count']}</code>",
+             f"• {E_CAL} <b>Date:</b> {fmt_dt(r['created_at'])} (IST)",
+             f"• <b>Files:</b> {files}"]
+    if emails:
+        lines += ["", "<b>Gmails in this export:</b>"] + [f"<code>{_esc(e)}</code>" for e in emails[:8]]
+        if len(emails) > 8:
+            lines.append(f"…and {len(emails) - 8} more (tap <b>Gmail list</b>)")
+    lines += ["", "<i>Downloading again does not mark, move or change anything.</i>"]
+    kb = InlineKeyboardBuilder()
+    sizes = []
+    if r['has_t']:
+        kb.button(text="Download .txt", callback_data=f"exh:t:{r['id']}", style="success")
+    if r['has_x']:
+        kb.button(text="Download .xlsx", callback_data=f"exh:x:{r['id']}", style="success")
+    if r['has_t'] or r['has_x']:
+        sizes.append(int(r['has_t']) + int(r['has_x']))
+    if emails:
+        kb.button(text="Gmail list", callback_data=f"exh:g:{r['id']}", style="primary")
+        sizes.append(1)
+    _kb_btn(kb, "Back", icon=ICON_BACK, callback_data=f"exh:l:{flt}:{page}")
+    sizes.append(1)
+    kb.adjust(*sizes)
+    return "\n".join(lines), kb.as_markup()
+
+async def exh_search_view(gmail: str):
+    key = normalize_gmail(gmail) or gmail.strip().lower()
+    async with db_pool.acquire() as conn:
+        rows = await conn.fetch(
+            f"SELECT id, cmd, label, count, created_at FROM export_history WHERE $1 = ANY(emails) ORDER BY id DESC LIMIT {EXH_SEARCH_LIMIT}", key)
+    lines = [f"{E_DOC} <b>Export history search</b>", "━━━━━━━━━━━━━━━━━━", f"{E_MAIL} <code>{_esc(key)}</code>", ""]
+    if rows:
+        lines.append(f"Found in <b>{len(rows)}</b> export(s){' (newest ' + str(EXH_SEARCH_LIMIT) + ')' if len(rows) == EXH_SEARCH_LIMIT else ''}:")
+        lines += [""] + [_exh_row_text(r) for r in rows]
+    else:
+        lines.append(f"{E_EMPTY} This Gmail is not in any saved export.")
+    kb = InlineKeyboardBuilder()
+    for r in rows:
+        kb.button(text=_exh_btn_text(r), callback_data=f"exh:v:{r['id']}:*:0")
+    kb.button(text="All exports", callback_data="exh:l:*:0")
+    kb.adjust(1)
+    return "\n".join(lines), kb.as_markup()
+
+@dp.message(Command("exports"), StateFilter("*"))
+async def admin_exports_command(message: Message, command: CommandObject, state: FSMContext):
+    """/exports -> export history list | /exports 12 -> open export #12 | /exports give -> only /give | /exports name@gmail.com -> search."""
+    if message.from_user.id != ADMIN_ID:
+        return
+    await state.clear()
+    arg = (command.args or "").strip()
+    low = arg.lower().lstrip("/")
+    try:
+        if not arg:
+            text, kb = await exh_list_view("*", 0)
+        elif arg.lstrip("#").isdigit():
+            text, kb = await exh_detail_view(int(arg.lstrip("#")))
+            if text is None:
+                await message.answer(f"{E_NO} <b>Export #{_esc(arg.lstrip('#'))} was not found.</b> Send /exports to see the list.", parse_mode=ParseMode.HTML)
+                return
+        elif "@" in arg:
+            text, kb = await exh_search_view(arg)
+        elif low in EXH_CMDS:
+            text, kb = await exh_list_view(low, 0)
+        else:
+            await message.answer(
+                f"{E_WARN} <b>Usage:</b>\n"
+                f"<code>/exports</code> — every saved export, newest first\n"
+                f"<code>/exports 12</code> — open export #12 and download it again\n"
+                f"<code>/exports give</code> — only one command (give, paid, file, text, export, all, sent, sendall)\n"
+                f"<code>/exports name@gmail.com</code> — which exports had this Gmail",
+                parse_mode=ParseMode.HTML)
+            return
+    except Exception as e:
+        print(f"/exports error: {e}")
+        traceback.print_exc()
+        await message.answer(f"{E_NO} <b>/exports failed:</b> <code>{_esc(e)}</code>", parse_mode=ParseMode.HTML)
+        return
+    await message.answer(text, parse_mode=ParseMode.HTML, reply_markup=kb)
+
+@dp.callback_query(F.data.startswith("exh:"))
+async def cb_export_history(call: CallbackQuery):
+    if call.from_user.id != ADMIN_ID:
+        await call.answer()
+        return
+    parts = call.data.split(":")
+    action = parts[1] if len(parts) > 1 else ""
+    try:
+        if action == "l":
+            flt = parts[2] if len(parts) > 2 else "*"
+            page = int(parts[3]) if len(parts) > 3 and parts[3].isdigit() else 0
+            text, kb = await exh_list_view(flt, page)
+        elif action == "v":
+            flt = parts[3] if len(parts) > 3 else "*"
+            page = int(parts[4]) if len(parts) > 4 and parts[4].isdigit() else 0
+            text, kb = await exh_detail_view(int(parts[2]), flt, page)
+            if text is None:
+                await call.answer("This export was not found.", show_alert=True)
+                return
+        elif action in ("t", "x", "g"):
+            hid = int(parts[2])
+            async with db_pool.acquire() as conn:
+                r = await conn.fetchrow("SELECT id, cmd, label, count, emails, created_at, txt_name, txt_body, xlsx_name, xlsx_body FROM export_history WHERE id = $1", hid)
+            if not r:
+                await call.answer("This export was not found.", show_alert=True)
+                return
+            if action == "t" and r['txt_body'] is not None:
+                data, name = r['txt_body'].encode("utf-8"), r['txt_name'] or f"export_{hid}.txt"
+            elif action == "x" and r['xlsx_body'] is not None:
+                data, name = bytes(r['xlsx_body']), r['xlsx_name'] or f"export_{hid}.xlsx"
+            elif action == "g" and r['emails']:
+                data, name = "\n".join(r['emails']).encode("utf-8"), f"export_{hid}_gmail_list_{r['count']}.txt"
+            else:
+                await call.answer("This file is not saved for this export.", show_alert=True)
+                return
+            await call.answer("Sending the file…")
+            what = "Gmail addresses only" if action == "g" else "same file as the original export"
+            await call.message.answer_document(
+                BufferedInputFile(data, filename=name),
+                caption=(f"{E_DOC} <b>Export #{hid}</b> · {_esc(EXH_CMDS.get(r['cmd'], r['cmd']))} · {_esc(r['label'] or '-')} · "
+                         f"<b>{r['count']}</b> Gmail(s)\n{E_CAL} {fmt_dt(r['created_at'])} (IST)\n<i>{what} - nothing was marked again.</i>"),
+                parse_mode=ParseMode.HTML)
+            return
+        else:
+            await call.answer()
+            return
+    except Exception as e:
+        print(f"[export-history] callback error: {e}")
+        traceback.print_exc()
+        await call.answer("Something went wrong. Try /exports again.", show_alert=True)
+        return
+    await call.answer()
+    try:
+        await call.message.edit_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
+    except TelegramBadRequest as e:
+        if "message is not modified" not in str(e):
+            await call.message.answer(text, parse_mode=ParseMode.HTML, reply_markup=kb)
 
 @dp.message(Command("clear"), StateFilter("*"))
 async def admin_clear_command_router(message: Message, command: CommandObject, state: FSMContext):
@@ -25528,7 +25282,7 @@ async def process_not_found_setup(message: Message, state: FSMContext):
 
         update_kwargs = {"nf_media": media}
         if message.caption:
-            update_kwargs["nf_caption"] = message.caption.strip()
+            update_kwargs["nf_caption"] = (message.html_text or message.caption).strip()
         await state.update_data(**update_kwargs)
 
         await message.answer(
@@ -25546,7 +25300,7 @@ async def process_not_found_setup(message: Message, state: FSMContext):
     elif raw.lower() == "done":
         new_text, new_media = data.get("nf_caption"), media
     else:
-        new_text, new_media = raw, media
+        new_text, new_media = (message.html_text or raw).strip(), media
 
     if kind == "app":
         APP_PASS_NOT_FOUND_TEXT = new_text
@@ -25624,9 +25378,12 @@ async def process_recovery_email_change(message: Message, state: FSMContext):
         reply_markup=get_admin_menu_keyboard()
     )
 
-@dp.callback_query(F.data == "apppass_not_found")
+@dp.callback_query(F.data == "apppass_not_found", StateFilter("*"))
 async def cb_apppass_not_found(call: CallbackQuery):
-    await call.answer()
+    try:
+        await call.answer()
+    except Exception:
+        pass
     if not APP_PASS_NOT_FOUND_TEXT and not APP_PASS_NOT_FOUND_MEDIA:
         default_text = (
             f"{E_WARN} <b>Can't find your App Password?</b>\n"
@@ -25642,23 +25399,34 @@ async def cb_apppass_not_found(call: CallbackQuery):
 
     await send_not_found_help(call.from_user.id, APP_PASS_NOT_FOUND_TEXT, APP_PASS_NOT_FOUND_MEDIA)
 
-@dp.callback_query(F.data == "twofa_couldnt_verify")
-async def cb_twofa_couldnt_verify(call: CallbackQuery):
-    await call.answer()
-    if not TWOFA_NOT_VERIFIED_TEXT and not TWOFA_NOT_VERIFIED_MEDIA:
-        default_text = (
-            f"{E_WARN} <b>Couldn't Verify Your 2FA?</b>\n"
-            '━━━━━━━━━━━━━━━━━━\n\n'
-            f"1️⃣ Double-check the secret key / QR you sent matches your Authenticator app\n"
-            f"2️⃣ Enter the OTP in Google <b>before</b> it expires\n"
-            f"3️⃣ Press <b>Refresh Code</b> for a fresh OTP and try again\n"
-            f"4️⃣ Make sure <b>2-Step Verification</b> is enabled on that Gmail account\n\n"
-            f"ℹ️ Still stuck? Reach out to support for help."
-        )
-        await send_not_found_help(call.from_user.id, default_text, [])
-        return
+TWOFA_COULDNT_VERIFY_DEFAULT = (
+    f"{E_WARN} <b>Couldn't Verify Your 2FA?</b>\n"
+    '━━━━━━━━━━━━━━━━━━\n\n'
+    f"1️⃣ Double-check the secret key / QR you sent matches your Authenticator app\n"
+    f"2️⃣ Enter the OTP in Google <b>before</b> it expires\n"
+    f"3️⃣ Press <b>Refresh Code</b> for a fresh OTP and try again\n"
+    f"4️⃣ Make sure <b>2-Step Verification</b> is enabled on that Gmail account\n\n"
+    f"ℹ️ Still stuck? Reach out to support for help."
+)
 
-    await send_not_found_help(call.from_user.id, TWOFA_NOT_VERIFIED_TEXT, TWOFA_NOT_VERIFIED_MEDIA)
+
+@dp.callback_query(F.data == "twofa_couldnt_verify", StateFilter("*"))
+async def cb_twofa_couldnt_verify(call: CallbackQuery):
+    try:
+        await call.answer()          # may fail if the tap is old - that must not stop the help from being sent
+    except Exception:
+        pass
+    uid = call.from_user.id
+    sent = False
+    if TWOFA_NOT_VERIFIED_TEXT or TWOFA_NOT_VERIFIED_MEDIA:
+        sent = await send_not_found_help(uid, TWOFA_NOT_VERIFIED_TEXT, TWOFA_NOT_VERIFIED_MEDIA)
+    if not sent:
+        sent = await send_not_found_help(uid, TWOFA_COULDNT_VERIFY_DEFAULT, [])
+    if not sent and call.message:
+        try:                         # last resort: reply in the same chat through the bot that got the tap
+            await call.message.answer(TWOFA_COULDNT_VERIFY_DEFAULT, parse_mode=ParseMode.HTML)
+        except Exception as e:
+            print(f"[couldnt_verify] could not send help to {uid}: {e}")
 
 # ============================================
 # USER INLINE SUBMIT & CANCEL SYSTEM
@@ -32933,11 +32701,6 @@ async def wk_cb_router(call: CallbackQuery, state: FSMContext, wk: dict):
             return
         await call.answer("Recorded ✔")
         h = res.get("hold")
-        if verdict == "valid" and h:
-            try:
-                await site_sync_enqueue(res["hold_id"], "approval")
-            except Exception as e:
-                print(f"[worker] site sync enqueue failed: {e}")
         if verdict == "problem" and h:
             wk_notify_user_rejected(h, reason)
             try:
@@ -37314,7 +37077,6 @@ async def main():
     asyncio.create_task(ref_lb_end_watcher())
     asyncio.create_task(reschedule_pending_giveaway_summaries())
     asyncio.create_task(pg_worker())               # Prize Giveaway: auto draw + name/bio watchdog
-    asyncio.create_task(site_sync_worker())
     asyncio.create_task(am_sale_worker())      # Automation Center: G-Miner auto-sell
     asyncio.create_task(am_wd_worker())        # Automation Center: scheduled withdrawals
     asyncio.create_task(am_farmer_send_worker())   # Automation Center: SendFarmer (paused while farmer tasks are generated)
