@@ -2306,7 +2306,7 @@ def hold_creds_text(h: dict) -> str:
 async def get_hold(hold_id: int):
     async with db_pool.acquire() as conn:
         row = await conn.fetchrow('''
-            SELECT h.*, s.claimed_by, (SELECT COALESCE(a.target, 'miner') FROM auto_sales a WHERE a.hold_id = h.id AND a.status = 'success') AS sold_to
+            SELECT h.*, s.claimed_by
             FROM holds h
             LEFT JOIN pending_sells s ON (h.kind = 'sell' AND s.id = h.ref_id)
             WHERE h.id = $1
@@ -2349,8 +2349,6 @@ def render_hold_card(h: dict, header: str = None) -> str:
         extra = f" ({fmt_remaining(h['release_at'])})" if status in ('pending_review', 'in_holder') else ""
         lines.append(f"{E_CAL} <b>Release Date:</b> {fmt_dt(h['release_at'])} IST{extra}")
     lines.append(f"📍 <b>Status:</b> {status_lbl}")
-    if h.get('sold_to') and status in ('pending_review', 'in_holder'):
-        lines.append(f"💼 <b>Already accepted by {({'farmer': 'Gmail Farmer', 'easy': 'Easy Income'}).get(h['sold_to'], 'G-Miner')}</b>")
     if status == 'rejected' and h.get('reject_reason'):
         lines.append(f"💬 <b>Reason:</b> {_esc(h['reject_reason'])}")
     return "\n".join(lines)
@@ -11382,7 +11380,6 @@ async def admin_cmd_list_hidden_commands(message: Message, state: FSMContext):
         f"• <code>/give</code> — Gmails <b>currently in the Holder</b>: pick <b>2FA task | Recovery task | Sell Gmail</b>, output uses your own line format (<code>{{gmail}} {{password}} {{2fa}} {{app}} {{recovery}} {{inbox}} {{link}}</code>, change it with <b>Edit format</b>). Each Gmail only once\n"
         f"• <code>/paid</code> — same for <b>Released &amp; Paid</b> Gmails; never lists a Gmail that <code>/give</code> already gave\n"
         f"• <code>/all</code> — <b>every</b> Gmail (Released / Pending / Holder / Rejected) as <code>gmail / pass / 2fa / app pass</code> blocks; the Gmail + App Password are checked first and only <b>valid</b> ones are given\n"
-        f"• <code>/easy-accept</code> / <code>/easy-reject</code> — Gmails <b>Easy Income</b> accepted / did not accept\n"
         f"• <code>/search name@gmail.com</code> — <b>everything about a Gmail</b> (up to 100 at once, or a .txt / .xlsx file)\n"
         f"• <code>/exports</code> — <b>export history</b>: every export above with date, type and count; open one to download the same .txt / .xlsx again. <code>/exports 12</code> opens #12, <code>/exports name@gmail.com</code> shows which exports had that Gmail\n\n"
         f"<b>🧰 Tools</b>\n"
@@ -18900,7 +18897,6 @@ class AutoState(StatesGroup):
     wd_custom = State()
     miner_user = State()
     farmer_user = State()
-    easy_user = State()         # Easy Income bot username
     assign_file = State()       # G-Miner: the admin sends accounts himself
 
 
@@ -19558,18 +19554,9 @@ async def am_manual_card(hold_id: int, note: Optional[str] = None):
 async def am_try_enqueue(h: dict) -> bool:
     """Called for every new review. True = automation took it (no admin card), False = normal manual review."""
     try:
-        if not AM_TELETHON_OK or h.get('status') != 'pending_review':
+        if not AM_TELETHON_OK or not await am_is_on():
             return False
-        easy = await ei_wants(h) and not (h.get('kind') == 'task' and await am_is_farmer_email(h.get('email'))) and bool(await ss_get("am_session"))
-        if easy:
-            async with db_pool.acquire() as conn:
-                new_id = await conn.fetchval(
-                    "INSERT INTO auto_sales (hold_id, email, kind, status, target, created_at) "
-                    "VALUES ($1, $2, $3, 'queued', 'easy', $4) ON CONFLICT (hold_id) DO NOTHING RETURNING id",
-                    h['id'], h.get('email'), h.get('kind'), datetime.utcnow())
-            _ei_wake()
-            return new_id is not None
-        if not await am_is_on():
+        if h.get('status') != 'pending_review':
             return False
         if h.get('task_type') == 'recovery':
             return False      # recovery-email tasks are NEVER sold to G-Miner / the Gmail Farmer: normal review only
@@ -19631,7 +19618,7 @@ async def am_count_unqueued() -> int:
 async def am_flush_queue():
     """Automation switched OFF: accounts still waiting go back to normal manual review."""
     async with db_pool.acquire() as conn:
-        rows = await conn.fetch("DELETE FROM auto_sales WHERE status='queued' AND COALESCE(target,'miner') <> 'easy' RETURNING hold_id")
+        rows = await conn.fetch("DELETE FROM auto_sales WHERE status='queued' RETURNING hold_id")
     for r in rows:
         await am_manual_card(r['hold_id'], "Automation was switched off - please review manually.")
         await asyncio.sleep(0.2)
@@ -19740,12 +19727,10 @@ async def ama_init():
         await conn.execute("CREATE TABLE IF NOT EXISTS am_assigned (id SERIAL PRIMARY KEY, batch TEXT NOT NULL, chat_id BIGINT, card_id BIGINT, "
                            "email TEXT NOT NULL, password TEXT, twofa TEXT, app TEXT, status TEXT NOT NULL DEFAULT 'draft', reason TEXT, "
                            "attempts INT DEFAULT 0, created_at TIMESTAMP DEFAULT (now() AT TIME ZONE 'UTC'), finished_at TIMESTAMP)")
-        await conn.execute("ALTER TABLE am_assigned ADD COLUMN IF NOT EXISTS target TEXT NOT NULL DEFAULT 'miner'")      # 'miner' | 'easy'
-        await conn.execute("CREATE INDEX IF NOT EXISTS idx_am_assigned_email ON am_assigned(email)")
         await conn.execute("CREATE INDEX IF NOT EXISTS idx_am_assigned_status ON am_assigned(status, id)")
         await conn.execute("DELETE FROM am_assigned WHERE status='draft' AND created_at < (now() AT TIME ZONE 'UTC') - interval '1 day'")
         stuck = await conn.fetch("UPDATE am_assigned SET status='unclear', password=NULL, twofa=NULL, app=NULL, finished_at=(now() AT TIME ZONE 'UTC'), "
-                                 "reason='Bot restarted during the sale - check ' || CASE target WHEN 'easy' THEN 'Easy Income' ELSE 'G-Miner' END WHERE status='selling' RETURNING batch")
+                                 "reason='Bot restarted during the sale - check G-Miner' WHERE status='selling' RETURNING batch")
     for b in {r['batch'] for r in stuck}:
         _am_spawn(ama_progress(b))
 
@@ -19794,10 +19779,10 @@ def ama_parse(rows: list) -> list:
 async def ama_blocked(conn, g: str, own_id: int = 0):
     """Why an assigned Gmail must not be sent, or None. The list works on its own (Pending, Holder, Paid, unknown Gmails are
     all fine); only a Gmail whose user was rejected - so never paid - and one G-Miner already has are held back."""
-    if await conn.fetchval("SELECT 1 FROM auto_sales WHERE status IN ('success', 'selling') AND COALESCE(target,'miner') IN ('miner', 'easy') "
+    if await conn.fetchval("SELECT 1 FROM auto_sales WHERE status IN ('success', 'selling') AND COALESCE(target,'miner')='miner' "
                            "AND hold_id IN (SELECT id FROM holds WHERE email=$1) LIMIT 1", g) or await conn.fetchval(
                            "SELECT 1 FROM am_assigned WHERE email=$1 AND id <> $2 AND status IN ('success', 'queued', 'selling') LIMIT 1", g, own_id):
-        return "Already accepted by G-Miner / Easy Income or in a list"
+        return "Already accepted by G-Miner or in the list"
     st = [r['status'] for r in await conn.fetch("SELECT DISTINCT status FROM holds WHERE email=$1", g)]
     if st and all(x == 'rejected' for x in st):
         return "Rejected - the user was not paid for it"
@@ -19833,7 +19818,6 @@ async def cb_ama_home(call: CallbackQuery, state: FSMContext):
                                parse_mode=ParseMode.HTML)
         return
     await state.set_state(AutoState.assign_file)
-    await state.update_data(ama_target="miner")
     await _edit_or_send(call, (
         "📤 <b>Assign Accounts to G-Miner</b>\n━━━━━━━━━━━━━━━━━━\n\n"
         "Send an <b>Excel (.xlsx)</b>, .txt or .csv file, or paste the list:\n"
@@ -19880,9 +19864,6 @@ async def ama_text(message: Message, state: FSMContext):
     await ama_preview(message, state, ama_text_rows(message.text))
 
 async def ama_preview(message: Message, state: FSMContext, rows: list):
-    if (await state.get_data()).get("ama_target") == "easy":
-        await ei_assign_preview(message, state, rows)
-        return
     items = ama_parse(rows)
     if not items:
         await message.answer(f"{E_NO} <b>No Gmail found.</b> Each row must start with the Gmail address. Send it again.", parse_mode=ParseMode.HTML)
@@ -19924,7 +19905,6 @@ async def cb_ama_go(call: CallbackQuery):
     await call.answer(f"{len(got)} account(s) queued")
     await ama_progress(batch)
     _am_wake()
-    _ei_wake()
 
 @dp.callback_query(_ADMIN, F.data.startswith("ama_no:"))
 async def cb_ama_no(call: CallbackQuery, state: FSMContext):
@@ -19936,15 +19916,12 @@ async def cb_ama_no(call: CallbackQuery, state: FSMContext):
 async def cb_ama_stop(call: CallbackQuery):
     """Stops the rest of a batch; the account being sold right now still finishes."""
     batch = call.data.split(":", 1)[1]
-    got = await ama_stop_batch(batch, "Stopped by admin")
-    await call.answer(f"Stopped - {got} account(s) not sent" if got else "Nothing left to stop.")
+    async with db_pool.acquire() as conn:
+        got = await conn.fetch("UPDATE am_assigned SET status='stopped', reason='Stopped by admin', password=NULL, twofa=NULL, app=NULL, "
+                               "finished_at=(now() AT TIME ZONE 'UTC') WHERE batch=$1 AND status='queued' RETURNING id", batch)
+    await call.answer(f"Stopped - {len(got)} account(s) not sent" if got else "Nothing left to stop.")
     if got:
         await ama_progress(batch)
-
-async def ama_stop_batch(batch: str, reason: str) -> int:
-    async with db_pool.acquire() as conn:
-        return len(await conn.fetch("UPDATE am_assigned SET status='stopped', reason=$2, password=NULL, twofa=NULL, app=NULL, "
-                                    "finished_at=(now() AT TIME ZONE 'UTC') WHERE batch=$1 AND status='queued' RETURNING id", batch, reason))
 
 async def ama_progress(batch: str):
     """Updates the batch card; when the last account is done, sends the result file."""
@@ -19955,16 +19932,12 @@ async def ama_progress(batch: str):
     n = lambda st: sum(1 for r in rows if r['status'] == st)
     left, total = n('queued') + n('selling'), len(rows)
     chat_id, card = rows[0]['chat_id'], rows[0]['card_id']
-    easy = rows[0]['target'] == 'easy'
-    name, home = ("Easy Income", "ei_home") if easy else ("G-Miner", "am_home")
-    lines = [f"📤 <b>{name} - Assigned Accounts</b>", "━━━━━━━━━━━━━━━━━━", f"{render_bulk_progress_bar(total - left, total)} {total - left}/{total}", ""]
+    lines = ["📤 <b>G-Miner - Assigned Accounts</b>", "━━━━━━━━━━━━━━━━━━", f"{render_bulk_progress_bar(total - left, total)} {total - left}/{total}", ""]
     lines += [f"{AMA_ICON[st]} <b>{AMA_LABEL[st]}:</b> <code>{n(st)}</code>" for st in AMA_LABEL if st != "stopped" or n(st)]
     done = sorted((r for r in rows if r['finished_at'] and r['status'] != 'stopped'), key=lambda r: r['finished_at'])[-5:]
     if done and left:
         lines += ["", "<b>Latest:</b>"] + [f"{AMA_ICON[r['status']]} <code>{_esc(r['email'])}</code>" + (f" — <i>{_esc(r['reason'][:80])}</i>" if r['reason'] else "") for r in done]
-    kb = gkb([bbtn("⏹", "Stop", f"ama_stop:{batch}", "danger")]) if left else gkb([gback(home)])
-    if easy and left:
-        lines += ["", "<i>⏸ Other automation waits until this list is finished.</i>"]
+    kb = gkb([bbtn("⏹", "Stop", f"ama_stop:{batch}", "danger")]) if left else gkb([gback("am_home")])
     text = "\n".join(lines)
     try:
         await bot.edit_message_text(text=text, chat_id=chat_id, message_id=card, parse_mode=ParseMode.HTML, reply_markup=kb)
@@ -19979,9 +19952,8 @@ async def ama_progress(batch: str):
             return
         table = [(r['email'], AMA_LABEL.get(r['status'], r['status']), r['reason'] or "") for r in rows]
         try:
-            await bot.send_document(chat_id, BufferedInputFile(build_simple_xlsx(table, ("Gmail", "Result", "Reason"), "Results"), filename=f"{'easy_income' if easy else 'gminer'}_result_{batch}.xlsx"),
-                                    caption=f"🤖 <b>{name} finished</b>\n\n" + "\n".join(f"{AMA_ICON[st]} {AMA_LABEL[st]}: <code>{n(st)}</code>" for st in AMA_LABEL if n(st))
-                                    + ("\n\n<i>Automation continues. No user Gmail was rejected.</i>" if easy else ""),
+            await bot.send_document(chat_id, BufferedInputFile(build_simple_xlsx(table, ("Gmail", "Result", "Reason"), "Results"), filename=f"gminer_result_{batch}.xlsx"),
+                                    caption="🤖 <b>G-Miner finished</b>\n\n" + "\n".join(f"{AMA_ICON[st]} {AMA_LABEL[st]}: <code>{n(st)}</code>" for st in AMA_LABEL if n(st)),
                                     parse_mode=ParseMode.HTML)
             await ss_set(key, "1")
         except Exception as e:
@@ -20047,7 +20019,7 @@ async def ama_after_sale(email: str):
 
 async def ama_waiting() -> bool:
     async with db_pool.acquire() as conn:
-        return bool(await conn.fetchval("SELECT 1 FROM am_assigned WHERE status='queued' AND target='miner' LIMIT 1"))
+        return bool(await conn.fetchval("SELECT 1 FROM am_assigned WHERE status='queued' LIMIT 1"))
 
 
 async def am_sale_worker():
@@ -20060,11 +20032,10 @@ async def am_sale_worker():
             stuck = await conn.fetch(
                 "UPDATE auto_sales SET status='error', reason=CASE WHEN COALESCE(target,'miner')='farmer' "
                 "THEN 'Interrupted by a restart - check the Gmail Farmer chat, then review manually' "
-                "WHEN target='easy' THEN 'Interrupted by a restart - check Easy Income, then review manually' "
                 "ELSE 'Interrupted by a restart - check G-Miner, then review manually' END, "
                 "finished_at=$1 WHERE status='selling' RETURNING hold_id, target", datetime.utcnow())
         for r in stuck:
-            who = {"farmer": "Gmail Farmer", "easy": "Easy Income"}.get(r['target'], "G-Miner")
+            who = "Gmail Farmer" if (r['target'] or 'miner') == 'farmer' else "G-Miner"
             await am_manual_card(r['hold_id'], f"Bot restarted during the sale - check {who} before deciding.")
     except Exception as e:
         print(f"Automation startup error: {e}")
@@ -20074,9 +20045,6 @@ async def am_sale_worker():
             on = AM_TELETHON_OK and await am_is_on()
             if not on and not (AM_TELETHON_OK and await ama_waiting()):       # accounts the admin assigned run even when it is OFF
                 await _am_sleep_or_wake(15)
-                continue
-            if await ei_batch_active():             # the admin's Easy Income list goes first: nothing else is sold until it is done
-                await _am_sleep_or_wake(10)
                 continue
             if AM_WD_WAITING:                       # a withdrawal is next in line
                 await asyncio.sleep(2)
@@ -20097,7 +20065,7 @@ async def am_sale_worker():
                             ") RETURNING *", datetime.utcnow())
                     if not row:
                         mine = await conn.fetchrow("UPDATE am_assigned SET status='selling' WHERE id = (SELECT id FROM am_assigned "
-                                                   "WHERE status='queued' AND target='miner' ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING *")
+                                                   "WHERE status='queued' ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING *")
                 if mine:
                     took = True
                     try:
@@ -20837,9 +20805,6 @@ async def am_farmer_send_worker():
             if not AM_TELETHON_OK or not await am_is_on():
                 await _am_sleep_or_wake_farmer(15)
                 continue
-            if await ei_batch_active():
-                await _am_sleep_or_wake_farmer(10)
-                continue
             if AM_FARMER_GEN["waiting"] or AM_FARMER_GEN["running"]:      # SendFarmer is stopped while tasks are generated
                 await asyncio.sleep(3)
                 continue
@@ -20881,668 +20846,6 @@ async def am_farmer_send_worker():
             await asyncio.sleep(20)
 
 
-# ====================================================================================================
-# EASY INCOME  -  third buyer next to G-Miner / Gmail Farmer. Only the Gmail address + App Password are sent.
-#   account: "Only App Password" -> (1 s) -> the Gmail -> bot: "⚠️ <reason>"  = rejected
-#                                                  or  bot: "✅ Gmail saved: <gmail>" -> App Password -> the bot deletes that message = accepted
-#   * The App Password is sent only after the bot confirmed THIS address.
-#   * A rejection here never rejects the user's Gmail: it stays in Pending Review and the user is told nothing.
-#   * Assigned lists (am_assigned, target='easy') run first, and all other automation selling waits until they are finished.
-# ====================================================================================================
-EI_START_TEXT = "Only App Password"
-EI_MAX = 1000                     # Gmails per assigned list
-EI_GAP = 4                        # seconds between two accounts
-EI_MAX_ATTEMPTS = 3
-EI_REPLY_TIMEOUT = 45             # seconds to wait for the answer to the Gmail
-EI_FINAL_TIMEOUT = 75             # seconds to wait after the App Password
-EI_DELETE_SETTLE = 5              # after the bot deleted the App Password: a late error message still counts
-EI_UNCLEAR_STOP = 3               # this many unclear results in a row -> stop and tell the admin
-EI_REPORT_GAP = 1800              # automatic sends: a report when the queue is done, at most every 30 min
-
-EI_SAVED = re.compile(r"Gmail\s+saved", re.I)
-EI_BAD = re.compile(r"[⚠❌🚫⛔📛❗‼]|cannot\s+be\s+submitted|already\s+(?:submitted|used|exists?|sold)|\binvalid\b|\bincorrect\b|duplicate|not\s+(?:accepted|allowed|valid)", re.I)
-EI_BUSY = re.compile(r"try\s+(?:again|later)|too\s+many\s+requests|slow\s+down|maintenance|temporar|unavailable|daily\s+limit|limit\s+reached", re.I)
-EI_INTERIM = re.compile(r"\bchecking\b|\bverifying\b|\bprocessing\b", re.I)
-EI_DONE = re.compile(r"✅|\bsubmitted\b|\bsuccess|\baccepted\b|\breceived\b", re.I)
-EI_TAP = re.compile(r"app\s*password\s*send|send\s*app\s*password", re.I)
-EI_ADMIN_REASON = "Assigned by the admin"
-EI_NOW: Dict[str, Any] = {"email": None, "unclear": 0}
-
-
-async def ei_username() -> str:
-    return ((await ss_get("ei_username")) or ss_env("EASY_INCOME_BOT_USERNAME") or "").strip().lstrip("@")
-
-async def ei_is_on() -> bool:
-    return (await ss_get("ei_enabled")) == "1"
-
-def _ei_wake():
-    ev = _AM_EVENT.get("easy")
-    if ev is None:
-        ev = _AM_EVENT["easy"] = asyncio.Event()
-    ev.set()
-
-async def _ei_sleep_or_wake(seconds: float):
-    ev = _AM_EVENT.get("easy")
-    if ev is None:
-        ev = _AM_EVENT["easy"] = asyncio.Event()
-    try:
-        await asyncio.wait_for(ev.wait(), timeout=seconds)
-    except asyncio.TimeoutError:
-        pass
-    ev.clear()
-
-async def ei_batch_active() -> bool:
-    """An assigned Easy Income list is not finished yet -> G-Miner, SendFarmer and automatic Easy Income sends wait."""
-    async with db_pool.acquire() as conn:
-        return bool(await conn.fetchval("SELECT 1 FROM am_assigned WHERE target='easy' AND status IN ('queued', 'selling') LIMIT 1"))
-
-def ei_reason(text: str) -> str:
-    """The bot's own reason in one short line."""
-    t = re.sub(r"\s+", " ", text or "").strip()
-    t = re.split(r"\s*(?:Please\s+)?Enter\s+(?:a|another)\s+(?:new\s+)?Gmail", t, maxsplit=1, flags=re.I)[0].strip()
-    return re.sub(r"^[^\w@]+", "", t)[:200] or "Rejected"
-
-def ei_other_gmail(text: str, email: str) -> bool:
-    """The message is about a different Gmail (a late notice of an earlier account)."""
-    found = {normalize_gmail(g) for g in _GMAIL_FIND_RE.findall(text or "")}
-    return bool(found) and normalize_gmail(email) not in found
-
-async def ei_next(client, ent, seen: dict):
-    """New or edited messages of the bot since the last look (oldest first)."""
-    try:
-        msgs = await client.get_messages(ent, limit=10)
-    except FloodWaitError as e:
-        await asyncio.sleep(min(int(getattr(e, "seconds", 5) or 5) + 1, 60))
-        return []
-    out = []
-    for m in reversed(list(msgs or [])):
-        t = m.raw_text or ""
-        if m.out or not t or seen.get(m.id) == t:
-            continue
-        seen[m.id] = t
-        out.append((m, t))
-    return out
-
-async def ei_tap_send(client, ent, msg) -> bool:
-    """Taps the 'App Password Send' button of the 'Gmail saved' message, when there is one."""
-    for row in (getattr(msg, "buttons", None) or []):
-        for b in row:
-            if EI_TAP.search(b.text or "") and type(getattr(b, "button", None)).__name__ in ("KeyboardButton", "KeyboardButtonCallback"):
-                try:
-                    await b.click()
-                except FloodWaitError:
-                    raise
-                except Exception as e:
-                    print(f"[easy] tap note: {type(e).__name__}: {e}")
-                return True
-    return False
-
-async def ei_send_account(client, ent, email: str, app_pwd: str) -> Dict[str, Any]:
-    """One Gmail. {"status": success|rejected|busy|error, "reason", "final_sent", "wait"}. final_sent = the App Password went out."""
-    loop = asyncio.get_running_loop()
-    final_sent, last_text = False, ""
-    def res(status, reason="", wait=0):
-        return {"status": status, "reason": reason[:300], "final_sent": final_sent, "wait": wait}
-    try:
-        seen: dict = {}
-        await ei_next(client, ent, seen)                       # everything already in the chat is old
-        await client.send_message(ent, EI_START_TEXT)
-        t0 = loop.time()
-        await asyncio.sleep(1)
-        while not await ei_next(client, ent, seen) and loop.time() - t0 < 5:      # its "send the Gmail" prompt is not an answer
-            await asyncio.sleep(0.7)
-        await client.send_message(ent, email)
-        t0, saved = loop.time(), None
-        while saved is None and loop.time() - t0 < EI_REPLY_TIMEOUT:
-            await asyncio.sleep(0.8)
-            for m, t in await ei_next(client, ent, seen):
-                if ei_other_gmail(t, email):
-                    continue
-                last_text = t
-                if EI_SAVED.search(t):
-                    saved = m
-                    break
-                if EI_BUSY.search(t):
-                    return res("busy", ei_reason(t), 120)
-                if EI_BAD.search(t):
-                    return res("rejected", ei_reason(t))
-        if saved is None:
-            return res("error", "No clear answer to the Gmail" + (f": {ei_reason(last_text)}" if last_text else " (timeout)"))
-        if await ei_tap_send(client, ent, saved):
-            await asyncio.sleep(1.5)
-        await ei_next(client, ent, seen)
-        final_sent, last_text = True, ""
-        sent = await client.send_message(ent, app_pwd)
-        t0, gone_at, checking = loop.time(), None, False
-        while loop.time() - t0 < EI_FINAL_TIMEOUT:
-            await asyncio.sleep(0.8)
-            for m, t in await ei_next(client, ent, seen):
-                if ei_other_gmail(t, email):
-                    continue
-                last_text = t
-                if EI_INTERIM.search(t) and not re.search(r"[❌✅]", t):
-                    checking = True
-                    continue
-                if EI_BUSY.search(t):
-                    return res("error", f"After the App Password: {ei_reason(t)}")
-                if EI_BAD.search(t):
-                    return res("rejected", ei_reason(t))
-                if EI_DONE.search(t):
-                    return res("success")
-                checking = False
-            if gone_at is None:
-                try:
-                    if await client.get_messages(ent, ids=sent.id) is None:
-                        gone_at = loop.time()
-                except FloodWaitError as e:
-                    await asyncio.sleep(min(int(getattr(e, "seconds", 5) or 5) + 1, 60))
-            if gone_at is not None and not checking and loop.time() - gone_at >= EI_DELETE_SETTLE:
-                return res("success")
-        if gone_at is not None:
-            return res("error", "Still checking when the time was over")
-        return res("error", "The App Password was not taken" + (f": {ei_reason(last_text)}" if last_text else " (no answer)"))
-    except FloodWaitError as e:
-        sec = int(getattr(e, "seconds", 60) or 60)
-        return res("error" if final_sent else "busy", f"Telegram limit, wait {sec}s", min(sec + 5, 3600))
-    except Exception as e:
-        return res("error", f"{type(e).__name__}: {e}")
-
-
-async def ei_blocked_map(conn, gmails: list, own_hold: int = 0, own_id: int = 0) -> dict:
-    """{gmail: why it must not be sent}. One Gmail goes to one buyer only; rejected users were not paid for theirs."""
-    keys = {g.replace(".", ""): g for g in gmails}
-    out = {}
-    names = {"miner": "G-Miner", "farmer": "Gmail Farmer", "easy": "Easy Income"}
-    st: Dict[str, set] = {}
-    for r in await conn.fetch(
-            "SELECT h.id, replace(lower(h.email), '.', '') AS k, h.status, a.status AS sale, COALESCE(a.target, 'miner') AS target "
-            "FROM holds h LEFT JOIN auto_sales a ON a.hold_id = h.id WHERE replace(lower(h.email), '.', '') = ANY($1::text[])", list(keys)):
-        g = keys[r['k']]
-        st.setdefault(g, set()).add(r['status'])
-        if r['sale'] in ('success', 'selling') and r['id'] != own_hold:
-            out[g] = f"Already {'accepted by' if r['sale'] == 'success' else 'being sent to'} {names.get(r['target'], r['target'])}"
-    for r in await conn.fetch("SELECT email, status, target FROM am_assigned WHERE email = ANY($1::text[]) AND id <> $2 "
-                              "AND status IN ('success', 'queued', 'selling')", gmails, own_id):
-        out.setdefault(r['email'], f"Already {'accepted by' if r['status'] == 'success' else 'in a list for'} {names.get(r['target'], r['target'])}")
-    for g, s in st.items():
-        if s == {'rejected'}:
-            out.setdefault(g, "Rejected - the user was not paid for it")
-    return out
-
-async def ei_circuit(status: str) -> bool:
-    """True when too many unclear results came in a row (the bot's texts changed, it is down, ...)."""
-    EI_NOW["unclear"] = EI_NOW["unclear"] + 1 if status == "error" else 0
-    if EI_NOW["unclear"] < EI_UNCLEAR_STOP:
-        return False
-    EI_NOW["unclear"] = 0
-    return True
-
-async def ei_client(what: str):
-    """(client, entity) or (None, None) after telling the admin."""
-    try:
-        client = await am_get_client()
-        if client is None:
-            raise RuntimeError("the Telegram account is not logged in")
-        uname = await ei_username()
-        if not uname:
-            raise RuntimeError("the Easy Income bot username is not set")
-        return client, await client.get_entity(uname)
-    except Exception as e:
-        await am_alert("ei_entity", f"⚠️ <b>Easy Income is waiting</b>\n{what}\nIt cannot be reached: {_esc(e)}\n"
-                                    "Check <b>Automation → Account</b> and <b>Easy Income → Bot Username</b>.")
-        return None, None
-
-async def ei_process_auto(row: dict) -> int:
-    """One automatically queued Pending Gmail. Whatever Easy Income answers, the user's Gmail is never rejected here."""
-    sid, hid = row['id'], row['hold_id']
-    h = await get_hold(hid)
-    if not h or h['status'] != 'pending_review':
-        await am_mark(sid, 'skipped', "Already handled manually")
-        return 0
-    email, app = normalize_gmail(h['email']), clean_app_password(h.get('app_password'))
-    if not valid_app_password(app):
-        await am_mark(sid, 'skipped', "No valid App Password")
-        await am_manual_card(hid, "No valid App Password - not sent to Easy Income.")
-        return 0
-    async with db_pool.acquire() as conn:
-        why = (await ei_blocked_map(conn, [email], own_hold=hid)).get(email)
-    if why:
-        await am_mark(sid, 'skipped', why)
-        await am_manual_card(hid, f"Not sent to Easy Income: {why}.")
-        return 0
-    client, ent = await ei_client("Accounts stay queued.")
-    if client is None:
-        await am_mark(sid, 'queued', "Waiting for the Easy Income bot")
-        return 60
-    EI_NOW["email"] = email
-    try:
-        r = await ei_send_account(client, ent, email, app)
-    finally:
-        EI_NOW["email"] = None
-    st = r["status"]
-    if st == "success":
-        await am_mark(sid, 'success', None)
-        await ei_after_accept(hid)
-    elif st == "rejected":
-        await am_mark(sid, 'failed', r["reason"])
-    elif not r["final_sent"] and int(row.get('attempts') or 0) + 1 < EI_MAX_ATTEMPTS:
-        await am_mark(sid, 'queued', r["reason"], inc=1)
-        if await ei_circuit(st):
-            await ei_stop_auto(r["reason"])
-        return r["wait"] or 20
-    else:
-        await am_mark(sid, 'error', r["reason"], inc=1)
-        await am_manual_card(hid, f"Easy Income: {r['reason']}" + (" - the App Password was sent, so it may be accepted. Check before deciding." if r["final_sent"] else ""))
-    if await ei_circuit(st):
-        await ei_stop_auto(r["reason"])
-    return r["wait"]
-
-async def ei_stop_auto(reason: str):
-    await ss_set("ei_enabled", "0")
-    await am_alert("ei_circuit", f"⚠️ <b>Easy Income was switched OFF</b>\n{EI_UNCLEAR_STOP} unclear results in a row. Last: <i>{_esc(reason)}</i>\n"
-                                 "Look at the chat with the bot, then switch it ON again. Waiting Gmails stay queued.", every=0)
-
-async def ei_after_accept(hold_id: int) -> str:
-    """Accepted: a Sell Gmail goes to the Holder (as with G-Miner), a Task stays in Pending for the admin / workers."""
-    async with db_pool.acquire() as conn:
-        h = await conn.fetchrow("SELECT kind, status, email FROM holds WHERE id=$1", hold_id)
-        if not h:
-            return ""
-        if h['kind'] == 'sell' and h['status'] == 'pending_review' and await move_hold_to_holder(conn, hold_id):
-            return "Moved from Pending to the Holder"
-        now = await conn.fetchval("SELECT status FROM holds WHERE id=$1", hold_id)
-    if now == 'rejected':
-        await am_alert(f"ei_rej_{hold_id}", f"⚠️ <b>Accepted by Easy Income, but rejected in this bot meanwhile</b>\n<code>{_esc(h['email'])}</code>\n"
-                                            "The user was not paid for it. Please settle it with him.", every=0)
-        return "Accepted, but rejected here meanwhile - settle it with the user"
-    return "Task is still in Pending Reviews - send it to the Holder" if h['kind'] == 'task' and now == 'pending_review' else ""
-
-async def ei_process_assigned(row: dict) -> int:
-    """One Gmail of an assigned list."""
-    email = row['email']
-    async with db_pool.acquire() as conn:           # asked again: it may have been rejected / sold since the list was sent
-        why = (await ei_blocked_map(conn, [email], own_id=row['id'])).get(email)
-    if why:
-        await ama_mark(row, 'stopped', why)
-        return 0
-    client, ent = await ei_client("Assigned accounts are waiting and the other automation is paused. Press Stop on the list to continue without them.")
-    if client is None:
-        await ama_mark(row, 'queued', "Waiting for the Easy Income bot")
-        return 60
-    EI_NOW["email"] = email
-    try:
-        r = await ei_send_account(client, ent, email, row['app'])
-    finally:
-        EI_NOW["email"] = None
-    st = r["status"]
-    if st == "success":
-        note = ""
-        async with db_pool.acquire() as conn:
-            hid = await conn.fetchval("SELECT id FROM holds WHERE replace(lower(email), '.', '')=$1 AND status <> 'rejected' ORDER BY id DESC LIMIT 1", email.replace(".", ""))
-            if hid:             # remembered on the hold too, so no other buyer ever gets it
-                await conn.execute("INSERT INTO auto_sales (hold_id, email, kind, status, target, reason, created_at, finished_at) "
-                                   "SELECT id, email, kind, 'success', 'easy', $2, $3, $3 FROM holds WHERE id=$1 "
-                                   "ON CONFLICT (hold_id) DO UPDATE SET status='success', target='easy', reason=$2, finished_at=$3", hid, EI_ADMIN_REASON, datetime.utcnow())
-        if hid:
-            note = await ei_after_accept(hid)
-        await ama_mark(row, 'success', note)
-    elif st == "rejected":
-        await ama_mark(row, 'rejected', r["reason"])
-    elif not r["final_sent"] and int(row['attempts'] or 0) + 1 < EI_MAX_ATTEMPTS:
-        await ama_mark(row, 'queued', r["reason"], inc=1)
-    else:
-        await ama_mark(row, 'unclear', r["reason"] + (" - the App Password was sent, check Easy Income" if r["final_sent"] else ""), inc=1)
-    if await ei_circuit(st):
-        n = await ama_stop_batch(row['batch'], f"Stopped: {EI_UNCLEAR_STOP} unclear results in a row")
-        await am_alert("ei_circuit", f"⚠️ <b>Easy Income list stopped</b>\n{EI_UNCLEAR_STOP} unclear results in a row, {n} Gmail(s) were not sent. "
-                                     f"Last: <i>{_esc(r['reason'])}</i>\nLook at the chat with the bot before you send the rest.", every=0)
-        await ama_progress(row['batch'])
-    return r["wait"] or (20 if st == "error" else 0)
-
-async def ei_auto_report(force: bool = False):
-    """Report of the automatic sends since the last one: counts + an .xlsx with every Gmail and reason."""
-    since = datetime.utcfromtimestamp(float(await am_get("ei_report_at", "0") or 0))
-    now = datetime.utcnow()
-    if not force and (now - since).total_seconds() < EI_REPORT_GAP:
-        return False
-    async with db_pool.acquire() as conn:
-        rows = await conn.fetch("SELECT * FROM auto_sales WHERE target='easy' AND finished_at > $1 AND finished_at <= $2 AND status IN ('success','failed','error','skipped') "
-                                "AND COALESCE(reason, '') <> $3 ORDER BY finished_at", since, now, EI_ADMIN_REASON)
-    if not rows:
-        return False
-    names = {"success": "Accepted", "failed": "Rejected", "error": "Unclear", "skipped": "Not sent"}
-    n = {k: sum(1 for r in rows if r['status'] == k) for k in names}
-    table = [(r['email'] or "", names[r['status']], "" if r['status'] == 'success' else (r['reason'] or ""), hold_kind_label(r['kind']), fmt_dt(r['finished_at'])) for r in rows]
-    await bot.send_document(ADMIN_ID, BufferedInputFile(build_simple_xlsx(table, ("Gmail", "Result", "Reason", "Type", "Time (IST)"), "Easy Income"),
-                                                        filename=f"easy_income_{now_ist().strftime('%Y%m%d_%H%M')}.xlsx"),
-                            caption="💼 <b>Easy Income report</b>\n\n" + "\n".join(f"{i} {names[k]}: <code>{n[k]}</code>" for k, i in
-                                    (("success", "✅"), ("failed", "❌"), ("error", "⚠️"), ("skipped", "⏹")) if n[k])
-                                    + ("\n\n<i>Rejected ones are still in Pending Review; their users were not told anything.</i>" if n["failed"] else ""),
-                            parse_mode=ParseMode.HTML)
-    await ss_set("ei_report_at", str((now - datetime(1970, 1, 1)).total_seconds()))
-    return True
-
-async def ei_worker():
-    await asyncio.sleep(10)          # am_sale_worker first cleans up rows interrupted by a restart
-    last_end = 0.0
-    while True:
-        try:
-            if not AM_TELETHON_OK:
-                await _ei_sleep_or_wake(60)
-                continue
-            gap = EI_GAP - (time.monotonic() - last_end)
-            if gap > 0:
-                await asyncio.sleep(min(gap, 2))
-                continue
-            row = mine = None
-            extra = 0
-            async with _am_lock("easy"):
-                async with db_pool.acquire() as conn:
-                    mine = await conn.fetchrow("UPDATE am_assigned SET status='selling' WHERE id = (SELECT id FROM am_assigned "
-                                               "WHERE status='queued' AND target='easy' ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING *")
-                    if not mine and await ei_is_on():
-                        row = await conn.fetchrow(
-                            "UPDATE auto_sales SET status='selling', started_at=$1 WHERE id = (SELECT id FROM auto_sales WHERE status='queued' AND target='easy' "
-                            "ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING *", datetime.utcnow())
-                try:
-                    if mine:
-                        extra = await ei_process_assigned(dict(mine))
-                    elif row:
-                        extra = await ei_process_auto(dict(row))
-                except Exception as e:
-                    print(f"[easy] send error: {type(e).__name__}: {e}")
-                    traceback.print_exc()
-                    if mine:
-                        await ama_mark(dict(mine), 'unclear', f"{type(e).__name__} - check Easy Income", inc=1)
-                    else:
-                        await am_mark(row['id'], 'error', f"{type(e).__name__}: {e}"[:300], inc=1)
-                        await am_manual_card(row['hold_id'], f"Easy Income: unexpected error {type(e).__name__}. Check the chat before deciding.")
-            if mine or row:
-                last_end = time.monotonic()
-                if extra:
-                    await _ei_sleep_or_wake(extra)
-            else:
-                await ei_auto_report()
-                await _ei_sleep_or_wake(15)
-        except asyncio.CancelledError:
-            raise
-        except Exception as e:
-            print(f"[easy] worker error: {e}")
-            await asyncio.sleep(20)
-
-
-# ---------- Easy Income: automatic queue ----------
-# Pending Gmails Easy Income can take: App Password there, not a recovery task, not from the Gmail Farmer, never sent before.
-EI_ELIGIBLE_SQL = (
-    "FROM holds h WHERE h.status='pending_review' AND COALESCE(h.task_type,'') <> 'recovery' AND COALESCE(h.email,'') <> '' "
-    "AND COALESCE(h.app_password,'') <> '' AND h.wk_claimed_by IS NULL "
-    f"AND NOT (h.kind='task' AND {FARMER_ORIGIN_SQL}) "
-    "AND NOT EXISTS (SELECT 1 FROM auto_sales a WHERE a.hold_id = h.id AND (a.target='easy' OR a.status IN ('queued','selling','success','error'))) "
-    "AND NOT EXISTS (SELECT 1 FROM am_assigned g WHERE g.email = replace(lower(split_part(h.email,'@',1)), '.', '') || '@gmail.com' AND "
-    "(g.status IN ('queued','selling','success') OR (g.target='easy' AND g.status IN ('rejected','unclear')))) ")
-
-async def ei_kinds_sql() -> str:
-    return "AND h.kind='sell' " if (await am_get("ei_kinds", "sell")) == "sell" else ""
-
-async def ei_wants(h: dict) -> bool:
-    """New review: does Easy Income take it (before G-Miner)?"""
-    if not await ei_is_on() or h.get('task_type') == 'recovery':
-        return False
-    if h.get('kind') != 'sell' and (await am_get("ei_kinds", "sell")) == "sell":
-        return False
-    return valid_app_password(clean_app_password(h.get('app_password')))
-
-async def ei_queue_pending() -> int:
-    async with db_pool.acquire() as conn:
-        got = await conn.fetch("INSERT INTO auto_sales (hold_id, email, kind, status, target, created_at) SELECT h.id, h.email, h.kind, 'queued', 'easy', $1::timestamp "
-                               + EI_ELIGIBLE_SQL + await ei_kinds_sql() + "ORDER BY h.id ON CONFLICT (hold_id) DO UPDATE SET status='queued', target='easy', "
-                               "reason=NULL, attempts=0, finished_at=NULL WHERE auto_sales.status IN ('failed','skipped') RETURNING id", datetime.utcnow())
-    if got:
-        _ei_wake()
-    return len(got)
-
-async def ei_results(accepted: bool) -> list:
-    """[(gmail, reason, time)] newest first. Accepted once = accepted; otherwise the last answer counts."""
-    async with db_pool.acquire() as conn:
-        rows = await conn.fetch(
-            "SELECT email, status, reason, finished_at FROM auto_sales WHERE target='easy' AND status IN ('success','failed') UNION ALL "
-            "SELECT email, CASE status WHEN 'rejected' THEN 'failed' ELSE status END, reason, finished_at FROM am_assigned "
-            "WHERE target='easy' AND status IN ('success','rejected') ORDER BY finished_at DESC NULLS LAST")
-    good, bad = {}, {}
-    for r in rows:
-        (good if r['status'] == 'success' else bad).setdefault(normalize_gmail(r['email']), (r['reason'] or "", r['finished_at']))
-    src = good if accepted else {g: v for g, v in bad.items() if g not in good}
-    return [(g, *v) for g, v in src.items()]
-
-async def ei_send_list(message: Message, accepted: bool):
-    items = await ei_results(accepted)
-    word, icon = ("accepted", E_OK) if accepted else ("rejected", E_NO)
-    if not items:
-        await message.answer(f"{E_EMPTY} <b>Easy Income has {word} no Gmail yet.</b>", parse_mode=ParseMode.HTML)
-        return
-    await message.answer(f"{icon} <b>{word.capitalize()} by Easy Income:</b> <code>{len(items)}</code>", parse_mode=ParseMode.HTML)
-    stamp = now_ist().strftime("%Y%m%d_%H%M")
-    if len(items) <= 200:
-        for p in chunk_blocks([_esc(i[0]) for i in items], sep="\n"):
-            await message.answer(f"<pre>{p}</pre>", parse_mode=ParseMode.HTML)
-            await asyncio.sleep(0.2)
-    else:
-        await message.answer_document(BufferedInputFile("\n".join(i[0] for i in items).encode(), filename=f"easy_{word}_{len(items)}_{stamp}.txt"))
-    rows = [(g, fmt_dt(at)) if accepted else (g, why, fmt_dt(at)) for g, why, at in items]
-    await message.answer_document(BufferedInputFile(build_simple_xlsx(rows, ("Gmail", "Time (IST)") if accepted else ("Gmail", "Reason", "Time (IST)"), f"Easy {word}"),
-                                                    filename=f"easy_{word}_{len(items)}_{stamp}.xlsx"))
-
-@dp.message(_ADMIN, Command("easy-reject", "easy_reject", "easyreject"), StateFilter("*"))
-async def cmd_easy_reject(message: Message, state: FSMContext):
-    """/easy-reject -> every Gmail Easy Income did not accept."""
-    await state.clear()
-    await ei_send_list(message, False)
-
-@dp.message(_ADMIN, Command("easy-accept", "easy_accept", "easyaccept"), StateFilter("*"))
-async def cmd_easy_accept(message: Message, state: FSMContext):
-    """/easy-accept -> every Gmail Easy Income accepted."""
-    await state.clear()
-    await ei_send_list(message, True)
-
-
-# ---------- Easy Income: assign a list ----------
-def ei_parse(rows: list) -> tuple:
-    """Rows of an .xlsx / text -> ([(gmail, app|None)], unreadable rows, duplicates). The Gmail may be in any column; the App Password
-    is the last 16-letter cell, so 'gmail', 'gmail | app' and 'gmail | password | 2fa | app' all work."""
-    out, seen, bad, dup = [], set(), 0, 0
-    for cells in rows:
-        i = next((k for k, c in enumerate(cells) if "@" in c), None)
-        if i is None:
-            continue
-        head = cells[i].split(None, 1)
-        g = normalize_gmail(head[0])
-        if not re.fullmatch(r"[a-z0-9]{6,30}@gmail\.com", g):
-            bad += 1
-            continue
-        if g in seen:
-            dup += 1
-            continue
-        seen.add(g)
-        rest = head[1:] + [c for k, c in enumerate(cells) if k != i]
-        apps = [a for a in (clean_app_password(c) for c in rest) if valid_app_password(a)]
-        out.append((g, apps[-1] if apps else None))
-    return out, bad, dup
-
-async def ei_prepare(items: list) -> tuple:
-    """-> (ready [(gmail, app)], [(gmail, why not)]). A Gmail without an App Password in the list gets the one this bot has."""
-    ready, skipped = [], []
-    async with db_pool.acquire() as conn:
-        gmails = [g for g, _ in items]
-        why = await ei_blocked_map(conn, gmails)
-        need = [g.replace(".", "") for g, a in items if not a]
-        have = {r['k']: clean_app_password(r['app_password']) for r in await conn.fetch(
-            "SELECT replace(lower(email), '.', '') AS k, app_password FROM holds WHERE replace(lower(email), '.', '') = ANY($1::text[]) "
-            "AND status <> 'rejected' AND COALESCE(app_password, '') <> '' ORDER BY id", need)} if need else {}
-    for g, a in items:
-        a = a or have.get(g.replace(".", ""))
-        if g in why:
-            skipped.append((g, why[g]))
-        elif not valid_app_password(a):
-            skipped.append((g, "Missing: App Password"))
-        else:
-            ready.append((g, a))
-    return ready, skipped
-
-async def ei_assign_preview(message: Message, state: FSMContext, rows: list):
-    items, bad, dup = ei_parse(rows)
-    if not items:
-        await message.answer(f"{E_NO} <b>No Gmail found.</b> Each row needs a Gmail address. Send it again.", parse_mode=ParseMode.HTML)
-        return
-    if len(items) > EI_MAX:
-        await message.answer(f"{E_NO} {len(items)} Gmails found - the limit is {EI_MAX} per list. Send a smaller one.", parse_mode=ParseMode.HTML)
-        return
-    ready, skipped = await ei_prepare(items)
-    await state.clear()
-    lines = ["💼 <b>Send to Easy Income</b>", "━━━━━━━━━━━━━━━━━━", f"✅ <b>Ready:</b> <code>{len(ready)}</code> of <code>{len(items)}</code>"]
-    if dup or bad:
-        lines.append(f"➖ <b>Left out:</b> <code>{dup}</code> duplicate, <code>{bad}</code> not a valid Gmail")
-    if skipped:
-        lines += ["", f"⚠️ <b>Will not be sent:</b> <code>{len(skipped)}</code>"]
-        lines += [f"• <code>{_esc(g)}</code> — <i>{_esc(why)}</i>" for g, why in skipped[:20]]
-        if len(skipped) > 20:
-            lines.append(f"…and {len(skipped) - 20} more")
-    kb = []
-    if ready:
-        batch = secrets.token_hex(4)
-        async with db_pool.acquire() as conn:
-            await conn.executemany("INSERT INTO am_assigned (batch, chat_id, email, app, target) VALUES ($1,$2,$3,$4,'easy')", [(batch, message.chat.id, g, a) for g, a in ready])
-        mins = max(1, round(len(ready) * (EI_GAP + 14) / 60))
-        lines += ["", f"⏱ About {f'{mins} min' if mins < 90 else f'{mins / 60:.1f} hours'}. G-Miner, SendFarmer and automatic Easy Income sends <b>wait until this list is finished</b>, "
-                      "then continue by themselves. You get a report at the end."]
-        kb = [[bbtn("✅", f"Send {len(ready)} to Easy Income", f"ama_go:{batch}", "success")], [bbtn("❌", "Cancel", f"ama_no:{batch}", "danger")]]
-    else:
-        kb = [[gback("ei_home")]]
-    await message.answer("\n".join(lines), parse_mode=ParseMode.HTML, reply_markup=gkb(*kb))
-
-
-# ---------- Easy Income: panel ----------
-async def ei_panel() -> Tuple[str, InlineKeyboardMarkup]:
-    on, uname = await ei_is_on(), await ei_username()
-    sell_only = (await am_get("ei_kinds", "sell")) == "sell"
-    async with db_pool.acquire() as conn:
-        c = await conn.fetchrow("SELECT COUNT(*) FILTER (WHERE status='queued') AS q FROM auto_sales WHERE target='easy'")
-        left = await conn.fetchval("SELECT COUNT(*) FROM am_assigned WHERE target='easy' AND status IN ('queued','selling')") or 0
-        unq = await conn.fetchval("SELECT COUNT(*) " + EI_ELIGIBLE_SQL + await ei_kinds_sql()) or 0
-    ok, no = len(await ei_results(True)), len(await ei_results(False))
-    text = (
-        "💼 <b>Easy Income</b>\n━━━━━━━━━━━━━━━━━━\n"
-        f"📌 <b>Status:</b> {'🟢 <b>ON</b>' if on else '🔴 <b>OFF</b>'}\n"
-        f"🤖 <b>Bot:</b> {('@' + _esc(uname)) if uname else '❌ not set'}\n"
-        f"📦 <b>Takes:</b> {'Sell Gmail only' if sell_only else 'Sell Gmail + 2FA Task'}\n"
-        f"📥 <b>Queue:</b> <code>{c['q']}</code> waiting\n"
-        + (f"📤 <b>Assigned list:</b> <code>{left}</code> left • <i>other automation is paused</i>\n" if left else "")
-        + (f"🔄 <b>Sending:</b> <code>{_esc(EI_NOW['email'])}</code>\n" if EI_NOW["email"] else "")
-        + f"✅ <b>Accepted:</b> <code>{ok}</code>   ❌ <b>Rejected:</b> <code>{no}</code>\n"
-        "━━━━━━━━━━━━━━━━━━\n"
-        "<i>Only the Gmail and App Password are sent. Accepted Sell → Holder. Rejected → stays in Pending, the user is not told. "
-        "When it is ON, new Gmails go here instead of G-Miner.</i>\n\n"
-        "<code>/easy-accept</code>  <code>/easy-reject</code>")
-    return text, gkb(
-        [bbtn("🟢" if on else "🔴", f"Easy Income: {'ON' if on else 'OFF'}", "ei_toggle", "danger" if on else "success")],
-        [bbtn("📤", "Send a List", "ei_assign", "success"), bbtn("📥", f"Queue Pending ({unq})", "ei_qpend", "primary")],
-        [bbtn("✅", f"Accepted ({ok})", "ei_list:1", "primary"), bbtn("❌", f"Rejected ({no})", "ei_list:0", "primary")],
-        [bbtn("🤖", "Bot Username", "ei_user", "primary"), bbtn("📦", f"Takes: {'Sell' if sell_only else 'Sell + Task'}", "ei_kinds", "primary")],
-        [bbtn("🔄", "Refresh", "ei_home", "primary")], [gback("am_home")])
-
-async def _ei_show(call: CallbackQuery):
-    text, kb = await ei_panel()
-    await _edit_or_send(call, text, kb)
-
-async def _ei_missing() -> str:
-    if not AM_TELETHON_OK:
-        return "telethon is not installed on the server (pip install telethon)."
-    if not await ss_get("am_session"):
-        return "Log in a Telegram account first: Automation → Account."
-    return "" if await ei_username() else "Set the Easy Income bot username first."
-
-@dp.callback_query(_ADMIN, F.data == "ei_home")
-async def cb_ei_home(call: CallbackQuery, state: FSMContext):
-    await call.answer()
-    await state.clear()
-    await _ei_show(call)
-
-@dp.callback_query(_ADMIN, F.data == "ei_toggle")
-async def cb_ei_toggle(call: CallbackQuery):
-    if await ei_is_on():
-        await ss_set("ei_enabled", "0")
-        n = await ei_clear_queue()
-        await call.answer("🔴 Easy Income OFF" + (f" - {n} waiting Gmail(s) are normal Pending Reviews again" if n else ""), show_alert=bool(n))
-    else:
-        miss = await _ei_missing()
-        if miss:
-            await call.answer(miss, show_alert=True)
-            return
-        await ss_set("ei_enabled", "1")
-        if not await ss_get("ei_report_at"):
-            await ss_set("ei_report_at", str(time.time()))
-        _ei_wake()
-        await call.answer("🟢 Easy Income ON. Gmails already in Pending: tap Queue Pending.", show_alert=True)
-    await _ei_show(call)
-
-async def ei_clear_queue() -> int:
-    """The waiting Gmails were never sent: they simply stay in Pending Review."""
-    async with db_pool.acquire() as conn:
-        return len(await conn.fetch("DELETE FROM auto_sales WHERE status='queued' AND target='easy' RETURNING id"))
-
-@dp.callback_query(_ADMIN, F.data == "ei_kinds")
-async def cb_ei_kinds(call: CallbackQuery):
-    await ss_set("ei_kinds", "both" if (await am_get("ei_kinds", "sell")) == "sell" else "sell")
-    await call.answer()
-    await _ei_show(call)
-
-@dp.callback_query(_ADMIN, F.data == "ei_qpend")
-async def cb_ei_qpend(call: CallbackQuery):
-    if not await ei_is_on():
-        await call.answer("Turn Easy Income ON first.", show_alert=True)
-        return
-    n = await ei_queue_pending()
-    await call.answer(f"📥 {n} Gmail(s) queued" if n else "Nothing waiting to be queued.")
-    await _ei_show(call)
-
-@dp.callback_query(_ADMIN, F.data.startswith("ei_list:"))
-async def cb_ei_list(call: CallbackQuery):
-    await call.answer()
-    await ei_send_list(call.message, call.data.endswith("1"))
-
-@dp.callback_query(_ADMIN, F.data == "ei_user")
-async def cb_ei_user(call: CallbackQuery, state: FSMContext):
-    await call.answer()
-    await state.set_state(AutoState.easy_user)
-    await call.message.answer("💼 Send the Easy Income bot username, e.g. <code>@EasyIncomeBot</code>", parse_mode=ParseMode.HTML,
-                              reply_markup=gkb([bbtn("❌", "Cancel", "ei_home", "danger")]))
-
-@dp.message(_ADMIN, StateFilter(AutoState.easy_user), F.text, ~F.text.startswith("/"), ~F.text.in_(MENU_BUTTONS))
-async def ei_user_input(message: Message, state: FSMContext):
-    name = re.sub(r"^(?:https?://)?t\.me/", "", message.text.strip()).lstrip("@")
-    if not re.fullmatch(r"[A-Za-z0-9_]{4,32}", name):
-        await message.answer("❌ Send a valid username like <code>@EasyIncomeBot</code>", parse_mode=ParseMode.HTML)
-        return
-    await ss_set("ei_username", name)
-    await state.clear()
-    text, kb = await ei_panel()
-    await message.answer(text, parse_mode=ParseMode.HTML, reply_markup=kb)
-
-@dp.callback_query(_ADMIN, F.data == "ei_assign")
-async def cb_ei_assign(call: CallbackQuery, state: FSMContext):
-    miss = await _ei_missing()
-    if miss:
-        await call.answer(miss, show_alert=True)
-        return
-    await call.answer()
-    await state.set_state(AutoState.assign_file)
-    await state.update_data(ama_target="easy")
-    await _edit_or_send(call, (
-        "💼 <b>Send to Easy Income</b>\n━━━━━━━━━━━━━━━━━━\n\n"
-        f"Send an <b>Excel (.xlsx)</b>, .txt or .csv file, or paste the list. Up to <b>{EI_MAX}</b> Gmails.\n\n"
-        "<b>One Gmail per row:</b>\n<code>gmail | app password</code>\nor only <code>gmail</code>, if this bot already has its App Password.\n\n"
-        "<i>Other automation waits until the list is finished. You confirm before anything is sent.</i>"), gkb([gback("ei_home")]))
-
-
 # ---------- panels ----------
 async def am_stats() -> list:
     now = datetime.utcnow()
@@ -21579,7 +20882,6 @@ async def am_panel() -> Tuple[str, InlineKeyboardMarkup]:
     unqueued = await am_count_unqueued()
     stats = await am_stats()
     gt_on = await gt_is_on()
-    ei_on, ei_busy = await ei_is_on(), await ei_batch_active()
     async with db_pool.acquire() as conn:
         gt_waiting = await conn.fetchval("SELECT COUNT(*) FROM gtask_queue WHERE status='queued'") or 0
         f_counts = {r['status']: r['n'] for r in await conn.fetch(
@@ -21624,8 +20926,7 @@ async def am_panel() -> Tuple[str, InlineKeyboardMarkup]:
         f"📥 <b>Queue:</b> <code>{counts.get('queued', 0)}</code> waiting • <code>{counts.get('selling', 0)}</code> selling\n"
         f"{selling}"
         f"🌾 <b>Gmail Farmer:</b> {farmer_gen}\n"
-        f"📤 <b>SendFarmer:</b> {farmer_send}\n"
-        f"💼 <b>Easy Income:</b> {'📤 sending your list, other selling is paused' if ei_busy else ('🟢 ON' if ei_on else '🔴 OFF')}\n\n"
+        f"📤 <b>SendFarmer:</b> {farmer_send}\n\n"
         "📊 <b>G-Miner Reviews</b>\n"
         f"<pre>{am_stats_table(stats)}</pre>\n"
         f"💸 <b>Auto-Withdraw:</b> {wd_line}\n"
@@ -21639,8 +20940,7 @@ async def am_panel() -> Tuple[str, InlineKeyboardMarkup]:
         [bbtn("💸", f"Auto-Withdraw: {'ON' if wd_on else 'OFF'}", "am_wd", "success" if wd_on else "primary"),
          bbtn("📜", "Withdraw Report", "am_wr:1", "primary")],
         [bbtn("📥", f"Queue Pending ({unqueued})", "am_qpend", "primary"), bbtn("📋", "Recent", "am_recent", "primary")],
-        [bbtn("📤", "Assign Accounts", "ama_home", "success"),
-         bbtn("💼", f"Easy Income: {'ON' if ei_on else 'OFF'}", "ei_home", "success" if ei_on else "primary")],
+        [bbtn("📤", "Assign Accounts", "ama_home", "success")],
         [bbtn("📋", f"Gtask: {'ON' if gt_on else 'OFF'}", "gt_home", "success" if gt_on else "primary")],
         [bbtn("🔄", "Refresh", "am_home", "primary")],
         [gback("back_admin_menu")],
@@ -21868,7 +21168,7 @@ async def cb_am_recent(call: CallbackQuery):
     for r in rows:
         when = fmt_dt(r['finished_at'] or r['created_at'])
         detail = f" — <i>{_esc((r['reason'] or '')[:70])}</i>" if r['reason'] and r['status'] != 'success' else ""
-        tag = {"farmer": "🌾 ", "easy": "💼 "}.get(r['target'], "")
+        tag = "🌾 " if (r['target'] or 'miner') == 'farmer' else ""
         lines.append(f"{icons.get(r['status'], '•')} {tag}<code>{_esc(r['email'] or '?')}</code> • {r['status']}{detail}\n      {when}")
     text = "📋 <b>Recent Automation Activity</b> (latest 15)\n━━━━━━━━━━━━━━━━━━\n" + ("\n".join(lines) or "<i>Nothing yet.</i>")
     await _edit_or_send(call, text, gkb([bbtn("🔄", "Refresh", "am_recent", "primary"), gback("am_home")]))
@@ -22063,9 +21363,7 @@ async def cb_am_logout_yes(call: CallbackQuery):
     await call.answer("Logging out…")
     await ss_set("am_enabled", "0")
     await ss_set("am_wd_enabled", "0")
-    await ss_set("ei_enabled", "0")
-    await ei_clear_queue()
-    async with _am_lock("chat"), _am_lock("farmer"), _am_lock("easy"):      # never cut a running sale in half (any of the three bots)
+    async with _am_lock("chat"):                      # never cut a running sale in half
         c = AM_CLIENT
         AM_CLIENT = None
         if c is not None:
@@ -26479,7 +25777,7 @@ def _search_worker_lines(h: dict) -> list:
 def _search_sale_lines(h: dict) -> list:
     out = []
     for s in h["sales"]:
-        name = {"farmer": "Gmail Farmer", "easy": "Easy Income"}.get(s['target'], "G-Miner")
+        name = "Gmail Farmer" if s['target'] == 'farmer' else "G-Miner"
         when = s['finished_at'] or s['created_at']
         out.append(f"{name}: {s['status']}" + (f" ({s['reason']})" if s['reason'] else "") + (f", {fmt_dt(when)}" if when else ""))
     for s in h["miner"]:
@@ -38375,7 +37673,6 @@ async def main():
     asyncio.create_task(reschedule_pending_giveaway_summaries())
     asyncio.create_task(pg_worker())               # Prize Giveaway: auto draw + name/bio watchdog
     asyncio.create_task(am_sale_worker())      # Automation Center: G-Miner auto-sell
-    asyncio.create_task(ei_worker())           # Automation Center: Easy Income (Gmail + App Password)
     asyncio.create_task(am_wd_worker())        # Automation Center: scheduled withdrawals
     asyncio.create_task(am_farmer_send_worker())   # Automation Center: SendFarmer (paused while farmer tasks are generated)
     asyncio.create_task(gt_worker())           # Gtask: forwards G-Miner sales to the Gtask bot after the delay
