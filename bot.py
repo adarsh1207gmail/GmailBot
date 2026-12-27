@@ -3967,6 +3967,10 @@ async def init_db():
             )
         ''')
         await conn.execute("CREATE INDEX IF NOT EXISTS ix_export_history_cmd ON export_history(cmd, id DESC)")
+        # exports made before the history existed, rebuilt from the hold markers (see exh_recover_old)
+        await conn.execute("ALTER TABLE export_history ADD COLUMN IF NOT EXISTS recovered BOOLEAN NOT NULL DEFAULT FALSE")
+        await conn.execute("ALTER TABLE export_history ADD COLUMN IF NOT EXISTS left_out INTEGER NOT NULL DEFAULT 0")
+        await conn.execute("CREATE INDEX IF NOT EXISTS ix_export_history_date ON export_history(created_at DESC, id DESC)")
         await conn.execute("CREATE INDEX IF NOT EXISTS ix_export_history_emails ON export_history USING GIN (emails)")
         await conn.execute("CREATE INDEX IF NOT EXISTS ix_holds_status_kind ON holds(status, kind)")
         await conn.execute("CREATE INDEX IF NOT EXISTS ix_holds_user ON holds(user_id)")
@@ -24866,6 +24870,100 @@ async def log_export(cmd: str, label: str, emails: list, hold_ids: list, txt_nam
         print(f"[export-history] save error ({cmd}): {e}")
         return None
 
+# ---- exports made BEFORE the history existed ----
+# Each of these commands stamped all Gmails of one export with one identical timestamp, so holds sharing a stamp = one old export.
+# (/all, /sent pending and Send All never stamped anything - their old exports can not be rebuilt.)
+EXH_OLD_MARKS = {"give": "give_exported_at", "paid": "paid_exported_at", "file": "file_exported_at",
+                 "text": "text_exported_at", "export": "export_exported_at"}
+
+def _exh_hold_type(r) -> str:
+    return "sell" if r['kind'] == 'sell' else ("rec" if r['task_type'] == 'recovery' else "2fa")
+
+async def _exh_rebuild(cmd: str, stamp_at, rows: list):
+    """Saves one old export. The files are rebuilt from the Gmail data as it is now. A Gmail rejected since then stays in the
+    address list, but its password / 2FA / App Password are left out of the files (it was not bought)."""
+    seen, items = set(), []                  # items: (type, status, values)
+    for r in rows:
+        key = normalize_gmail(r['email'])
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        items.append((_exh_hold_type(r), r['status'], {
+            "gmail": key,
+            "password": str(r['gmail_password'] or "").strip(),
+            "2fa": str(r['twofa_key'] or "").replace(" ", "").strip(),
+            "app": str(r['app_password'] or "").replace(" ", "").strip(),
+            "recovery": str(r['recovery_email'] or "").strip()}))
+    if not items:
+        return False
+    keep = [it for it in items if it[1] != 'rejected']
+    types = [t for t in GP_TYPES if any(it[0] == t for it in items)]
+    kinds = {"sell" if t == "sell" else "task" for t in types}
+    kind_label = " + ".join(x for x, k in (("Sell", "sell"), ("Task", "task")) if k in kinds)
+    if cmd in ("give", "paid"):
+        label = " + ".join(GP_TYPES[t][0] for t in types)
+        fmts = {t: await gp_get_fmt(cmd, t) for t in types}
+        low = " ".join(fmts.values()).lower()
+        if "{inbox}" in low or "{link}" in low:
+            links = await rec_inbox_links([v["recovery"] for _t, _s, v in keep])
+            for _t, _s, v in keep:
+                v["inbox"] = links.get(v["recovery"].lower(), "")
+        if "{link}" in low:
+            glinks = await gmail_inbox_links([v["gmail"] for _t, _s, v in keep if v["app"]])
+            for _t, _s, v in keep:
+                v["link"] = (glinks.get(v["gmail"], "") if v["app"] else "") or v.get("inbox", "")
+        sep = "\n\n" if any("\n" in f.strip() for f in fmts.values()) else "\n"
+        body = sep.join(gp_render(fmts[t], v) for t, _s, v in keep)
+        cols = []
+        for t in types:
+            for m in _GP_PH_RE.findall(fmts[t]):
+                c = _GP_ALIAS.get(m.lower(), m.lower())
+                if c not in cols:
+                    cols.append(c)
+        xl_rows = [tuple(v.get(c, "") for c in (cols or ["gmail", "password"])) for _t, _s, v in keep]
+    elif cmd == "file":
+        label = f"{kind_label} (App Password checked)"
+        xl_rows = [(v["gmail"], v["app"]) for _t, _s, v in keep]
+        body = "\n".join(":".join(x) for x in xl_rows)
+    else:
+        label = "Task Gmails" if cmd == "export" else f"{kind_label} (Holder + Pending)"
+        xl_rows = [(v["gmail"], v["password"], v["2fa"], v["app"]) for _t, _s, v in keep]
+        body = "\n".join(":".join(x) for x in xl_rows)
+    name = f"{cmd}_old_{len(keep)}_{stamp_at.strftime('%Y%m%d_%H%M%S')}"
+    xlsx = None
+    if keep and cmd != "text":               # /text never had an .xlsx
+        xlsx = build_simple_xlsx(xl_rows) if cmd == "file" else build_simple_xlsx(xl_rows, headers=None, sheet_name="Gmails")
+    async with db_pool.acquire() as conn:
+        await conn.execute(
+            "INSERT INTO export_history (cmd, label, count, emails, hold_ids, txt_name, txt_body, xlsx_name, xlsx_body, admin_id, created_at, recovered, left_out) "
+            "VALUES ($1, $2, $3, $4::text[], $5::int[], $6, $7, $8, $9, $10, $11, TRUE, $12)",
+            cmd, label, len(items), [it[2]["gmail"] for it in items], [r['id'] for r in rows],
+            f"{name}.txt" if keep else None, body if keep else None, f"{name}.xlsx" if xlsx else None, xlsx,
+            ADMIN_ID, stamp_at, len(items) - len(keep))
+    return True
+
+async def exh_recover_old() -> int:
+    """Start-up: adds every old export that is not in the history yet. Safe to run again - nothing is added twice."""
+    made = 0
+    for cmd, col in EXH_OLD_MARKS.items():
+        async with db_pool.acquire() as conn:
+            rows = await conn.fetch(
+                f"SELECT h.id, h.kind, h.task_type, h.status, h.email, h.gmail_password, h.twofa_key, h.app_password, h.recovery_email, "
+                f"h.{col} AS stamp FROM holds h WHERE h.{col} IS NOT NULL AND h.{col} NOT IN ("
+                f"SELECT x.{col} FROM holds x JOIN (SELECT DISTINCT unnest(hold_ids) AS hid FROM export_history WHERE cmd = $1) e ON e.hid = x.id "
+                f"WHERE x.{col} IS NOT NULL) ORDER BY h.{col}, h.id", cmd)
+        groups = {}
+        for r in rows:
+            groups.setdefault(r['stamp'], []).append(r)
+        for stamp_at, part in groups.items():
+            try:
+                made += bool(await _exh_rebuild(cmd, stamp_at, part))
+            except Exception as e:
+                print(f"[export-history] could not rebuild /{cmd} of {stamp_at}: {type(e).__name__}: {e}")
+    if made:
+        print(f"[export-history] {made} older export(s) added to the history")
+    return made
+
 async def exh_notice(target: Message, hid):
     if not hid:
         return
@@ -24880,7 +24978,7 @@ def _exh_btn_text(r) -> str:
 
 def _exh_row_text(r) -> str:
     return (f"<b>#{r['id']}</b> · {_esc(EXH_CMDS.get(r['cmd'], r['cmd']))} · {_esc(r['label'] or '-')} · "
-            f"<b>{r['count']}</b> Gmail(s)\n      {E_CAL} {fmt_dt(r['created_at'])}")
+            f"<b>{r['count']}</b> Gmail(s)\n      {E_CAL} {fmt_dt(r['created_at'])}{' · <i>older</i>' if r['recovered'] else ''}")
 
 async def exh_list_view(flt: str = "*", page: int = 0):
     flt = flt if flt in EXH_FILTERS else "*"
@@ -24891,7 +24989,7 @@ async def exh_list_view(flt: str = "*", page: int = 0):
         pages = max(1, (total + EXH_PAGE - 1) // EXH_PAGE)
         page = max(0, min(page, pages - 1))
         rows = await conn.fetch(
-            f"SELECT id, cmd, label, count, created_at FROM export_history {where} ORDER BY id DESC LIMIT {EXH_PAGE} OFFSET {page * EXH_PAGE}", *args)
+            f"SELECT id, cmd, label, count, created_at, recovered FROM export_history {where} ORDER BY created_at DESC, id DESC LIMIT {EXH_PAGE} OFFSET {page * EXH_PAGE}", *args)
     shown = "All exports" if flt == "*" else EXH_CMDS[flt]
     lines = [f"{E_DOC} <b>Export history</b>", "━━━━━━━━━━━━━━━━━━",
              f"{E_BOX} <b>{_esc(shown)}:</b> <code>{total}</code> export(s) · <code>{stats['g']}</code> Gmail(s)", ""]
@@ -24919,7 +25017,7 @@ async def exh_list_view(flt: str = "*", page: int = 0):
 async def exh_detail_view(hid: int, flt: str = "*", page: int = 0):
     async with db_pool.acquire() as conn:
         r = await conn.fetchrow(
-            "SELECT id, cmd, label, count, emails, created_at, txt_name, xlsx_name, "
+            "SELECT id, cmd, label, count, emails, created_at, txt_name, xlsx_name, recovered, left_out, "
             "txt_body IS NOT NULL AS has_t, xlsx_body IS NOT NULL AS has_x FROM export_history WHERE id = $1", hid)
     if not r:
         return None, None
@@ -24935,6 +25033,10 @@ async def exh_detail_view(hid: int, flt: str = "*", page: int = 0):
         lines += ["", "<b>Gmails in this export:</b>"] + [f"<code>{_esc(e)}</code>" for e in emails[:8]]
         if len(emails) > 8:
             lines.append(f"…and {len(emails) - 8} more (tap <b>Gmail list</b>)")
+    if r['recovered']:
+        lines += ["", f"{E_WARN} <i>Older export, made before the history existed. Its files are rebuilt from the Gmail data as it is now.</i>"]
+        if r['left_out']:
+            lines.append(f"<i>{r['left_out']} Gmail(s) were rejected since then: they are in the Gmail list, not in the files.</i>")
     lines += ["", "<i>Downloading again does not mark, move or change anything.</i>"]
     kb = InlineKeyboardBuilder()
     sizes = []
@@ -24956,7 +25058,7 @@ async def exh_search_view(gmail: str):
     key = normalize_gmail(gmail) or gmail.strip().lower()
     async with db_pool.acquire() as conn:
         rows = await conn.fetch(
-            f"SELECT id, cmd, label, count, created_at FROM export_history WHERE $1 = ANY(emails) ORDER BY id DESC LIMIT {EXH_SEARCH_LIMIT}", key)
+            f"SELECT id, cmd, label, count, created_at, recovered FROM export_history WHERE $1 = ANY(emails) ORDER BY created_at DESC, id DESC LIMIT {EXH_SEARCH_LIMIT}", key)
     lines = [f"{E_DOC} <b>Export history search</b>", "━━━━━━━━━━━━━━━━━━", f"{E_MAIL} <code>{_esc(key)}</code>", ""]
     if rows:
         lines.append(f"Found in <b>{len(rows)}</b> export(s){' (newest ' + str(EXH_SEARCH_LIMIT) + ')' if len(rows) == EXH_SEARCH_LIMIT else ''}:")
@@ -25028,7 +25130,7 @@ async def cb_export_history(call: CallbackQuery):
         elif action in ("t", "x", "g"):
             hid = int(parts[2])
             async with db_pool.acquire() as conn:
-                r = await conn.fetchrow("SELECT id, cmd, label, count, emails, created_at, txt_name, txt_body, xlsx_name, xlsx_body FROM export_history WHERE id = $1", hid)
+                r = await conn.fetchrow("SELECT id, cmd, label, count, emails, created_at, txt_name, txt_body, xlsx_name, xlsx_body, recovered FROM export_history WHERE id = $1", hid)
             if not r:
                 await call.answer("This export was not found.", show_alert=True)
                 return
@@ -25042,7 +25144,7 @@ async def cb_export_history(call: CallbackQuery):
                 await call.answer("This file is not saved for this export.", show_alert=True)
                 return
             await call.answer("Sending the file…")
-            what = "Gmail addresses only" if action == "g" else "same file as the original export"
+            what = "Gmail addresses only" if action == "g" else ("rebuilt from the current data" if r['recovered'] else "same file as the original export")
             await call.message.answer_document(
                 BufferedInputFile(data, filename=name),
                 caption=(f"{E_DOC} <b>Export #{hid}</b> · {_esc(EXH_CMDS.get(r['cmd'], r['cmd']))} · {_esc(r['label'] or '-')} · "
@@ -37250,6 +37352,10 @@ async def main():
     asyncio.create_task(dp.storage.worker())
     await bulk_jobs_resume()                     # Bulk Sell batches interrupted by a restart continue
     HTTP_SESSION = aiohttp.ClientSession()
+    try:
+        await exh_recover_old()                  # exports made before the export history existed
+    except Exception as e:
+        print(f"[export-history] recovery failed: {e}")
     asyncio.create_task(task_availability_worker())   # keeps the Get Task button green/red
     asyncio.create_task(saved_media_startup_check())  # saved videos / photos still valid in this bot?
     asyncio.create_task(fx_worker())              # live currency rates, refreshed every 24h
