@@ -1839,6 +1839,8 @@ SELL_MAX_AGE_DAYS = 0
 SELL_MIN_AGE_DAYS = 0        # minimum age in days (0 = no minimum); the age window is MIN..MAX
 
 AGE_OK, AGE_OLD, AGE_EMPTY, AGE_UNKNOWN, AGE_NEW = "ok", "old", "empty", "unknown", "new"
+AGE_LOGIN = "login"          # only from _gmail_oldest_mail_ts: Google refused the App Password
+_GMAIL_BORN = {}       # gmail -> unix time of its oldest email, kept until the sell submission is saved
 
 def sell_twofa_required() -> bool:
     """The Sell 2FA + App Password steps are asked when 'Sell 2FA' is ON, or always while a maximum age is set."""
@@ -1927,6 +1929,8 @@ def _gmail_oldest_mail_ts(email: str, app_password: str):
         return (AGE_UNKNOWN, None) if seen_any else (AGE_EMPTY, None)
     except Exception as e:
         print(f"[gmail-age] {email}: {type(e).__name__}: {e}")
+        if "AUTHENTICATIONFAILED" in str(e).upper() or "INVALID CREDENTIALS" in str(e).upper():
+            return AGE_LOGIN, None
         return AGE_UNKNOWN, None
     finally:
         if imap is not None:
@@ -1945,8 +1949,13 @@ async def check_sell_gmail_age(email: str, app_password: str):
     except Exception as e:
         print(f"[gmail-age] check failed: {e}")
         return AGE_UNKNOWN, None
+    if state == AGE_LOGIN:
+        return AGE_UNKNOWN, None
     if state != AGE_OK:
         return state, None
+    if len(_GMAIL_BORN) > 5000:
+        _GMAIL_BORN.clear()
+    _GMAIL_BORN[normalize_gmail(email)] = ts
     age_days = max(0.0, (time.time() - ts) / 86400.0)
     if SELL_MIN_AGE_DAYS > 0 and age_days < SELL_MIN_AGE_DAYS:
         return AGE_NEW, age_days
@@ -2757,6 +2766,9 @@ async def finalize_sell_submission(user_id: int, username, sell_username: str, s
                 INSERT INTO holds (kind, ref_id, user_id, username, email, gmail_password, twofa_key, app_password, amount, status, created_at, release_at, bulk_tag)
                 VALUES ('sell', $1, $2, $3, $4, $5, $6, $7, $8, 'pending_review', $9, $10, $11) RETURNING id
             ''', sell_id, user_id, username, sell_username, sell_password, twofa, app_pw, rate, datetime.utcnow(), release_at, bulk_tag)
+            born = _GMAIL_BORN.pop(sell_username, None)
+            if born:
+                await conn.execute("UPDATE holds SET gmail_born_at=$2 WHERE id=$1", hold_id, datetime.utcfromtimestamp(born))
             await conn.execute("UPDATE users SET hold_balance = COALESCE(hold_balance, 0) + $1 WHERE user_id=$2", rate, user_id)
             note = f"Sell Gmail {sell_username} #{sell_id} submitted - {HOLD_DAYS} day hold"
             if bulk_tag:
@@ -3950,6 +3962,8 @@ async def init_db():
         await conn.execute("ALTER TABLE holds ADD COLUMN IF NOT EXISTS paid_exported_at TIMESTAMP DEFAULT NULL")
         # /give (Gmails currently in the Holder): set when a Gmail was handed to the admin by /give, so it is never given twice
         await conn.execute("ALTER TABLE holds ADD COLUMN IF NOT EXISTS give_exported_at TIMESTAMP DEFAULT NULL")
+        # when the Gmail itself was created (time of its oldest email, UTC). Age filter of /give and /paid
+        await conn.execute("ALTER TABLE holds ADD COLUMN IF NOT EXISTS gmail_born_at TIMESTAMP DEFAULT NULL")
         # Export history: every Gmail export (/give, /paid, /export, /text, /file, /all, /sent pending, Send All) with its exact text + .xlsx
         await conn.execute('''
             CREATE TABLE IF NOT EXISTS export_history (
@@ -11379,6 +11393,7 @@ async def admin_cmd_list_hidden_commands(message: Message, state: FSMContext):
         f"• <code>/text</code> — Holder + Pending Gmails as <code>gmail:password:2fakey:app-password</code> lines with a summary first (each Gmail only once)\n"
         f"• <code>/give</code> — Gmails <b>currently in the Holder</b>: pick <b>2FA task | Recovery task | Sell Gmail</b>, output uses your own line format (<code>{{gmail}} {{password}} {{2fa}} {{app}} {{recovery}} {{inbox}} {{link}}</code>, change it with <b>Edit format</b>). Each Gmail only once\n"
         f"• <code>/paid</code> — same for <b>Released &amp; Paid</b> Gmails; never lists a Gmail that <code>/give</code> already gave\n"
+        f"• <code>/give 5</code> / <code>/paid sell 10-15</code> — only Gmails that are 5 days / 10 to 15 days old\n"
         f"• <code>/all</code> — <b>every</b> Gmail (Released / Pending / Holder / Rejected) as <code>gmail / pass / 2fa / app pass</code> blocks; the Gmail + App Password are checked first and only <b>valid</b> ones are given\n"
         f"• <code>/search name@gmail.com</code> — <b>everything about a Gmail</b> (up to 100 at once, or a .txt / .xlsx file)\n"
         f"• <code>/exports</code> — <b>export history</b>: every export above with date, type and count; open one to download the same .txt / .xlsx again. <code>/exports 12</code> opens #12, <code>/exports name@gmail.com</code> shows which exports had that Gmail\n\n"
@@ -24412,6 +24427,89 @@ _GP_ALIAS = {"pass": "password", "key": "2fa"}
 
 class GpState(StatesGroup):
     waiting_format = State()
+    waiting_age = State()
+
+# ---- age filter: "5" = exactly 5 days old (5.0 - 5.9), "10-15" = 10 to 15 days old. It travels inside the mode: "b~10-15" ----
+GP_AGE_WORKERS = 4
+GP_AGE_STOP = 12             # this many "no answer" from Google in a row -> stop checking, the rest waits for the next run
+_GP_AGE_RE = re.compile(r"(\d{1,5})(?:\s*(?:-|–|—|to)\s*(\d{1,5}))?\s*(?:d|days?)?", re.I)
+
+def gp_parse_age(text: str):
+    """'5' / '10-15' / '10 to 15 days' -> (lo, hi) or None."""
+    m = _GP_AGE_RE.fullmatch((text or "").strip())
+    if not m:
+        return None
+    lo = int(m.group(1))
+    hi = int(m.group(2)) if m.group(2) else lo
+    return (min(lo, hi), max(lo, hi))
+
+def gp_split_mode(mode: str) -> tuple:
+    """'b~10-15' -> ('b', (10, 15)); 'b' -> ('b', None)"""
+    base, _, a = mode.partition("~")
+    return base, (gp_parse_age(a) if a else None)
+
+def gp_join_mode(base: str, age) -> str:
+    return f"{base}~{age[0]}-{age[1]}" if age else base
+
+def gp_age_text(age) -> str:
+    return f"{age[0]} day{'s' if age[0] != 1 else ''}" if age[0] == age[1] else f"{age[0]}-{age[1]} days"
+
+def _gp_age_sql(age, alias: str = "h") -> str:
+    """A task Gmail is new when it is submitted, so its age runs from there. A sold one needs its real creation time."""
+    if not age:
+        return "TRUE"
+    lo, hi = int(age[0]), int(age[1])
+    born = f"COALESCE({alias}.gmail_born_at, CASE WHEN {alias}.kind = 'sell' THEN NULL ELSE {alias}.created_at END)"
+    return f"FLOOR(EXTRACT(EPOCH FROM ((now() AT TIME ZONE 'UTC') - {born})) / 86400) BETWEEN {lo} AND {hi}"
+
+def _gp_age_missing_sql(age, alias: str = "h") -> str:
+    """Sold Gmails whose age is not known yet and could match (already in the bot longer than the maximum = too old, no check needed)."""
+    return (f"{alias}.kind = 'sell' AND {alias}.gmail_born_at IS NULL AND "
+            f"{alias}.created_at > (now() AT TIME ZONE 'UTC') - INTERVAL '{int(age[1]) + 1} days'")
+
+async def gp_fill_ages(target: Message, cmd: str, ttype: str, age) -> dict:
+    """Reads the missing ages (once per Gmail, then saved). -> {"failed": could not be read, "left": not checked, Google gave no answer}"""
+    async with db_pool.acquire() as conn:
+        rows = await conn.fetch(f"SELECT h.id, h.email, h.app_password FROM holds h WHERE {_gp_where(cmd, ttype)} AND {_gp_age_missing_sql(age)} ORDER BY h.id")
+    out = {"failed": 0, "left": 0}
+    if not rows:
+        return out
+    card = await target.answer(f"{E_TIME} <b>Checking the age of {len(rows)} Gmail(s)...</b>\nThis is needed only once per Gmail.", parse_mode=ParseMode.HTML)
+    todo, done, silent, shown = list(reversed(rows)), 0, 0, time.monotonic()
+
+    async def worker():
+        nonlocal done, silent, shown
+        while todo and silent < GP_AGE_STOP:
+            r = todo.pop()
+            app = clean_app_password(r['app_password'])
+            state, ts = AGE_LOGIN, None
+            if valid_app_password(app):
+                try:
+                    state, ts = await run_net_check(_gmail_oldest_mail_ts, normalize_gmail(r['email']), app, timeout=30.0)
+                except Exception as e:
+                    print(f"[gp-age] {r['email']}: {type(e).__name__}: {e}")
+                    state = AGE_UNKNOWN
+                silent = silent + 1 if state == AGE_UNKNOWN else 0
+            if state == AGE_OK and ts:
+                async with db_pool.acquire() as conn:
+                    await conn.execute("UPDATE holds SET gmail_born_at=$2 WHERE id=$1", r['id'], datetime.utcfromtimestamp(ts))
+            else:
+                out["failed"] += 1
+            done += 1
+            if time.monotonic() - shown > 8:
+                shown = time.monotonic()
+                try:
+                    await card.edit_text(f"{E_TIME} <b>Checking Gmail ages:</b> <code>{done}</code> / <code>{len(rows)}</code>", parse_mode=ParseMode.HTML)
+                except Exception:
+                    pass
+
+    await asyncio.gather(*(worker() for _ in range(GP_AGE_WORKERS)))
+    out["left"] = len(todo)
+    try:
+        await card.edit_text(f"{E_OK} <b>Ages checked:</b> <code>{done - out['failed']}</code> of <code>{len(rows)}</code>", parse_mode=ParseMode.HTML)
+    except Exception:
+        pass
+    return out
 
 def _gp_cmd_title(cmd: str) -> str:
     return "Give - Gmails in the Holder" if cmd == 'give' else "Paid - Released & Paid Gmails"
@@ -24436,33 +24534,50 @@ def _gp_where(cmd: str, ttype: str, alias: str = "h") -> str:
     # /paid: released AND not exported by /paid AND not already exported by /give
     return f"{alias}.status = 'released' AND {alias}.paid_exported_at IS NULL AND {alias}.give_exported_at IS NULL AND {sec}"
 
-async def gp_counts(cmd: str) -> dict:
+async def gp_counts(cmd: str, age=None) -> dict:
     out = {}
     async with db_pool.acquire() as conn:
         for t in GP_TYPES:
-            out[t] = await conn.fetchval(f"SELECT COUNT(*) FROM holds h WHERE {_gp_where(cmd, t)}") or 0
+            out[t] = await conn.fetchval(f"SELECT COUNT(*) FROM holds h WHERE {_gp_where(cmd, t)} AND {_gp_age_sql(age)}") or 0
+        out['unknown'] = (await conn.fetchval(f"SELECT COUNT(*) FROM holds h WHERE {_gp_where(cmd, 'sell')} AND {_gp_age_missing_sql(age)}") or 0) if age else 0
     return out
 
 async def gp_picker(cmd: str, mode: str):
-    counts = await gp_counts(cmd)
+    _base, age = gp_split_mode(mode)
+    counts = await gp_counts(cmd, age)
     what = "currently in the Holder" if cmd == 'give' else "Released &amp; Paid"
     extra = "" if cmd == 'give' else "\n<i>Gmails already exported by /give are never listed here.</i>"
+    if counts['unknown']:
+        extra = f"\n<i>{counts['unknown']} more Sell Gmail(s) have no known age yet: tap Sell Gmail and they are checked first.</i>" + extra
     text = (f"{E_UP} <b>/{cmd}</b> — {what} Gmails\n━━━━━━━━━━━━━━━━━━\n"
+            + (f"{E_CAL} <b>Age:</b> {gp_age_text(age)} old\n\n" if age else "") +
             f"Choose which type to export (each Gmail is given only once):\n\n"
             f"• 2FA task: <b>{counts['2fa']}</b>\n• Recovery task: <b>{counts['rec']}</b>\n• Sell Gmail: <b>{counts['sell']}</b>{extra}")
     kb = InlineKeyboardBuilder()
     for t, (label, _s) in GP_TYPES.items():
         icon = '5310278924616356636' if t == 'rec' else None
         _kb_btn(kb, f"{label} ({counts[t]})", icon=icon, callback_data=f"gp:{cmd}:{t}:{mode}")
+    if age:
+        kb.button(text="✖️ Remove age filter", callback_data=f"gpm:{cmd}:{_base}")
     kb.button(text="✏️ Edit format", callback_data=f"gpem:{cmd}:{mode}")
     kb.button(text=f"Export history (/{cmd})", callback_data=f"exh:l:{cmd}:0")
-    kb.adjust(1, 1, 1, 1, 1)
+    kb.adjust(1)
     return text, kb.as_markup()
 
 async def gp_run(target: Message, cmd: str, ttype: str, mode: str):
     """Builds the export for one type. mode: t = text, x = xlsx, b = both. Marks every given Gmail so it never comes twice."""
+    mode, age = gp_split_mode(mode)
     fmt = await gp_get_fmt(cmd, ttype)
-    where = _gp_where(cmd, ttype)
+    note = ""
+    if age:
+        miss = await gp_fill_ages(target, cmd, ttype, age)
+        if miss["failed"]:
+            note += f"\n{E_WARN} {miss['failed']} Gmail(s) left out: their age could not be read (App Password or Google did not answer)."
+        if miss["left"]:
+            note += f"\n{E_WARN} {miss['left']} Gmail(s) not checked: Google stopped answering. Run it again later."
+        if note:
+            note += " They were not marked as given."
+    where = f"{_gp_where(cmd, ttype)} AND {_gp_age_sql(age)}"
     async with db_pool.acquire() as conn:
         rows = await conn.fetch(
             f"SELECT h.id, h.email, h.gmail_password, h.twofa_key, h.app_password, h.recovery_email FROM holds h WHERE {where} ORDER BY h.id ASC")
@@ -24499,11 +24614,11 @@ async def gp_run(target: Message, cmd: str, ttype: str, mode: str):
         _glinks = await gmail_inbox_links([it[1]["gmail"] for it in items if it[1]["app"]])
         for it in items:
             it[1]["link"] = (_glinks.get(it[1]["gmail"], "") if it[1]["app"] else "") or it[1].get("inbox", "")
-    label = GP_TYPES[ttype][0]
+    label = GP_TYPES[ttype][0] + (f" · {gp_age_text(age)} old" if age else "")
     if not items:
-        await target.answer(f"{E_EMPTY} <b>No new {label} Gmail to give.</b>", parse_mode=ParseMode.HTML)
+        await target.answer(f"{E_EMPTY} <b>No new {label} Gmail to give.</b>{note}", parse_mode=ParseMode.HTML)
         return
-    stamp = datetime.utcnow().strftime("%Y%m%d_%H%M%S")
+    stamp = (f"age{age[0]}-{age[1]}_" if age else "") + datetime.utcnow().strftime("%Y%m%d_%H%M%S")
     blocks = [gp_render(fmt, it[1]) for it in items]
     sep = "\n\n" if "\n" in fmt.strip() else "\n"
     if mode in ("t", "b"):
@@ -24524,7 +24639,7 @@ async def gp_run(target: Message, cmd: str, ttype: str, mode: str):
                 await target.answer("<pre>" + sep.join(ch) + "</pre>", parse_mode=ParseMode.HTML)
                 await asyncio.sleep(0.4)
     cols = [(_GP_ALIAS.get(m.lower(), m.lower())) for m in _GP_PH_RE.findall(fmt)] or ["gmail", "password"]
-    xlsx_bytes = build_simple_xlsx([tuple(it[1].get(c, "") for c in cols) for it in items], headers=None, sheet_name=label[:30])
+    xlsx_bytes = build_simple_xlsx([tuple(it[1].get(c, "") for c in cols) for it in items], headers=None, sheet_name=GP_TYPES[ttype][0][:30])
     if mode in ("x", "b"):
         await target.answer_document(BufferedInputFile(xlsx_bytes, filename=f"{cmd}_{ttype}_{len(items)}_{stamp}.xlsx"))
     if cmd == 'give':
@@ -24534,6 +24649,8 @@ async def gp_run(target: Message, cmd: str, ttype: str, mode: str):
     hid = await log_export(cmd, label, [it[1]["gmail"] for it in items], [it[0] for it in items],
                            f"{cmd}_{ttype}_{len(items)}_{stamp}.txt", sep.join(blocks),
                            f"{cmd}_{ttype}_{len(items)}_{stamp}.xlsx", xlsx_bytes)
+    if note:
+        await target.answer(note.strip(), parse_mode=ParseMode.HTML)
     await exh_notice(target, hid)
 
 _GP_LOCKS = {}
@@ -24553,16 +24670,21 @@ async def gp_run_locked(target: Message, cmd: str, ttype: str, mode: str):
 async def _gp_command(message: Message, command: CommandObject, state: FSMContext, cmd: str):
     if message.from_user.id != ADMIN_ID:
         return
-    tokens = [t for t in (command.args or "").strip().lower().split() if t]
+    args = re.sub(r"(?<=\d)\s*(?:-|–|—|\bto\b)\s*(?=\d)", "-", (command.args or "").strip().lower())       # "10 - 15", "10 to 15" -> "10-15"
+    args = re.sub(r"(?<=\d)\s*days?\b", "", re.sub(r"\bage\b[\s:=]*", " ", args))
+    tokens = [t for t in args.split() if t]
+    ages = [a for a in (gp_parse_age(t) for t in tokens) if a]
+    tokens = [t for t in tokens if not gp_parse_age(t)]
     tmap = {"2fa": "2fa", "task": "2fa", "rec": "rec", "recovery": "rec", "sell": "sell"}
     mmap = {"text": "t", "txt": "t", "xlsx": "x", "excel": "x", "both": "b"}
-    if any(t not in tmap and t not in mmap for t in tokens):
+    if len(ages) > 1 or any(t not in tmap and t not in mmap for t in tokens):
         await message.answer(
             f"{E_WARN} <b>Usage:</b>\n<code>/{cmd}</code> — pick 2FA task | Recovery task | Sell Gmail\n"
             f"<code>/{cmd} 2fa</code> / <code>/{cmd} recovery</code> / <code>/{cmd} sell</code> — skip the picker\n"
+            f"<code>/{cmd} 5</code> — only Gmails 5 days old\n<code>/{cmd} sell 10-15</code> — only Sell Gmails 10 to 15 days old\n"
             f"Add <code>text</code> or <code>xlsx</code> to get only text or only a spreadsheet.", parse_mode=ParseMode.HTML)
         return
-    mode = next((mmap[t] for t in tokens if t in mmap), "b")
+    mode = gp_join_mode(next((mmap[t] for t in tokens if t in mmap), "b"), ages[0] if ages else None)
     types = [tmap[t] for t in tokens if t in tmap]
     await state.clear()
     if len(set(types)) == 1:
@@ -24582,7 +24704,7 @@ async def admin_give_command(message: Message, command: CommandObject, state: FS
     await _gp_command(message, command, state, 'give')
 
 @dp.callback_query(F.data.startswith("gp:"))
-async def cb_gp_pick(call: CallbackQuery):
+async def cb_gp_pick(call: CallbackQuery, state: FSMContext):
     if call.from_user.id != ADMIN_ID:
         await call.answer()
         return
@@ -24591,6 +24713,27 @@ async def cb_gp_pick(call: CallbackQuery):
         assert cmd in GP_DEFAULT_FMT and ttype in GP_TYPES
     except Exception:
         await call.answer()
+        return
+    await state.clear()
+    if "~" not in mode:             # type chosen -> now ask for the age
+        await call.answer()
+        n = (await gp_counts(cmd))[ttype]
+        if not n:
+            await call.message.answer(f"{E_EMPTY} <b>No new {GP_TYPES[ttype][0]} Gmail to give.</b>", parse_mode=ParseMode.HTML)
+            return
+        await state.set_state(GpState.waiting_age)
+        await state.update_data(gp_cmd=cmd, gp_type=ttype, gp_mode=mode)
+        kb = InlineKeyboardBuilder()
+        kb.button(text=f"All ages ({n})", callback_data=f"gp:{cmd}:{ttype}:{mode}~all", style="success")
+        kb.button(text="⬅️ Back", callback_data=f"gpm:{cmd}:{mode}")
+        kb.adjust(1)
+        text = (f"{E_CAL} <b>/{cmd} — {GP_TYPES[ttype][0]}</b>\n━━━━━━━━━━━━━━━━━━\n<b>Which age?</b> Send the days:\n\n"
+                "• <code>5</code> — exactly 5 days old\n• <code>10-15</code> — 10 to 15 days old\n\nor tap <b>All ages</b>.\n\n<i>"
+                + ("The real age of the account." if ttype == 'sell' else "Counted from the day it was submitted, because it was new then.") + "</i>")
+        try:
+            await call.message.edit_text(text, parse_mode=ParseMode.HTML, reply_markup=kb.as_markup())
+        except TelegramBadRequest:
+            await call.message.answer(text, parse_mode=ParseMode.HTML, reply_markup=kb.as_markup())
         return
     await call.answer("Preparing…")
     await gp_run_locked(call.message, cmd, ttype, mode)
@@ -24607,6 +24750,18 @@ async def cb_gp_menu(call: CallbackQuery, state: FSMContext):
         await call.message.edit_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
     except TelegramBadRequest:
         pass
+
+@dp.message(GpState.waiting_age, F.text, ~F.text.startswith("/"), ~F.text.in_(MENU_BUTTONS))
+async def process_gp_age(message: Message, state: FSMContext):
+    if message.from_user.id != ADMIN_ID:
+        return
+    age = gp_parse_age(message.text)
+    if not age:
+        await message.answer(f"{E_WARN} Send a number like <code>5</code> or a period like <code>10-15</code>.", parse_mode=ParseMode.HTML)
+        return
+    data = await state.get_data()
+    await state.clear()
+    await gp_run_locked(message, data["gp_cmd"], data["gp_type"], gp_join_mode(data["gp_mode"], age))
 
 @dp.callback_query(F.data.startswith("gpem:"))
 async def cb_gp_edit_menu(call: CallbackQuery):
