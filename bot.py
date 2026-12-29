@@ -5752,9 +5752,10 @@ async def reviews_dashboard_view():
         kb.button(text=f"Sell Gmail ({sell_count})", icon_custom_emoji_id="5377548235709619284", callback_data="admin_view_pending_sells", style="primary")
         kb.button(text=f"Task Gmail ({task_count})", icon_custom_emoji_id="5197269100878907942", callback_data="admin_view_pending_tasks", style="primary")
         kb.button(text=f"Recovery Gmail ({rec_count})", icon_custom_emoji_id="5310278924616356636", callback_data="admin_view_pending_recovery", style="primary")
+        kb.button(text="Check now", icon_custom_emoji_id=pe_id("🔍") or None, callback_data="rev_checknow", style="primary")
     kb.button(**bk("⛔", "Bulk Reject"), callback_data="grp_run:Bulk Reject", style="danger")
     kb.button(text="Penaltize", icon_custom_emoji_id="5420323339723881652", callback_data="grp_run:Penaltize", style="danger")
-    kb.adjust(*( [2, 1, 2] if total else [2] ))
+    kb.adjust(*( [2, 1, 1, 2] if total else [2] ))
     return text, kb.as_markup()
 
 
@@ -13599,6 +13600,199 @@ async def cb_hold_checknow_go(call: CallbackQuery):
     kb = InlineKeyboardBuilder()
     kb.button(text="Holder", icon_custom_emoji_id="5472027899789843495", callback_data="back_holder", style="primary")
     await _edit_or_send(call, "\n".join(lines), kb.as_markup())
+
+# ---------- CHECK NOW (Pending Reviews): checks every Pending Review Gmail now, rejects the changed ones ----------
+# Good ones stay in Pending Reviews; the result has a button that sends them to the Holder. Gmails a worker is checking
+# or that Automation is selling / has sold are left alone.
+_REV_CHECK = {"running": False, "stop": False}
+_REV_CHECK_GOOD = {}                          # token -> hold ids found good by the last checks (for "Send to the Holder")
+_REV_SKIP_SQL = ("(h.wk_claimed_by IS NOT NULL OR EXISTS (SELECT 1 FROM auto_sales a WHERE a.hold_id = h.id "
+                 "AND a.status IN ('selling', 'success')))")
+
+
+@dp.callback_query(F.data == "rev_checknow")
+async def cb_rev_checknow(call: CallbackQuery):
+    """Step 1: what will happen + confirm."""
+    if call.from_user.id != ADMIN_ID:
+        await call.answer()
+        return
+    async with db_pool.acquire() as conn:
+        n = await conn.fetchval(f"SELECT COUNT(*) FROM holds h WHERE h.status='pending_review' AND NOT {_REV_SKIP_SQL}") or 0
+        busy = await conn.fetchval(f"SELECT COUNT(*) FROM holds h WHERE h.status='pending_review' AND {_REV_SKIP_SQL}") or 0
+    if not n:
+        await call.answer("Nothing in Pending Reviews to check." + (f" {busy} are with a worker / Automation." if busy else ""),
+                          show_alert=True)
+        return
+    await call.answer()
+    kb = InlineKeyboardBuilder()
+    kb.button(text=f"Yes, check all {n}", icon_custom_emoji_id=ICON_OK, callback_data="rev_checknow_go", style="success")
+    kb.button(text="Back", icon_custom_emoji_id=ICON_BACK, callback_data="back_pending_reviews")
+    kb.adjust(1)
+    await _edit_or_send(call,
+        f"{tg('5395444784611480792', '📥')} <b>Check Pending Reviews now?</b>\n━━━━━━━━━━━━━━━━━━\n"
+        f"All <code>{n}</code> Gmail(s) in Pending Reviews are checked right now with the same checks as the Holder "
+        f"(Holder check: {holder_check_label()}).\n\n"
+        f"<blockquote>{E_NO} Changed ones are <b>rejected</b> and the user is told the reason.\n"
+        f"{E_OK} Good ones <b>stay in Pending Reviews</b> - after the check you can send them to the Holder with one tap.\n"
+        f"{E_WARN} Ones that can't be checked right now stay in Pending Reviews too.</blockquote>"
+        + (f"\n<i>{busy} Gmail(s) a worker is checking or Automation is selling are left alone.</i>" if busy else ""),
+        kb.as_markup())
+
+
+@dp.callback_query(F.data == "rev_checknow_stop")
+async def cb_rev_checknow_stop(call: CallbackQuery):
+    if call.from_user.id != ADMIN_ID:
+        await call.answer()
+        return
+    if _REV_CHECK["running"]:
+        _REV_CHECK["stop"] = True
+        await call.answer("⏹ Stopping after the current Gmail…")
+    else:
+        await call.answer()
+
+
+@dp.callback_query(F.data == "rev_checknow_go")
+async def cb_rev_checknow_go(call: CallbackQuery):
+    if call.from_user.id != ADMIN_ID:
+        await call.answer()
+        return
+    if _REV_CHECK["running"]:
+        await call.answer("⏳ A Pending Reviews check is running right now.", show_alert=True)
+        return
+    await call.answer("Checking…")
+    _REV_CHECK.update(running=True, stop=False)
+    good, unverified, rejected, gone = [], [], [], 0
+    total = done = 0
+    stop_kb = InlineKeyboardBuilder()
+    stop_kb.button(text="Stop", icon_custom_emoji_id=ICON_BACK, callback_data="rev_checknow_stop", style="danger")
+    try:
+        async with db_pool.acquire() as conn:
+            rows = await conn.fetch(
+                "SELECT h.id, h.kind, h.ref_id, h.email, h.app_password, h.task_type, h.recovery_id, h.rec_verified_at "
+                f"FROM holds h WHERE h.status='pending_review' AND NOT {_REV_SKIP_SQL} ORDER BY h.id ASC")
+        total = len(rows)
+        last_edit = 0.0
+
+        async def progress(n_done: int):
+            nonlocal last_edit
+            if time.time() - last_edit < 2.5 and n_done < total:
+                return
+            last_edit = time.time()
+            bar = "▰" * int(10 * n_done / max(total, 1)) + "▱" * (10 - int(10 * n_done / max(total, 1)))
+            try:
+                await call.message.edit_text(
+                    f"{tg('5382194935057372936', '⏳')} <b>Checking Pending Reviews… {n_done}/{total}</b>\n{bar}\n\n"
+                    f"{E_OK} Good: <code>{len(good)}</code>   {E_NO} Rejected: <code>{len(rejected)}</code>   "
+                    f"{E_WARN} Not checked: <code>{len(unverified)}</code>",
+                    parse_mode=ParseMode.HTML, reply_markup=stop_kb.as_markup())
+            except Exception:
+                pass
+
+        await progress(0)
+        for r in rows:
+            if _REV_CHECK["stop"]:
+                break
+            hid = r['id']
+            async with db_pool.acquire() as conn:      # handled meanwhile (card, worker, Automation) -> left alone
+                still = await conn.fetchval(f"SELECT 1 FROM holds h WHERE h.id=$1 AND h.status='pending_review' AND NOT {_REV_SKIP_SQL}", hid)
+            if not still:
+                gone += 1
+            else:
+                why = []
+                try:
+                    if r['task_type'] == 'recovery':
+                        errors, unv, why = await holder_precheck_recovery_detailed(r)
+                    else:
+                        errors, unv, why = await holder_precheck_detailed(r['email'], r['app_password'])
+                except Exception as e:
+                    print(f"Reviews check-now error (hold #{hid}): {e}")
+                    errors, unv, why = [], True, [f"Check error - {type(e).__name__}"]
+                row = (hid, r['kind'], r['ref_id'], r['email'] or '')
+                if errors:
+                    reason = errors[0]
+                    try:
+                        rh = await reject_hold(hid, reason)
+                    except Exception as e:
+                        print(f"Reviews check-now reject error (hold #{hid}): {e}")
+                        rh = None
+                    if rh:
+                        rejected.append(row + (reason + (f" ({why[0]})" if why else ""),))
+                        try:
+                            notify_hold_rejected(rh, reason)
+                        except Exception as e:
+                            print(f"Reviews check-now notify error (hold #{hid}): {e}")
+                    else:
+                        gone += 1
+                elif unv:
+                    unverified.append(row + ("; ".join(why) if why else "could not be verified right now",))
+                else:
+                    good.append(row)
+            done += 1
+            await progress(done)
+            await asyncio.sleep(0.05)
+    finally:
+        _REV_CHECK["running"] = False
+
+    stopped = done < total
+    lines = [f"{tg('5395444784611480792', '📥')} <b>Pending Reviews check {'stopped' if stopped else 'finished'}</b>", "━━━━━━━━━━━━━━━━━━",
+             f"{E_STATS} <b>Checked:</b> <code>{done - gone}</code>" + (f" of <code>{total}</code>" if stopped else ""),
+             f"{E_OK} <b>Good - still in Pending Reviews:</b> <code>{len(good)}</code>",
+             f"{E_NO} <b>Rejected:</b> <code>{len(rejected)}</code>"]
+    if unverified:
+        lines.append(f"{E_WARN} <b>Could not be checked now - kept:</b> <code>{len(unverified)}</code>")
+    if gone:
+        lines.append(f"➖ <b>Handled meanwhile (card / worker / Automation):</b> <code>{gone}</code>")
+    for title, items in ((f"{E_NO} <b>Rejected:</b>", rejected), (f"{E_WARN} <b>Not checked (kept):</b>", unverified)):
+        if items:
+            lines += ["", title]
+            for _hid, kind, ref_id, em, reason in items[:20]:
+                lines.append(f"• {hold_kind_label(kind)} #{ref_id} <code>{_esc(em)}</code>\n   <i>{_esc(reason)}</i>")
+            if len(items) > 20:
+                lines.append(f"<i>…and {len(items) - 20} more</i>")
+    lines.append("\n<i>Nothing was sent to the Holder.</i>")
+    kb = InlineKeyboardBuilder()
+    if good:
+        token = secrets.token_hex(4)
+        if len(_REV_CHECK_GOOD) > 20:
+            _REV_CHECK_GOOD.clear()
+        _REV_CHECK_GOOD[token] = [g[0] for g in good]
+        kb.button(text=f"Send the {len(good)} good ones to the Holder", icon_custom_emoji_id="5472027899789843495",
+                  callback_data=f"rev_chk_send:{token}", style="success")
+    kb.button(text="Reviews", icon_custom_emoji_id="5395444784611480792", callback_data="back_pending_reviews", style="primary")
+    kb.adjust(1)
+    await _edit_or_send(call, "\n".join(lines), kb.as_markup())
+
+
+@dp.callback_query(F.data.startswith("rev_chk_send:"))
+async def cb_rev_check_send(call: CallbackQuery):
+    """Sends the Gmails the last check found good to the Holder (only those still in Pending Reviews)."""
+    if call.from_user.id != ADMIN_ID:
+        await call.answer()
+        return
+    ids = _REV_CHECK_GOOD.pop(call.data.split(":", 1)[1], None)
+    if not ids:
+        await call.answer("This list has expired - run Check now again.", show_alert=True)
+        return
+    await call.answer("Sending to the Holder…")
+    moved = {'sell': [], 'task': [], 'recovery': []}
+    async with db_pool.acquire() as conn:
+        for hid in ids:
+            h = await move_hold_to_holder(conn, hid)
+            if h:
+                moved['recovery' if h['kind'] == 'task' and h.get('task_type') == 'recovery' else h['kind']].append(h)
+    try:
+        await call.message.edit_reply_markup(reply_markup=None)
+    except Exception:
+        pass
+    n = sum(len(v) for v in moved.values())
+    if not n:
+        await call.message.answer(f"{E_EMPTY} <b>Nothing left to send - they were all handled meanwhile.</b>", parse_mode=ParseMode.HTML)
+        return
+    for kind, items in moved.items():
+        if items:
+            await post_moved_credentials(call.message, kind, items)
+    if n < len(ids):
+        await call.message.answer(f"➖ {len(ids) - n} were handled meanwhile and were not moved.", parse_mode=ParseMode.HTML)
 
 
 @dp.callback_query(F.data == "hold_autorel")
