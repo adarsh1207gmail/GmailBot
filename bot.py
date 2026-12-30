@@ -24662,10 +24662,10 @@ def _gp_age_missing_sql(age, alias: str = "h") -> str:
     return (f"{alias}.kind = 'sell' AND {alias}.gmail_born_at IS NULL AND "
             f"{alias}.created_at > (now() AT TIME ZONE 'UTC') - INTERVAL '{int(age[1]) + 1} days'")
 
-async def gp_fill_ages(target: Message, cmd: str, ttype: str, age, incl_file: bool = False) -> dict:
+async def gp_fill_ages(target: Message, cmd: str, ttype: str, age, only_file: bool = False) -> dict:
     """Reads the missing ages (once per Gmail, then saved). -> {"failed": could not be read, "left": not checked, Google gave no answer}"""
     async with db_pool.acquire() as conn:
-        rows = await conn.fetch(f"SELECT h.id, h.email, h.app_password FROM holds h WHERE {_gp_where(cmd, ttype, incl_file=incl_file)} AND {_gp_age_missing_sql(age)} ORDER BY h.id")
+        rows = await conn.fetch(f"SELECT h.id, h.email, h.app_password FROM holds h WHERE {_gp_where(cmd, ttype, only_file=only_file)} AND {_gp_age_missing_sql(age)} ORDER BY h.id")
     out = {"failed": 0, "left": 0}
     if not rows:
         return out
@@ -24722,30 +24722,30 @@ def gp_render(fmt: str, vals: dict) -> str:
         return vals.get(_GP_ALIAS.get(k, k), "")
     return _GP_PH_RE.sub(sub, fmt)
 
-async def gp_incl_file(cmd: str) -> bool:
-    """When ON, /give and /paid also export Gmails already given out by /file (default OFF = skip them)."""
-    return (await ss_get(f"gp_incl_file_{cmd}")) == "1"
+async def gp_only_file(cmd: str) -> bool:
+    """When ON, /give and /paid show and export ONLY the Gmails that were given out by /file. OFF = normal."""
+    return (await ss_get(f"gp_only_file_{cmd}")) == "1"
 
-def _gp_where(cmd: str, ttype: str, alias: str = "h", incl_file: bool = False) -> str:
+def _gp_where(cmd: str, ttype: str, alias: str = "h", only_file: bool = False) -> str:
     sec = hold_section_sql(GP_TYPES[ttype][1], alias)
-    fx = "" if incl_file else f" AND {alias}.file_exported_at IS NULL"      # skip Gmails already given by /file, unless the toggle is ON
+    fx = f" AND {alias}.file_exported_at IS NOT NULL" if only_file else ""      # ON: only Gmails already given by /file
     if cmd == 'give':
         return f"{alias}.status = 'in_holder' AND {alias}.give_exported_at IS NULL{fx} AND {sec}"
     # /paid: released AND not exported by /paid AND not already exported by /give
     return f"{alias}.status = 'released' AND {alias}.paid_exported_at IS NULL AND {alias}.give_exported_at IS NULL{fx} AND {sec}"
 
-async def gp_counts(cmd: str, age=None, incl_file: bool = False) -> dict:
+async def gp_counts(cmd: str, age=None, only_file: bool = False) -> dict:
     out = {}
     async with db_pool.acquire() as conn:
         for t in GP_TYPES:
-            out[t] = await conn.fetchval(f"SELECT COUNT(*) FROM holds h WHERE {_gp_where(cmd, t, incl_file=incl_file)} AND {_gp_age_sql(age)}") or 0
-        out['unknown'] = (await conn.fetchval(f"SELECT COUNT(*) FROM holds h WHERE {_gp_where(cmd, 'sell', incl_file=incl_file)} AND {_gp_age_missing_sql(age)}") or 0) if age else 0
+            out[t] = await conn.fetchval(f"SELECT COUNT(*) FROM holds h WHERE {_gp_where(cmd, t, only_file=only_file)} AND {_gp_age_sql(age)}") or 0
+        out['unknown'] = (await conn.fetchval(f"SELECT COUNT(*) FROM holds h WHERE {_gp_where(cmd, 'sell', only_file=only_file)} AND {_gp_age_missing_sql(age)}") or 0) if age else 0
     return out
 
 async def gp_confirm_view(cmd: str, ttype: str, mode: str):
     """After the age is chosen: show how many are ready + Export all / Custom amount."""
     base, age = gp_split_mode(mode)
-    counts = await gp_counts(cmd, age, incl_file=await gp_incl_file(cmd))
+    counts = await gp_counts(cmd, age, only_file=await gp_only_file(cmd))
     n = counts.get(ttype, 0)
     unknown = counts.get('unknown', 0) if age else 0
     word = "release" if cmd == 'paid' else "give"
@@ -24770,10 +24770,12 @@ async def gp_confirm_view(cmd: str, ttype: str, mode: str):
 
 async def gp_picker(cmd: str, mode: str):
     _base, age = gp_split_mode(mode)
-    incl_file = await gp_incl_file(cmd)
-    counts = await gp_counts(cmd, age, incl_file=incl_file)
+    only_file = await gp_only_file(cmd)
+    counts = await gp_counts(cmd, age, only_file=only_file)
     what = "currently in the Holder" if cmd == 'give' else "Released &amp; Paid"
     extra = "" if cmd == 'give' else "\n<i>Gmails already exported by /give are never listed here.</i>"
+    if only_file:
+        extra = "\n<i>📁 Only Gmails already given out by /file are shown.</i>" + extra
     if counts['unknown']:
         extra = f"\n<i>{counts['unknown']} more Sell Gmail(s) have no known age yet: tap Sell Gmail and they are checked first.</i>" + extra
     text = (f"{E_UP} <b>/{cmd}</b> — {what} Gmails\n━━━━━━━━━━━━━━━━━━\n"
@@ -24786,7 +24788,7 @@ async def gp_picker(cmd: str, mode: str):
         _kb_btn(kb, f"{label} ({counts[t]})", icon=icon, callback_data=f"gp:{cmd}:{t}:{mode}")
     if age:
         kb.button(text="✖️ Remove age filter", callback_data=f"gpm:{cmd}:{_base}")
-    kb.button(text=f"📁 /file-given Gmails: {'ON (included)' if incl_file else 'OFF (skipped)'}", callback_data=f"gpfile:{cmd}:{mode}")
+    kb.button(text=f"📁 Only /file-given: {'ON' if only_file else 'OFF'}", callback_data=f"gpfile:{cmd}:{mode}")
     kb.button(text="✏️ Edit format", callback_data=f"gpem:{cmd}:{mode}")
     kb.button(text=f"Export history (/{cmd})", callback_data=f"exh:l:{cmd}:0")
     kb.adjust(1)
@@ -24797,25 +24799,24 @@ async def gp_run(target: Message, cmd: str, ttype: str, mode: str, limit: int = 
     the rest stay for next time. Marks every given Gmail so it never comes twice."""
     mode, age = gp_split_mode(mode)
     fmt = await gp_get_fmt(cmd, ttype)
-    incl_file = await gp_incl_file(cmd)
+    only_file = await gp_only_file(cmd)
     note = ""
     if age:
-        miss = await gp_fill_ages(target, cmd, ttype, age, incl_file=incl_file)
+        miss = await gp_fill_ages(target, cmd, ttype, age, only_file=only_file)
         if miss["failed"]:
             note += f"\n{E_WARN} {miss['failed']} Gmail(s) left out: their age could not be read (App Password or Google did not answer)."
         if miss["left"]:
             note += f"\n{E_WARN} {miss['left']} Gmail(s) not checked: Google stopped answering. Run it again later."
         if note:
             note += " They were not marked as given."
-    where = f"{_gp_where(cmd, ttype, incl_file=incl_file)} AND {_gp_age_sql(age)}"
-    fx = "" if incl_file else " OR file_exported_at IS NOT NULL"       # also dedup against /file-given (dot-variants), unless the toggle is ON
+    where = f"{_gp_where(cmd, ttype, only_file=only_file)} AND {_gp_age_sql(age)}"
     async with db_pool.acquire() as conn:
         rows = await conn.fetch(
             f"SELECT h.id, h.email, h.gmail_password, h.twofa_key, h.app_password, h.recovery_email FROM holds h WHERE {where} ORDER BY h.id ASC")
         if cmd == 'give':
-            given_rows = await conn.fetch(f"SELECT email FROM holds WHERE give_exported_at IS NOT NULL{fx}")
+            given_rows = await conn.fetch("SELECT email FROM holds WHERE give_exported_at IS NOT NULL")
         else:   # /paid: skip what /paid already gave AND everything /give already gave
-            given_rows = await conn.fetch(f"SELECT email FROM holds WHERE paid_exported_at IS NOT NULL OR give_exported_at IS NOT NULL{fx}")
+            given_rows = await conn.fetch("SELECT email FROM holds WHERE paid_exported_at IS NOT NULL OR give_exported_at IS NOT NULL")
     already = {normalize_gmail(r['email']) for r in given_rows if r['email']}
     seen, items, dup_ids = set(), [], []
     for r in rows:
@@ -24950,7 +24951,7 @@ async def cb_gp_pick(call: CallbackQuery, state: FSMContext):
     await state.clear()
     if "~" not in mode:             # type chosen -> now ask for the age
         await call.answer()
-        n = (await gp_counts(cmd, incl_file=await gp_incl_file(cmd)))[ttype]
+        n = (await gp_counts(cmd, only_file=await gp_only_file(cmd)))[ttype]
         if not n:
             await call.message.answer(f"{E_EMPTY} <b>No new {GP_TYPES[ttype][0]} Gmail to give.</b>", parse_mode=ParseMode.HTML)
             return
@@ -25007,7 +25008,7 @@ async def cb_gp_qty_ask(call: CallbackQuery, state: FSMContext):
         await call.answer()
         return
     _base, age = gp_split_mode(mode)
-    n = (await gp_counts(cmd, age, incl_file=await gp_incl_file(cmd))).get(ttype, 0)
+    n = (await gp_counts(cmd, age, only_file=await gp_only_file(cmd))).get(ttype, 0)
     if not n:
         await call.answer("Nothing to export now.", show_alert=True)
         return
@@ -25053,9 +25054,9 @@ async def cb_gp_file_toggle(call: CallbackQuery, state: FSMContext):
     except Exception:
         await call.answer()
         return
-    now_on = not await gp_incl_file(cmd)
-    await ss_set(f"gp_incl_file_{cmd}", "1" if now_on else "0")
-    await call.answer("📁 /file-given Gmails will be INCLUDED" if now_on else "📁 /file-given Gmails will be SKIPPED", show_alert=True)
+    now_on = not await gp_only_file(cmd)
+    await ss_set(f"gp_only_file_{cmd}", "1" if now_on else "0")
+    await call.answer("📁 Showing ONLY Gmails given out by /file" if now_on else "📁 Back to normal - all Gmails shown", show_alert=True)
     await state.clear()
     text, kb = await gp_picker(cmd, mode)
     try:
