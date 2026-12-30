@@ -24622,6 +24622,7 @@ _GP_ALIAS = {"pass": "password", "key": "2fa"}
 class GpState(StatesGroup):
     waiting_format = State()
     waiting_age = State()
+    waiting_qty = State()
 
 # ---- age filter: "5" = exactly 5 days old (5.0 - 5.9), "10-15" = 10 to 15 days old. It travels inside the mode: "b~10-15" ----
 GP_AGE_WORKERS = 4
@@ -24736,6 +24737,32 @@ async def gp_counts(cmd: str, age=None) -> dict:
         out['unknown'] = (await conn.fetchval(f"SELECT COUNT(*) FROM holds h WHERE {_gp_where(cmd, 'sell')} AND {_gp_age_missing_sql(age)}") or 0) if age else 0
     return out
 
+async def gp_confirm_view(cmd: str, ttype: str, mode: str):
+    """After the age is chosen: show how many are ready + Export all / Custom amount."""
+    base, age = gp_split_mode(mode)
+    counts = await gp_counts(cmd, age)
+    n = counts.get(ttype, 0)
+    unknown = counts.get('unknown', 0) if age else 0
+    word = "release" if cmd == 'paid' else "give"
+    agestr = f" · {gp_age_text(age)} old" if age else ""
+    kb = InlineKeyboardBuilder()
+    if n:
+        kb.button(text=f"✅ Export all {n}", callback_data=f"gpc:{cmd}:{ttype}:{mode}:0", style="success")
+        kb.button(text="🔢 Custom amount", callback_data=f"gpq:{cmd}:{ttype}:{mode}", style="primary")
+    kb.button(text="⬅️ Back", callback_data=f"gp:{cmd}:{ttype}:{base}")
+    kb.adjust(1)
+    if not n:
+        text = f"{E_EMPTY} <b>No new {GP_TYPES[ttype][0]}{agestr} Gmail to {word}.</b>"
+        if unknown:
+            text += f"\n<i>{unknown} Sell Gmail(s) still have an unknown age - checked when you export.</i>"
+        return text, kb.as_markup()
+    text = (f"{E_UP} <b>/{cmd} — {GP_TYPES[ttype][0]}{agestr}</b>\n━━━━━━━━━━━━━━━━━━\n"
+            f"{E_BOX} <b>{n}</b> Gmail(s) ready to {word}.\n")
+    if unknown:
+        text += f"<i>+ {unknown} with an unknown age, checked when you export.</i>\n"
+    text += f"\nTap <b>Export all {n}</b>, or <b>Custom amount</b> to choose how many (oldest first)."
+    return text, kb.as_markup()
+
 async def gp_picker(cmd: str, mode: str):
     _base, age = gp_split_mode(mode)
     counts = await gp_counts(cmd, age)
@@ -24758,8 +24785,9 @@ async def gp_picker(cmd: str, mode: str):
     kb.adjust(1)
     return text, kb.as_markup()
 
-async def gp_run(target: Message, cmd: str, ttype: str, mode: str):
-    """Builds the export for one type. mode: t = text, x = xlsx, b = both. Marks every given Gmail so it never comes twice."""
+async def gp_run(target: Message, cmd: str, ttype: str, mode: str, limit: int = 0):
+    """Builds the export for one type. mode: t = text, x = xlsx, b = both. limit > 0 = export only that many (oldest first),
+    the rest stay for next time. Marks every given Gmail so it never comes twice."""
     mode, age = gp_split_mode(mode)
     fmt = await gp_get_fmt(cmd, ttype)
     note = ""
@@ -24799,6 +24827,8 @@ async def gp_run(target: Message, cmd: str, ttype: str, mode: str):
             "app": str(r['app_password'] or "").replace(" ", "").strip(),
             "recovery": str(r['recovery_email'] or "").strip(),
         }))
+    if limit and len(items) > limit:        # custom amount: keep only the first `limit`, leave the rest for next time
+        items = items[:limit]
     _fl = fmt.lower()
     if ("{inbox}" in _fl or "{link}" in _fl) and items:     # private recovery-inbox link of each Gmail
         _links = await rec_inbox_links([it[1]["recovery"] for it in items])
@@ -24848,14 +24878,14 @@ async def gp_run(target: Message, cmd: str, ttype: str, mode: str):
     await exh_notice(target, hid)
 
 _GP_LOCKS = {}
-async def gp_run_locked(target: Message, cmd: str, ttype: str, mode: str):
+async def gp_run_locked(target: Message, cmd: str, ttype: str, mode: str, limit: int = 0):
     lock = _GP_LOCKS.setdefault(cmd, asyncio.Lock())
     if lock.locked():
         await target.answer(f"{E_TIME} A /{cmd} export is already running - wait for it to finish.", parse_mode=ParseMode.HTML)
         return
     async with lock:
         try:
-            await gp_run(target, cmd, ttype, mode)
+            await gp_run(target, cmd, ttype, mode, limit=limit)
         except Exception as e:
             print(f"/{cmd} error: {e}")
             traceback.print_exc()
@@ -24929,8 +24959,79 @@ async def cb_gp_pick(call: CallbackQuery, state: FSMContext):
         except TelegramBadRequest:
             await call.message.answer(text, parse_mode=ParseMode.HTML, reply_markup=kb.as_markup())
         return
+    await call.answer()
+    text, kb = await gp_confirm_view(cmd, ttype, mode)
+    try:
+        await call.message.edit_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
+    except TelegramBadRequest:
+        await call.message.answer(text, parse_mode=ParseMode.HTML, reply_markup=kb)
+
+
+@dp.callback_query(F.data.startswith("gpc:"))
+async def cb_gp_confirm(call: CallbackQuery, state: FSMContext):
+    """Export all (limit 0) or a chosen amount of the age-filtered Gmails."""
+    if call.from_user.id != ADMIN_ID:
+        await call.answer()
+        return
+    try:
+        _, cmd, ttype, mode, limit = call.data.split(":")
+        limit = max(0, int(limit))
+        assert cmd in GP_DEFAULT_FMT and ttype in GP_TYPES
+    except Exception:
+        await call.answer()
+        return
+    await state.clear()
     await call.answer("Preparing…")
-    await gp_run_locked(call.message, cmd, ttype, mode)
+    await gp_run_locked(call.message, cmd, ttype, mode, limit=limit)
+
+
+@dp.callback_query(F.data.startswith("gpq:"))
+async def cb_gp_qty_ask(call: CallbackQuery, state: FSMContext):
+    """Custom amount: ask for a number."""
+    if call.from_user.id != ADMIN_ID:
+        await call.answer()
+        return
+    try:
+        _, cmd, ttype, mode = call.data.split(":")
+        assert cmd in GP_DEFAULT_FMT and ttype in GP_TYPES
+    except Exception:
+        await call.answer()
+        return
+    _base, age = gp_split_mode(mode)
+    n = (await gp_counts(cmd, age)).get(ttype, 0)
+    if not n:
+        await call.answer("Nothing to export now.", show_alert=True)
+        return
+    await call.answer()
+    await state.set_state(GpState.waiting_qty)
+    await state.update_data(gp_cmd=cmd, gp_type=ttype, gp_mode=mode, gp_max=n)
+    kb = InlineKeyboardBuilder()
+    kb.button(text="⬅️ Back", callback_data=f"gpcb:{cmd}:{ttype}:{mode}")
+    try:
+        await call.message.edit_text(
+            f"{E_BOX} <b>How many to {'release' if cmd == 'paid' else 'give'}?</b>\n━━━━━━━━━━━━━━━━━━\n"
+            f"Send a number between <b>1</b> and <b>{n}</b> (oldest first).",
+            parse_mode=ParseMode.HTML, reply_markup=kb.as_markup())
+    except TelegramBadRequest:
+        pass
+
+
+@dp.callback_query(F.data.startswith("gpcb:"))
+async def cb_gp_qty_back(call: CallbackQuery, state: FSMContext):
+    if call.from_user.id != ADMIN_ID:
+        await call.answer()
+        return
+    await state.clear()
+    await call.answer()
+    try:
+        _, cmd, ttype, mode = call.data.split(":")
+    except Exception:
+        return
+    text, kb = await gp_confirm_view(cmd, ttype, mode)
+    try:
+        await call.message.edit_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
+    except TelegramBadRequest:
+        pass
 
 @dp.callback_query(F.data.startswith("gpm:"))
 async def cb_gp_menu(call: CallbackQuery, state: FSMContext):
@@ -24955,7 +25056,29 @@ async def process_gp_age(message: Message, state: FSMContext):
         return
     data = await state.get_data()
     await state.clear()
-    await gp_run_locked(message, data["gp_cmd"], data["gp_type"], gp_join_mode(data["gp_mode"], age))
+    mode = gp_join_mode(data["gp_mode"], age)
+    text, kb = await gp_confirm_view(data["gp_cmd"], data["gp_type"], mode)
+    await message.answer(text, parse_mode=ParseMode.HTML, reply_markup=kb)
+
+
+@dp.message(GpState.waiting_qty, F.text, ~F.text.startswith("/"), ~F.text.in_(MENU_BUTTONS))
+async def process_gp_qty(message: Message, state: FSMContext):
+    if message.from_user.id != ADMIN_ID:
+        return
+    data = await state.get_data()
+    t = (message.text or "").strip()
+    if not t.isdigit() or int(t) < 1:
+        await message.answer(f"{E_WARN} Send a whole number like <code>50</code>, or /cancel.", parse_mode=ParseMode.HTML)
+        return
+    n = int(t)
+    mx = int(data.get("gp_max") or 0)
+    if mx and n > mx:
+        n = mx
+    await state.clear()
+    if not data.get("gp_cmd"):
+        await message.answer(f"{E_WARN} This export expired - open /give or /paid again.", parse_mode=ParseMode.HTML)
+        return
+    await gp_run_locked(message, data["gp_cmd"], data["gp_type"], data["gp_mode"], limit=n)
 
 @dp.callback_query(F.data.startswith("gpem:"))
 async def cb_gp_edit_menu(call: CallbackQuery):
