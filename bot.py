@@ -92,6 +92,7 @@ class DurableStorage(MemoryStorage):
     """Step sessions as fast as RAM, but the Sell / Task submission steps are also mirrored to the database, so a restart
     or an update of the bot never loses a user in the middle of a submission. Writes happen in the background."""
     KEEP = {"UserState:selling_username", "UserState:selling_password", "UserState:bulk_selling_input",
+            "UserState:selling_type", "UserState:selling_recovery",
             "UserState:submitting_recovery", "UserState:submitting_twofa", "UserState:submitting_apppass"}
 
     def __init__(self):
@@ -308,9 +309,19 @@ DEFAULT_TASK_PASS_STATUS = True  # True = Fixed Default Password, False = Random
 # 2FA STEP TOGGLES (per-flow)
 #   ON  (default): Username -> Password(sell only) -> 2FA Key/QR -> OTP -> App Password -> Submitted
 #   OFF: Task   -> Username validated -> Submitted immediately (no password/2FA/App Password asked)
-#        Sell   -> Username validated -> Password -> Submitted immediately (no 2FA/App Password asked)
 TWOFA_TASK_STATUS = True
+
+# SELL GMAIL TYPES (Change Values > Sell 2FA Types). After Gmail + Password the seller chooses one of the types that are ON:
+#   Enable 2FA   (TWOFA_SELL_STATUS): 2FA Key/QR -> OTP -> App Password -> Submitted
+#   Disable 2FA  (SELL_NO2FA_STATUS): adds the recovery email the bot gives him -> Done -> Submitted
+#                                     (recovery email step OFF: Submitted immediately after the password)
+# Only one type ON -> nothing is asked. At least one type is always ON. Bulk Sell uses the same settings.
+# Each type has its own price: GMAIL_SELL_RATE = Enable 2FA, SELL_NO2FA_RATE = Disable 2FA. Disable 2FA is not offered until
+# the admin has set its price, so no Gmail is ever bought at the wrong one.
 TWOFA_SELL_STATUS = True
+SELL_NO2FA_STATUS = True
+SELL_REC_STATUS = True
+SELL_NO2FA_RATE = None       # USD, None = not set yet
 
 # NOTIFICATION CONTROL (Admin Panel -> "Notifications"): every notification type has its OWN ON/OFF button.
 #   key, label shown on the button, group, short description (shown when the admin taps the label)
@@ -1854,8 +1865,32 @@ AGE_LOGIN = "login"          # only from _gmail_oldest_mail_ts: Google refused t
 _GMAIL_BORN = {}       # gmail -> unix time of its oldest email, kept until the sell submission is saved
 
 def sell_twofa_required() -> bool:
-    """The Sell 2FA + App Password steps are asked when 'Sell 2FA' is ON, or always while a maximum age is set."""
+    """The Enable 2FA type of Sell Gmail is offered when it is ON, and always while a maximum age is set."""
     return TWOFA_SELL_STATUS or SELL_MAX_AGE_DAYS > 0
+
+SELL_TYPE_NAME = {'2fa': "Enable 2FA", 'no2fa': "Disable 2FA"}
+
+def sell_types() -> list:
+    """The types a seller can choose right now: '2fa' and / or 'no2fa'. Never empty."""
+    out = ['2fa'] if sell_twofa_required() else []
+    if (SELL_NO2FA_STATUS and SELL_NO2FA_RATE) or not out:
+        out.append('no2fa')
+    return out
+
+def sell_type_icon(sell_type: str) -> str:
+    return E_LOCK if sell_type == '2fa' else tg(pe_id("🔓"), "🔓")
+
+def sell_rate(sell_type: str = '2fa') -> float:
+    """USD price of one sold Gmail of this type (Disable 2FA as the only type and without its own price: the sell rate)."""
+    return float(SELL_NO2FA_RATE) if sell_type == 'no2fa' and SELL_NO2FA_RATE else float(GMAIL_SELL_RATE)
+
+def sell_price_text(currency: str) -> str:
+    """'Sell Price $0.31/Gmail' - or one line per type when the prices differ."""
+    price = {t: format_currency(sell_rate(t), currency) for t in sell_types()}
+    head = f'{tg("5350387571199319521", "🏷")} <b>Sell Price'
+    if len(set(price.values())) == 1:
+        return f"{head} {next(iter(price.values()))}/Gmail</b>"
+    return f"{head}</b>\n" + "\n".join(f"{sell_type_icon(t)} {SELL_TYPE_NAME[t]}: <b>{v}/Gmail</b>" for t, v in price.items())
 
 def sell_age_window_text() -> str:
     """'3-14 days' when a minimum is set, otherwise 'at most 14 day(s)'."""
@@ -2000,9 +2035,19 @@ def flow_cancel_button(flow: str) -> InlineKeyboardButton:
         return InlineKeyboardButton(text="Cancel Task", icon_custom_emoji_id="5210952531676504517", callback_data="user_cancel_task", style="danger")
     return InlineKeyboardButton(text="Cancel", icon_custom_emoji_id=ICON_CANCEL, callback_data="sell_cancel", style="danger")
 
-def sell_total_steps() -> int:
-    """Sell: Gmail + Password, and the other steps only when they are asked."""
-    return flow_total_steps() if sell_twofa_required() else 2
+def sell_step(n: int) -> str:
+    """'Step 1/4' - only 'Step 1' while the number of steps still depends on the type the seller will choose."""
+    types = sell_types()
+    if len(types) > 1:
+        return f"Step {n}"
+    return f"Step {n}/{flow_total_steps() if types[0] == '2fa' else 2 + int(SELL_REC_STATUS)}"
+
+def flow_last_row(flow: str) -> list:
+    """Cancel - and for a sell with both types ON also Back to the type question."""
+    row = [flow_cancel_button(flow)]
+    if flow == 'sell' and len(sell_types()) > 1:
+        row.insert(0, InlineKeyboardButton(text="Back", icon_custom_emoji_id=ICON_BACK, callback_data="sell_type_back", style="primary"))
+    return row
 
 def flow_total_steps() -> int:
     """5 steps normally (Gmail, Password, Recovery Email, 2FA, App Password); 4 when the Recovery Email step is OFF."""
@@ -2039,7 +2084,7 @@ def build_twofa_prompt(flow: str, error: str = None, email: str = None, task_id=
         text = f'{E_NO} <b>{error}</b>\n\n' + text
     _rows = [
         [InlineKeyboardButton(text="Couldn't Verify", icon_custom_emoji_id="5420323339723881652", callback_data="twofa_couldnt_verify", style="danger")],
-        [flow_cancel_button(flow)]
+        flow_last_row(flow)
     ]
     _tb = tut_button("twofa", task_id if flow == 'task' else 0)
     if _tb:
@@ -2252,10 +2297,26 @@ def hold_kind_label(kind: str) -> str:
         return "Recovery Gmail"
     return "Task Gmail" if kind == 'task' else "Sell Gmail"
 
+def hold_no2fa_sql(alias: str = "h") -> str:
+    """A Gmail without 2FA: an 'Add recovery email' task or a 'Disable 2FA' sell (task_type 'recovery' / 'no2fa'), and the
+    older sells that were submitted while the 2FA step was OFF (no 2FA key and no App Password)."""
+    return (f"(COALESCE({alias}.task_type, '') IN ('recovery', 'no2fa') OR ({alias}.kind = 'sell' "
+            f"AND COALESCE({alias}.twofa_key, '') = '' AND COALESCE({alias}.app_password, '') = ''))")
+
+def hold_is_no2fa(h) -> bool:
+    """hold_no2fa_sql for one row."""
+    return h.get('task_type') in ('recovery', 'no2fa') or (
+        h.get('kind') == 'sell' and not (h.get('twofa_key') or '').strip() and not (h.get('app_password') or '').strip())
+
 def hold_section_sql(section: str, alias: str = "h") -> str:
-    """The three admin sections: 'sell' | 'task' (2FA tasks) | 'recovery' (Add-recovery-email tasks). Static SQL, never user input."""
+    """The admin sections: 'sell' (all sells; 'sell_2fa' / 'sell_no2fa' = only that type) | 'task' (2FA tasks) | 'recovery'
+    (Add-recovery-email tasks). Static SQL, never user input."""
     if section == 'sell':
         return f"{alias}.kind = 'sell'"
+    if section == 'sell_2fa':
+        return f"({alias}.kind = 'sell' AND NOT {hold_no2fa_sql(alias)})"
+    if section == 'sell_no2fa':
+        return f"({alias}.kind = 'sell' AND {hold_no2fa_sql(alias)})"
     if section == 'recovery':
         return f"({alias}.kind = 'task' AND {alias}.task_type = 'recovery')"
     return f"({alias}.kind = 'task' AND COALESCE({alias}.task_type, '') <> 'recovery')"
@@ -2298,13 +2359,18 @@ def build_rejection_notice(h: dict, reason: str, amt_str: str = None, extra_note
 
 def _hold_card_secret_lines(h: dict) -> list:
     """The type-specific rows of a hold card: 2FA key + App Password, or the recovery mailbox of a recovery-email task."""
+    if h.get('kind') == 'sell' and hold_is_no2fa(h):
+        return [f"🧩 <b>Type:</b> {SELL_TYPE_NAME['no2fa']}"] + (
+            [f"{tg(RECOVERY_ICON, '📬')} <b>Recovery Email:</b> <code>{_esc(h.get('recovery_email'))}</code>"] if h.get('recovery_email') else [])
     if h.get('task_type') == 'recovery':
         return [
             "🧩 <b>Task Type:</b> Add recovery email",
             f"{tg(RECOVERY_ICON, '📬')} <b>Recovery Email:</b> <code>{_esc(h.get('recovery_email'))}</code>",
         ]
     lines = []
-    if h.get('task_type') == 'twofa':
+    if h.get('kind') == 'sell':
+        lines.append(f"🧩 <b>Type:</b> {SELL_TYPE_NAME['2fa']}")
+    elif h.get('task_type') == 'twofa':
         lines.append("🧩 <b>Task Type:</b> Enable 2FA")
     lines += [
         f"{E_LOCK} <b>2FA Key:</b> <code>{_esc(h.get('twofa_key'))}</code>",
@@ -2313,15 +2379,23 @@ def _hold_card_secret_lines(h: dict) -> list:
     return lines
 
 def hold_creds_text(h: dict) -> str:
-    """gmail / password / 2fakey / app password - one per line (recovery-email task: gmail / password / recovery email)."""
-    if h.get('task_type') == 'recovery':
-        return "\n".join([str(h.get('email') or ''), str(h.get('gmail_password') or ''), str(h.get('recovery_email') or '')])
+    """gmail / password / 2fakey / app password - one per line (without 2FA: gmail / password / recovery email, when it has one)."""
+    if hold_is_no2fa(h):
+        return "\n".join([str(h.get('email') or ''), str(h.get('gmail_password') or ''), str(h.get('recovery_email') or '')]).rstrip("\n")
     return "\n".join([
         str(h.get('email') or ''),
         str(h.get('gmail_password') or ''),
         str(h.get('twofa_key') or ''),
         str(h.get('app_password') or ''),
     ])
+
+def creds_format_text(moved: list) -> str:
+    """Which fields the posted credentials have: depends on the types in the list."""
+    full, short = "gmail / password / 2fakey / app password", "gmail / password / recovery email"
+    kinds = {hold_is_no2fa(h) for h in moved}
+    if len(kinds) > 1:
+        return f"Enable 2FA: {full} · Disable 2FA: {short}"
+    return short if kinds == {True} else full
 
 async def get_hold(hold_id: int):
     async with db_pool.acquire() as conn:
@@ -2336,7 +2410,7 @@ async def get_hold(hold_id: int):
 def render_hold_card(h: dict, header: str = None) -> str:
     kind = h['kind']
     icon = E_UP if kind == 'task' else E_BOX
-    title = header or f"{'Recovery Gmail' if h.get('task_type') == 'recovery' else hold_kind_label(kind)} #{h['ref_id']}"
+    title = header or f"{'Recovery Gmail' if kind == 'task' and h.get('task_type') == 'recovery' else hold_kind_label(kind)} #{h['ref_id']}"
     uname = f"@{_esc(h['username'])}" if h.get('username') else "No username"
     status = h['status']
     status_lbl = {
@@ -2374,8 +2448,8 @@ def render_hold_card(h: dict, header: str = None) -> str:
     return "\n".join(lines)
 
 def hold_has_2fa(h: dict) -> bool:
-    """True when the card's Gmail has a usable 2FA key (2FA tasks and sells; never recovery-email tasks)."""
-    if h.get('task_type') == 'recovery':
+    """True when the card's Gmail has a usable 2FA key (2FA tasks and sells; never a Gmail without 2FA)."""
+    if hold_is_no2fa(h):
         return False
     return len(re.sub(r"[^A-Za-z2-7]", "", str(h.get('twofa_key') or ''))) >= 16
 
@@ -2508,8 +2582,8 @@ async def notify_admin_new_hold(hold_id: int):
         return
     if await am_try_enqueue(h):                     # Automation Center sells it to G-Miner (no manual review card)
         return
-    header = ("New Recovery Task Submission" if h.get('task_type') == 'recovery' else
-              "New Task Submission" if h['kind'] == 'task' else "New Gmail Sell Request") + f" #{h['ref_id']}"
+    header = ("New Gmail Sell Request" if h['kind'] == 'sell' else
+              "New Recovery Task Submission" if h.get('task_type') == 'recovery' else "New Task Submission") + f" #{h['ref_id']}"
     try:
         await send_admin_typed("admin_new_submission", render_hold_card(h, header=header), parse_mode=ParseMode.HTML, reply_markup=get_hold_card_keyboard(h))
     except Exception as e:
@@ -2750,12 +2824,15 @@ async def is_sell_password_used(password: str) -> bool:
         )
     return existing is not None
 
-async def finalize_sell_submission(user_id: int, username, sell_username: str, sell_password: str, twofa: str, app_pw: str, bulk_tag: str = None):
-    """Called after the app password is verified: sell row created (pending_review), hold row created, Hold Balance += rate.
+async def finalize_sell_submission(user_id: int, username, sell_username: str, sell_password: str, twofa: str, app_pw: str, bulk_tag: str = None,
+                                   sell_type: str = '2fa', rec=None, rec_verified_at=None):
+    """Called after the last step: sell row created (pending_review), hold row created, Hold Balance += price of the type.
+    sell_type: '2fa' (2FA key + App Password) | 'no2fa' (rec = {id, address} of the recovery email that was added, None = step OFF).
     bulk_tag (optional): shared tag (e.g. 'BULK-H73J') stamped on every item submitted together via Bulk Sell,
     so admins can identify which pending requests belong to the same batch - purely cosmetic, no security skipped."""
     release_at = datetime.utcnow() + timedelta(days=HOLD_DAYS)
-    rate = GMAIL_SELL_RATE
+    rate = sell_rate(sell_type)
+    task_type = None if sell_type == '2fa' else ('recovery' if rec else 'no2fa')
     sell_username = normalize_gmail(sell_username)
     details = f"Username: {sell_username}\nPassword: {sell_password}"
     async with db_pool.acquire() as conn:
@@ -2774,9 +2851,13 @@ async def finalize_sell_submission(user_id: int, username, sell_username: str, s
             )
             await ensure_user(user_id, conn=conn)
             hold_id = await conn.fetchval('''
-                INSERT INTO holds (kind, ref_id, user_id, username, email, gmail_password, twofa_key, app_password, amount, status, created_at, release_at, bulk_tag)
-                VALUES ('sell', $1, $2, $3, $4, $5, $6, $7, $8, 'pending_review', $9, $10, $11) RETURNING id
-            ''', sell_id, user_id, username, sell_username, sell_password, twofa, app_pw, rate, datetime.utcnow(), release_at, bulk_tag)
+                INSERT INTO holds (kind, ref_id, user_id, username, email, gmail_password, twofa_key, app_password, amount, status, created_at, release_at, bulk_tag,
+                                   task_type, recovery_email, recovery_id, rec_verified_at)
+                VALUES ('sell', $1, $2, $3, $4, $5, $6, $7, $8, 'pending_review', $9, $10, $11, $12, $13, $14, $15) RETURNING id
+            ''', sell_id, user_id, username, sell_username, sell_password, twofa, app_pw, rate, datetime.utcnow(), release_at, bulk_tag,
+                task_type, (rec['address'] if rec else None), (rec['id'] if rec else None), ((rec_verified_at or datetime.utcnow()) if rec else None))
+            if rec:
+                await rec_mark_submitted(conn, rec['id'])
             born = _GMAIL_BORN.pop(sell_username, None)
             if born:
                 await conn.execute("UPDATE holds SET gmail_born_at=$2 WHERE id=$1", hold_id, datetime.utcfromtimestamp(born))
@@ -3189,6 +3270,7 @@ async def recovery_stock_worker():
     await asyncio.sleep(8)
     while True:
         try:
+            await sell_rec_cleanup()
             await recovery_refill()
         except asyncio.CancelledError:
             raise
@@ -3555,6 +3637,8 @@ class UserState(StatesGroup):
     selling = State()
     selling_username = State()
     selling_password = State()
+    selling_type = State()           # Gmail + password are fine: Enable 2FA or Disable 2FA?
+    selling_recovery = State()       # Disable 2FA: the recovery email has to be added, then Done
     bulk_selling_input = State()
     setting_upi = State()
     setting_usdt = State()
@@ -3610,6 +3694,7 @@ class AdminState(StatesGroup):
     waiting_for_gmail_check = State()        # /check
     waiting_for_change_tasks_rate = State()
     waiting_for_change_sell_rate = State()
+    waiting_for_sell_no2fa_rate = State()
     waiting_for_change_min_withdraw = State()
     waiting_for_change_hold_days = State()
     waiting_for_sell_max_age = State()
@@ -4092,6 +4177,7 @@ async def load_settings_and_cache():
     global BANNED_USERS_CACHE, MUST_JOIN_CHANNEL, PAYOUT_CHANNEL, PROOF_CHANNEL, JOIN_ALERT_CHANNEL, BOT_USERNAME, BOT_STATUS, BOT_OFF_MESSAGE, REF_STATUS, REF_LB_STATUS, ULTRA_STATUS, SINGLE_TASK_STATUS, SELL_GMAIL_STATUS, EMAILABLE_API_KEY, VALIDATOR_ENABLED, VALIDATOR_PROVIDER, ADMIN_ID
     global DEFAULT_TASK_RATE, GMAIL_SELL_RATE, MIN_WITHDRAWAL_AMT, DEFAULT_TASK_PASS, DEFAULT_TASK_PASS_STATUS, UPI_FEES, USDT_FEES, ULTRA_FEES, BANK_FEES, LTC_FEES, REDEEM_FEES, BKASH_FEES, ULTRA_TOKEN, ULTRA_KEY
     global TWOFA_TASK_STATUS, TWOFA_SELL_STATUS, HOLD_DAYS, SELL_MAX_AGE_DAYS, SELL_MIN_AGE_DAYS
+    global SELL_NO2FA_STATUS, SELL_REC_STATUS, SELL_NO2FA_RATE
     global WITHDRAWAL_STATUS
     global TASK_VIDEO_LINK, SELL_VIDEO_LINK, HOWTO_VIDEO_LINK, LOGOUT_GUIDE_LINK
     global START_MSG_MEDIA, START_MSG_TEXT
@@ -4160,6 +4246,11 @@ async def load_settings_and_cache():
 
         twofa_sell_val = await conn.fetchval("SELECT value FROM bot_settings WHERE key='twofa_sell_status'")
         TWOFA_SELL_STATUS = (twofa_sell_val != 'off')
+
+        SELL_NO2FA_STATUS = (await conn.fetchval("SELECT value FROM bot_settings WHERE key='sell_no2fa_status'")) != 'off'
+        SELL_REC_STATUS = (await conn.fetchval("SELECT value FROM bot_settings WHERE key='sell_recovery_status'")) != 'off'
+        no2fa_rate_val = await conn.fetchval("SELECT value FROM bot_settings WHERE key='sell_no2fa_rate'")
+        SELL_NO2FA_RATE = float(no2fa_rate_val) if no2fa_rate_val else None
 
         age_val = await conn.fetchval("SELECT value FROM bot_settings WHERE key='sell_max_age_days'")
         if age_val and str(age_val).strip().isdigit():
@@ -5743,6 +5834,10 @@ def get_admin_menu_keyboard():
     kb.adjust(3, 3, 3, 3, 1)
     return kb.as_markup(resize_keyboard=True)
 
+def sell_split_text(total: int, no2fa: int) -> str:
+    """' (Enable 2FA 8 · Disable 2FA 4)' behind a number of Sell Gmails; nothing when none of them is without 2FA."""
+    return f" <i>(Enable 2FA {max(total - no2fa, 0)} · Disable 2FA {no2fa})</i>" if no2fa else ""
+
 async def reviews_dashboard_view():
     """Reviews: what is waiting + Bulk Reject / Penaltize (always shown, also when nothing is waiting)."""
     async with db_pool.acquire() as conn:
@@ -5750,10 +5845,11 @@ async def reviews_dashboard_view():
         rec_count = await conn.fetchval("SELECT COUNT(*) FROM holds WHERE kind='task' AND task_type='recovery' AND status='pending_review'") or 0
         task_count = max(task_count - rec_count, 0)
         sell_count = await conn.fetchval("SELECT COUNT(*) FROM pending_sells WHERE status = 'pending_review'") or 0
+        sell_no = await conn.fetchval(f"SELECT COUNT(*) FROM holds h WHERE {hold_section_sql('sell_no2fa')} AND h.status='pending_review'") or 0
     total = task_count + sell_count + rec_count
     text = (
         f"{tg('5395444784611480792', '📥')} <b>Reviews</b>\n━━━━━━━━━━━━━━━━━━\n"
-        f"<tg-emoji emoji-id=\"5377548235709619284\">📨</tg-emoji> <b>Sell Gmail:</b> <code>{sell_count}</code>\n"
+        f"<tg-emoji emoji-id=\"5377548235709619284\">📨</tg-emoji> <b>Sell Gmail:</b> <code>{sell_count}</code>{sell_split_text(sell_count, sell_no)}\n"
         f"<tg-emoji emoji-id=\"5197269100878907942\">✍️</tg-emoji> <b>Task Gmail (2FA):</b> <code>{task_count}</code>\n"
         f"{tg('5310278924616356636', '📬')} <b>Recovery Gmail:</b> <code>{rec_count}</code>\n━━━━━━━━━━━━━━━━━━\n"
         + ("<i>Open a list - cards come one at a time with Prev / Next.</i>" if total else f"{E_EMPTY} <i>Nothing is waiting for review.</i>")
@@ -5812,7 +5908,7 @@ def get_change_values_inline_keyboard():
     )
     kb.button(
         text="2. Change Sell Rate", icon_custom_emoji_id="5377548235709619284",
-        callback_data="admin_change_sell_rate",
+        callback_data="admin_sell_types",
         style="primary"
     )
     kb.button(
@@ -5865,11 +5961,10 @@ def get_change_values_inline_keyboard():
         style="success" if TWOFA_TASK_STATUS else "danger"
     )
 
-    twofa_sell_btn_text = f"11. Sell 2FA: {'ON' if TWOFA_SELL_STATUS else 'OFF'}"
     kb.button(
-        text=twofa_sell_btn_text, icon_custom_emoji_id=pe_id("🔐") or None,
-        callback_data="admin_toggle_twofa_sell",
-        style="success" if TWOFA_SELL_STATUS else "danger"
+        text="11. Sell: Enable / Disable 2FA", icon_custom_emoji_id=pe_id("🔐") or None,
+        callback_data="admin_sell_types",
+        style="primary"
     )
 
     ultra_status_btn_text = f"12. Ultra Gateway: {'ON' if ULTRA_STATUS else 'OFF'}"
@@ -6663,6 +6758,11 @@ def format_currency_precise(amount, currency_code: str = "USD") -> str:
     return f"{'-' if value < 0 else ''}{sym}{sep}{txt}"
 
 
+def ref_sell_amounts() -> dict:
+    """{type: commission in USD} of the Sell Gmail types that are ON (each type has its own price)."""
+    return {t: ref_commission_for("sell", sell_rate(t), sell_rate(t), None) for t in sell_types()}
+
+
 def ref_example_amounts() -> dict:
     """What a referrer earns per accepted Gmail of each type (USD) - partner-aware. Shown on the Referrals screen."""
     p = cur_partner()
@@ -6670,13 +6770,13 @@ def ref_example_amounts() -> dict:
         return {
             "2fa": ref_commission_for("task", DEFAULT_TASK_RATE, DEFAULT_TASK_RATE, None, None),
             "rec": ref_commission_for("task", RECOVERY_TASK_RATE, RECOVERY_TASK_RATE, None, "recovery"),
-            "sell": ref_commission_for("sell", GMAIL_SELL_RATE, GMAIL_SELL_RATE, None),
+            "sell": ref_sell_amounts(),
         }
     eff = partner_effective_rate(p)
     return {
         "2fa": ref_commission_for("task", DEFAULT_TASK_RATE, eff, p["owner_id"], None),
         "rec": ref_commission_for("task", RECOVERY_TASK_RATE, eff, p["owner_id"], "recovery"),
-        "sell": ref_commission_for("sell", GMAIL_SELL_RATE, GMAIL_SELL_RATE, None),
+        "sell": ref_sell_amounts(),
     }
 
 
@@ -8895,8 +8995,13 @@ async def cb_referrals(call: CallbackQuery, state: FSMContext):
     _ex = ref_example_amounts()
     ex_2fa = format_currency_precise(_ex["2fa"], curr)
     ex_rec = format_currency_precise(_ex["rec"], curr)
-    ex_sell = format_currency_precise(_ex["sell"], curr)
-    sell_example_line = f'{E_TARGET} Sell Gmail: <b>+{ex_sell}</b>\n' if SELL_GMAIL_STATUS else ''
+    ex_sell = {t: format_currency_precise(v, curr) for t, v in _ex["sell"].items()}
+    sell_example_line = ''
+    if SELL_GMAIL_STATUS:
+        if len(set(ex_sell.values())) == 1:
+            sell_example_line = f'{E_TARGET} Sell Gmail: <b>+{next(iter(ex_sell.values()))}</b>\n'
+        else:
+            sell_example_line = "".join(f'{E_TARGET} Sell Gmail ({SELL_TYPE_NAME[t]}): <b>+{v}</b>\n' for t, v in ex_sell.items())
 
     my_rank = await fetch_ref_rank(user_id)
     if my_rank:
@@ -9037,7 +9142,7 @@ async def render_admin_ref_panel():
         f'{E_MONEY} <b>Commission</b> <i>(% of the original price, users only see the amounts)</i>\n'
         f'   • 2FA task: <code>{fmt_pct(REF_PCT_2FA)}%</code> → <code>${ref_commission_for("task", DEFAULT_TASK_RATE, DEFAULT_TASK_RATE, None, None):.4f}</code>\n'
         f'   • Non-2FA task: <code>{fmt_pct(REF_PCT_REC)}%</code> → <code>${ref_commission_for("task", RECOVERY_TASK_RATE, RECOVERY_TASK_RATE, None, "recovery"):.4f}</code>\n'
-        f'   • Sell Gmail: <code>{fmt_pct(REF_PCT_SELL)}%</code> → <code>${ref_commission_for("sell", GMAIL_SELL_RATE, GMAIL_SELL_RATE, None):.4f}</code>\n'
+        f'   • Sell Gmail: <code>{fmt_pct(REF_PCT_SELL)}%</code> → ' + " • ".join(f'{SELL_TYPE_NAME[t]} <code>${v:.4f}</code>' for t, v in ref_sell_amounts().items()) + '\n'
         f'{E_TROPHY} <b>Leaderboard:</b> ' + (f"{E_GREEN} ON" if REF_LB_STATUS else f"{E_RED} OFF (hidden from users, no rewards)") + '\n'
         f'{E_CAL} <b>Leaderboard Started:</b> {ref_period_label()}\n'
         f'{E_TIME} <b>Leaderboard Ends:</b> {ref_end_label()}\n\n'
@@ -9919,9 +10024,8 @@ async def cb_sell_gmail(call: CallbackQuery, state: FSMContext):
     await call.answer()
     await state.clear()
     user_data = await get_user_data(call.from_user.id)
-    rate_str = format_currency(GMAIL_SELL_RATE, user_data['currency'])
     txt = (
-        f'<tg-emoji emoji-id=\"5350387571199319521\">🏷</tg-emoji>️ <b>Sell Price {rate_str}/Gmail</b>\n\n'
+        f'{sell_price_text(user_data["currency"])}\n\n'
         f'📦 <b>Choose how you want to sell:</b>\n\n'
         f'• <b>Single Sell</b> — sell one Gmail, step by step.\n'
         f'{bulk_sell_intro_line()}'
@@ -9947,12 +10051,11 @@ async def cb_sell_gmail(call: CallbackQuery, state: FSMContext):
 async def sell_username_prompt(user_id: int, error: str = None, retry: bool = False):
     """Step 1 of a single sell."""
     user_data = await get_user_data(user_id)
-    rate_str = format_currency(GMAIL_SELL_RATE, user_data['currency'] if user_data else "USD")
     txt = (
         (f'{error}\n\n' if error else '')
-        + f'<tg-emoji emoji-id="5350387571199319521">🏷</tg-emoji> <b>Sell Price {rate_str}/Gmail</b>\n\n'
+        + sell_price_text(user_data['currency'] if user_data else "USD") + '\n\n'
         + sell_age_requirement_line() + ('\n' if SELL_MAX_AGE_DAYS > 0 else '')
-        + f'🤑 <b>Step 1/{sell_total_steps()}:</b> Please send the Gmail <b>Username</b> (e.g., <code>example@gmail.com</code>):'
+        + f'🤑 <b>{sell_step(1)}:</b> Please send the Gmail <b>Username</b> (e.g., <code>example@gmail.com</code>):'
     )
     kb = InlineKeyboardBuilder()
     if retry:
@@ -9966,12 +10069,95 @@ def sell_password_prompt(email: str, error: str = None):
     """Step 2 of a single sell."""
     txt = (
         (f'{error}\n\n' if error else f'{E_OK} <b>Gmail Confirmed!</b>\n')
-        + f'{E_KEY} <b>Step 2/{sell_total_steps()}: Enter Password</b>\n'
+        + f'{E_KEY} <b>{sell_step(2)}: Enter Password</b>\n'
         '━━━━━━━━━━━━━━━━━━\n\n'
         f'{E_MAIL} <b>Gmail:</b> <code>{_esc(email)}</code>\n\n'
         '✍️ <b>Send the Password of this Gmail:</b>'
     )
     return txt, InlineKeyboardMarkup(inline_keyboard=[[flow_cancel_button('sell')]])
+
+async def sell_type_prompt(user_id: int, email: str, error: str = None):
+    """Gmail + password are fine: Enable 2FA or Disable 2FA? (only the types that are ON)"""
+    user_data = await get_user_data(user_id)
+    price = {t: format_currency(sell_rate(t), user_data['currency'] if user_data else "USD") for t in sell_types()}
+    todo = {'2fa': "You add 2FA and send the App Password.",
+            'no2fa': "You add our recovery email. 2FA stays off." if SELL_REC_STATUS else "2FA stays off. The Gmail is submitted at once."}
+    txt = (
+        (f'{error}\n\n' if error else f'{E_OK} <b>Gmail &amp; Password Confirmed!</b>\n')
+        + '━━━━━━━━━━━━━━━━━━\n\n'
+        f'{E_MAIL} <b>Gmail:</b> <code>{_esc(email)}</code>\n\n'
+        '<b>Choose how you sell this Gmail:</b>\n\n'
+        + "\n\n".join(f'{sell_type_icon(t)} <b>{SELL_TYPE_NAME[t]}</b> — earn <b>{v}</b>\n<i>{todo[t]}</i>' for t, v in price.items())
+    )
+    kb = InlineKeyboardBuilder()
+    for t, v in price.items():
+        kb.button(text=f"{SELL_TYPE_NAME[t]} · {v}", icon_custom_emoji_id=pe_id("🔐" if t == '2fa' else "🔓") or None,
+                  callback_data=f"sell_type:{t}", style="primary")
+    kb.adjust(1)
+    kb.row(flow_cancel_button('sell'))
+    return txt, kb.as_markup()
+
+def build_sell_recovery_prompt(email: str, address: str, error: str = None):
+    """Disable 2FA: the recovery email this Gmail needs before it can be submitted."""
+    txt = (
+        (f'{error}\n\n' if error else f'{E_OK} <b>Gmail &amp; Password Confirmed!</b>\n')
+        + f'{tg(RECOVERY_ICON, "📬")} <b>Step 3/3: Add Recovery Email</b>\n'
+        '━━━━━━━━━━━━━━━━━━\n\n'
+        f'{E_MAIL} <b>Gmail:</b>\n<code>{_esc(email)}</code>\n\n'
+        f'{tg(RECOVERY_ICON, "📬")} <b>Recovery email:</b>\n<code>{_esc(address)}</code>\n\n'
+        f'<blockquote>{E_WARN} Add this exact address as the <b>recovery email</b> of the Gmail above '
+        '(Google Account → Security → Recovery email), then tap <b>Done</b>. Leave 2FA off.</blockquote>'
+    )
+    kb = InlineKeyboardBuilder()
+    _kb_btn(kb, "Copy Email", ICON_COPY, copy_text=CopyTextButton(text=address), style="primary")
+    kb.button(text="Done", icon_custom_emoji_id=TASK_DONE_ICON, callback_data="sell_rec_done", style="success")
+    kb.button(text="How to Add?", icon_custom_emoji_id="5420323339723881652", callback_data="rec2_help", style="danger")
+    _tb = tut_button("recovery", 0)
+    if _tb:
+        kb.add(_tb)
+    kb.adjust(1)
+    kb.row(*flow_last_row('sell'))
+    return txt, kb.as_markup()
+
+async def sell_rec_take(user_id: int, gmail: str):
+    """The recovery email {id, address} for a Gmail that is being sold - its own address, never shared with another Gmail.
+    The same seller gets the same address again for the same Gmail, so one that he already added stays right.
+    None = every mailbox is busy (only possible without an own mail domain)."""
+    async with db_pool.acquire() as conn:
+        async with conn.transaction():
+            row = await conn.fetchrow(
+                "SELECT id, address FROM recovery_emails WHERE task_id IS NULL AND status='assigned' AND user_id=$1 AND gmail=$2 "
+                "ORDER BY id DESC LIMIT 1", user_id, gmail)
+            return row or await recovery_assign(conn, None, user_id, gmail)
+
+async def sell_rec_release(rec_ids: list):
+    """Cancelled sells: a smtp.dev mailbox is free again at once (there are only 50). An address of the own domain stays
+    reserved for that seller and Gmail, because it may already be on the account."""
+    ids = [int(i) for i in rec_ids if i]
+    if not ids:
+        return
+    try:
+        async with db_pool.acquire() as conn:
+            await conn.execute(
+                "UPDATE recovery_emails SET status='free', user_id=NULL, gmail=NULL, assigned_at=NULL "
+                "WHERE id = ANY($1::int[]) AND task_id IS NULL AND status='assigned' AND account_id IS DISTINCT FROM 'cf'", ids)
+    except Exception as e:
+        print(f"[sell-recovery] release error: {type(e).__name__}: {e}")
+
+async def sell_rec_cleanup():
+    """Addresses of sells that were left without Cancel (no open step and no waiting Bulk list has them any more):
+    smtp.dev mailboxes go back to the queue, addresses of the own domain are retired after two weeks."""
+    try:
+        async with db_pool.acquire() as conn:
+            await conn.execute(
+                "UPDATE recovery_emails r SET status = CASE WHEN r.account_id = 'cf' THEN 'retired' ELSE 'free' END, "
+                "user_id=NULL, gmail=NULL, assigned_at=NULL WHERE r.task_id IS NULL AND r.status='assigned' "
+                "AND r.assigned_at < (now() AT TIME ZONE 'UTC') - (CASE WHEN r.account_id = 'cf' THEN interval '14 days' ELSE interval '30 minutes' END) "
+                "AND NOT EXISTS (SELECT 1 FROM fsm_sessions s WHERE s.user_id = r.user_id AND position('\"sell_rec_id\": ' || r.id IN s.data) > 0) "
+                "AND NOT EXISTS (SELECT 1 FROM bulk_jobs j WHERE j.user_id = r.user_id AND position(r.address IN j.body) > 0) "
+                "AND NOT EXISTS (SELECT 1 FROM bulk_waits b WHERE b.user_id = r.user_id AND position(r.address IN b.body) > 0)")
+    except Exception as e:
+        print(f"[sell-recovery] clean-up error: {type(e).__name__}: {e}")
 
 async def sell_current_screen(user_id: int, state: FSMContext):
     """(text, keyboard) of the step the user is in right now, None when no sell is running."""
@@ -9983,6 +10169,10 @@ async def sell_current_screen(user_id: int, state: FSMContext):
         return sell_password_prompt(data['sell_username'])
     if data.get('flow') != 'sell':
         return None
+    if cur == UserState.selling_type.state:
+        return await sell_type_prompt(user_id, data.get('email') or '')
+    if cur == UserState.selling_recovery.state:
+        return build_sell_recovery_prompt(data.get('email') or '', data.get('sell_rec_addr') or '')
     if cur == UserState.submitting_recovery.state:
         return build_recovery_prompt('sell')
     if cur == UserState.submitting_twofa.state:
@@ -10033,6 +10223,8 @@ async def cb_sell_cancel(call: CallbackQuery, state: FSMContext):
 @dp.callback_query(F.data == "sell_cancel_yes")
 async def cb_sell_cancel_yes(call: CallbackQuery, state: FSMContext):
     await tut_clear_chat(call.message.chat.id)
+    await clear_recovery_new_code_hint(call.message.chat.id)
+    await sell_rec_release([(await state.get_data()).get('sell_rec_id')])
     await cb_menu_back(call, state)
 
 @dp.callback_query(F.data == "sell_cancel_back")
@@ -10047,20 +10239,72 @@ async def cb_sell_cancel_back(call: CallbackQuery, state: FSMContext):
 async def _flow_session_gone(call: CallbackQuery):
     """A button of an old step message: that message becomes a clear 'start again' screen instead of a dead card."""
     await call.answer()
+    await _flow_closed(call.message.chat.id, call.message.message_id)
+
+async def _flow_closed(chat_id: int, message_id: int):
     rows = []
     if SELL_GMAIL_STATUS:
         rows.append([InlineKeyboardButton(text="Sell Gmail", icon_custom_emoji_id="5377548235709619284", callback_data="menu_sell_gmail", style="success")])
     rows.append([InlineKeyboardButton(text="Main Menu", icon_custom_emoji_id="5416041192905265756", callback_data="menu_back", style="primary")])
-    await _flow_edit(call.message.chat.id, call.message.message_id,
+    await _flow_edit(chat_id, message_id,
                      f"{E_WARN} <b>This submission is closed.</b>\n\nStart again below, or send /mytasks to open your running tasks.",
                      InlineKeyboardMarkup(inline_keyboard=rows))
 
-async def bulk_sell_prompt(user_id: int, error: str = None):
+async def bulk_type_prompt(user_id: int):
+    """Bulk Sell, both types ON (or a list still waits for its recovery emails): what is in the new list?"""
     user_data = await get_user_data(user_id)
-    rate_str = format_currency(GMAIL_SELL_RATE, user_data['currency'] if user_data else "USD")
+    price = {t: format_currency(sell_rate(t), user_data['currency'] if user_data else "USD") for t in sell_types()}
+    form = {'2fa': "<code>gmail:password:2fa_key:app_password</code>",
+            'no2fa': "<code>gmail:password</code>" + ("\n<i>After your list you get a recovery email for every Gmail.</i>" if SELL_REC_STATUS else "")}
+    waits = await bulk_wait_lists(user_id)
+    txt = (
+        f'{E_BOX} <b>Bulk Gmail Sell</b>\n'
+        '━━━━━━━━━━━━━━━━━━\n\n'
+        '<b>Which Gmails are in your list?</b>\n\n'
+        + "\n\n".join(f'{sell_type_icon(t)} <b>{SELL_TYPE_NAME[t]}</b> — <b>{v}</b> / Gmail\n{form[t]}' for t, v in price.items())
+        + (f'\n\n{tg(RECOVERY_ICON, "📬")} <b>Waiting for recovery emails:</b> open your list below to finish it.' if waits else '')
+    )
+    kb = InlineKeyboardBuilder()
+    for t, v in price.items():
+        kb.button(text=f"{SELL_TYPE_NAME[t]} · {v}", icon_custom_emoji_id=pe_id("🔐" if t == '2fa' else "🔓") or None,
+                  callback_data=f"sell_bulk:{t}", style="primary")
+    for w in waits:
+        kb.button(text=f"Open #{w['tag']} · {len(w['wait'])} waiting", icon_custom_emoji_id=RECOVERY_ICON,
+                  callback_data=f"bw:v:{w['tag']}:0", style="success")
+    kb.button(text="Back", icon_custom_emoji_id=ICON_BACK, callback_data="menu_sell_gmail")
+    kb.adjust(1)
+    return txt, kb.as_markup()
+
+async def bulk_sell_prompt(user_id: int, error: str = None, sell_type: str = '2fa'):
+    user_data = await get_user_data(user_id)
+    rate_str = format_currency(sell_rate(sell_type), user_data['currency'] if user_data else "USD")
+    back = "sell_mode_bulk" if len(sell_types()) > 1 else "menu_sell_gmail"
+    if sell_type == 'no2fa':
+        txt = (
+            (f'{error}\n\n' if error else '')
+            + f'{E_BOX} <b>Bulk Gmail Sell · {SELL_TYPE_NAME["no2fa"]}</b>\n'
+            '━━━━━━━━━━━━━━━━━━\n\n'
+            f'💸 <b>Rate:</b> {rate_str} / Gmail\n\n'
+            f'{tg("5345835159268641541", "📋")} Send <b>one Gmail per line</b>, in this exact format:\n'
+            '<code>gmail:password</code>\n\n'
+            '<b>Example:</b>\n'
+            '<code>demo1@gmail.com:Pass@123\n'
+            'demo2@gmail.com:Pass@456</code>\n\n'
+            '📊 <b>Excel (.xlsx):</b> one account per row — 2 columns (gmail, password), <b>or</b> the whole '
+            '<code>gmail:password</code> in a single cell. A header row is skipped automatically.\n\n'
+            + (f'{tg(RECOVERY_ICON, "📬")} <b>Next:</b> you get a recovery email for every Gmail. Add it, then tap <b>Check</b>.\n\n' if SELL_REC_STATUS else '')
+            + (sell_age_requirement_line() + '\n' if SELL_MAX_AGE_DAYS > 0 else '')
+            + f'{bulk_sell_limit_line()}\n\n'
+            '✍️ <b>Send your list now:</b>'
+        )
+        kb = InlineKeyboardBuilder()
+        sell_tutorial_button(kb)
+        kb.button(text="Back", icon_custom_emoji_id=ICON_BACK, callback_data=back)
+        kb.adjust(1)
+        return txt, kb.as_markup()
     txt = (
         (f'{error}\n\n' if error else '')
-        + f'{E_BOX} <b>Bulk Gmail Sell</b>\n'
+        + f'{E_BOX} <b>Bulk Gmail Sell{" · " + SELL_TYPE_NAME["2fa"] if len(sell_types()) > 1 else ""}</b>\n'
         '━━━━━━━━━━━━━━━━━━\n\n'
         f'💸 <b>Rate:</b> {rate_str} / Gmail\n\n'
         f'{tg("5345835159268641541", "📋")} Send <b>one Gmail per line</b>, in this exact format:\n'
@@ -10077,7 +10321,7 @@ async def bulk_sell_prompt(user_id: int, error: str = None):
     )
     kb = InlineKeyboardBuilder()
     sell_tutorial_button(kb)
-    kb.button(text="Back", icon_custom_emoji_id=ICON_BACK, callback_data="menu_sell_gmail")
+    kb.button(text="Back", icon_custom_emoji_id=ICON_BACK, callback_data=back)
     kb.adjust(1)
     return txt, kb.as_markup()
 
@@ -10092,10 +10336,44 @@ async def cb_sell_mode_bulk(call: CallbackQuery, state: FSMContext):
     await call.answer()
     await park_task_flow(call.from_user.id, call.message.chat.id, state)
     await state.clear()
+    types = sell_types()
+    if len(types) > 1 or await bulk_wait_lists(call.from_user.id):
+        await _bulk_ask_type(call, state)
+        return
+    await _bulk_ask_list(call, state, types[0])
+
+async def _bulk_ask_type(call: CallbackQuery, state: FSMContext):
+    txt, kb = await bulk_type_prompt(call.from_user.id)
+    new_id = await _flow_edit(call.message.chat.id, call.message.message_id, txt, kb)
+    await state.update_data(last_menu_msg_id=new_id)
+
+@dp.callback_query(F.data.startswith("sell_bulk:"))
+async def cb_sell_bulk_type(call: CallbackQuery, state: FSMContext):
+    """Enable 2FA / Disable 2FA was tapped in Bulk Sell."""
+    sell_type = call.data.split(":", 1)[1]
+    if not SELL_GMAIL_STATUS:
+        await call.answer("⚠️ Selling Gmail is currently disabled by Admin!", show_alert=True)
+        return
+    if call.from_user.id in ACTIVE_SUBMISSIONS:
+        await call.answer("⏳ Your previous submission is still running. Please wait for it to finish.", show_alert=True)
+        return
+    if sell_type not in sell_types():
+        await call.answer(f"{SELL_TYPE_NAME.get(sell_type, 'This type')} is turned off right now.", show_alert=True)
+        await _bulk_ask_type(call, state)
+        return
+    if sell_type == 'no2fa' and SELL_REC_STATUS and len(await bulk_wait_lists(call.from_user.id)) >= BULK_WAIT_LISTS:
+        await call.answer(f"You have {BULK_WAIT_LISTS} lists waiting for recovery emails. Please finish or cancel one of them first.", show_alert=True)
+        return
+    await call.answer()
+    await park_task_flow(call.from_user.id, call.message.chat.id, state)
+    await state.clear()
+    await _bulk_ask_list(call, state, sell_type)
+
+async def _bulk_ask_list(call: CallbackQuery, state: FSMContext, sell_type: str):
     await state.set_state(UserState.bulk_selling_input)
     mid = call.message.message_id
-    await state.update_data(flow_msg_id=mid, last_menu_msg_id=mid)
-    txt, kb = await bulk_sell_prompt(call.from_user.id)
+    await state.update_data(flow_msg_id=mid, last_menu_msg_id=mid, bulk_type=sell_type)
+    txt, kb = await bulk_sell_prompt(call.from_user.id, sell_type=sell_type)
     new_id = await _flow_edit(call.message.chat.id, mid, txt, kb)
     if new_id != mid:
         await state.update_data(flow_msg_id=new_id, last_menu_msg_id=new_id)
@@ -10126,11 +10404,13 @@ async def process_bulk_sell_input(message: Message, state: FSMContext):
 
 _RX_GMAIL_CELL = re.compile(r"[A-Za-z0-9._%+\-]+@gmail\.com", re.I)
 
-def _bulk_lines_from_xlsx(data: bytes) -> list:
+def _bulk_lines_from_xlsx(data: bytes, sell_type: str = '2fa') -> list:
     """Reads a Bulk Sell .xlsx into 'gmail:password:2fa:app' lines, whatever the layout. For each row it finds
     the cell holding the Gmail and takes it plus the next three fields - so a heading row (no Gmail -> skipped),
     a serial-number / label first column, extra columns and cell colours are all ignored. Also accepts the whole
-    'gmail:password:2fa:app' packed into one cell (with or without a leading index). Standard library only."""
+    'gmail:password:2fa:app' packed into one cell (with or without a leading index). Standard library only.
+    sell_type 'no2fa': the same with 'gmail:password' (Gmail cell + the next one)."""
+    packed_min, columns = (2, 2) if sell_type == 'no2fa' else (3, 4)
     import xml.etree.ElementTree as ET
 
     def _local(t):
@@ -10190,11 +10470,11 @@ def _bulk_lines_from_xlsx(data: bytes) -> list:
                     parts = gcell.split(":")
                     k = next((j for j, p in enumerate(parts) if _RX_GMAIL_CELL.search(p)), 0)
                     rec = parts[k:]                 # drop a leading index like "1:" before the Gmail
-                    if len(rec) >= 3:
+                    if len(rec) >= packed_min:
                         lines.append(":".join(rec))
                         continue
-                # fields spread across columns: Gmail cell + the next three (skips an index/label first column)
-                lines.append(":".join(ordered[gi:gi + 4]))
+                # fields spread across columns: Gmail cell + the next ones (skips an index/label first column)
+                lines.append(":".join(ordered[gi:gi + columns]))
     return lines
 
 @dp.message(UserState.bulk_selling_input, F.document)
@@ -10233,7 +10513,7 @@ async def process_bulk_sell_file(message: Message, state: FSMContext):
         return
     if is_xlsx:
         try:
-            lines = _bulk_lines_from_xlsx(data)
+            lines = _bulk_lines_from_xlsx(data, (await state.get_data()).get('bulk_type') or '2fa')
         except Exception as e:
             print(f"Bulk sell xlsx parse error: {type(e).__name__}: {e}")
             await _bulk_error(message, state, "Could not read that Excel file. Use a real .xlsx with one account per row.")
@@ -10250,13 +10530,27 @@ async def process_bulk_sell_other(message: Message, state: FSMContext):
 
 async def _bulk_error(message: Message, state: FSMContext, error: str):
     """Shows what is wrong on the Bulk Sell card - the user stays in the step and can send the list again."""
-    text, kb = await bulk_sell_prompt(message.from_user.id, f"{E_NO} <b>{_esc(error)}</b>")
+    sell_type = (await state.get_data()).get('bulk_type') or '2fa'
+    text, kb = await bulk_sell_prompt(message.from_user.id, f"{E_NO} <b>{_esc(error)}</b>", sell_type)
     await _sell_show(message.chat.id, state, text, kb)
 
-def _bulk_parse_line(line: str) -> dict:
-    """One 'gmail:password:2fa_key:app_password' line. The password itself may contain ':'."""
+def _bulk_parse_line(line: str, sell_type: str = '2fa') -> dict:
+    """One 'gmail:password:2fa_key:app_password' line ('gmail:password' without 2FA). The password itself may contain ':'."""
     parts = [x.strip() for x in line.split(":")]
     shown = (parts[0] or "?")[:40]              # never more than the first field: the rest is secret
+    if sell_type == 'no2fa':
+        if len(parts) < 2:
+            return {"show": shown, "error": "Invalid format (expected gmail:password)"}
+        email, pw = normalize_gmail(parts[0]), line.strip().partition(":")[2].strip()
+        if not re.fullmatch(r"[a-z0-9]{6,30}@gmail\.com", email):
+            return {"show": shown, "error": "Not a valid Gmail address"}
+        if not pw:
+            return {"show": email, "error": "Missing password"}
+        if len(parts) >= 4 and extract_secret(parts[-2]) and valid_app_password(clean_app_password(parts[-1])):
+            return {"show": email, "error": "This one has a 2FA key - send it as Enable 2FA"}
+        if len(parts) >= 3 and re.fullmatch(r"[^\s@]+@[^\s@]+\.[A-Za-z]{2,}", parts[-1]):
+            return {"show": email, "error": "Send only gmail:password, without another email address"}
+        return {"show": email, "error": None, "email": email, "password": pw, "twofa": None, "app_pw": None}
     if len(parts) < 4:
         return {"show": shown, "error": "Invalid format (expected gmail:password:2fa_key:app_password)"}
     email, pw = normalize_gmail(parts[0]), ":".join(line.strip().split(":")[1:-2]).strip()
@@ -10284,32 +10578,41 @@ async def _bulk_save(job: dict):
             "ON CONFLICT (user_id) DO UPDATE SET chat_id=EXCLUDED.chat_id, card_id=EXCLUDED.card_id, username=EXCLUDED.username, "
             "tag=EXCLUDED.tag, running=EXCLUDED.running, body=EXCLUDED.body, updated_at=now()",
             job["user_id"], job["chat_id"], job["card_id"], job["username"], job["tag"], job["running"],
-            json.dumps({k: job[k] for k in ("left", "ok", "failed", "retry", "total")}))
+            json.dumps({k: job[k] for k in ("left", "ok", "failed", "retry", "total", "type", "rec", "sum", "wait")}))
     except Exception as e:
         print(f"[bulk] save error: {type(e).__name__}")
 
 def _bulk_job_from_row(r) -> dict:
+    body = json.loads(r["body"])
     return {"user_id": r["user_id"], "chat_id": r["chat_id"], "card_id": r["card_id"], "username": r["username"],
-            "tag": r["tag"], "running": r["running"], **json.loads(r["body"])}
+            "tag": r["tag"], "running": r["running"], "type": '2fa', "rec": False, "wait": [],
+            "sum": sell_rate('2fa') * body.get("ok", 0), **body}
 
 async def bulk_jobs_resume():
     """Start-up: continues every batch that was interrupted by a restart."""
     try:
         await _bulk_db("CREATE TABLE IF NOT EXISTS bulk_jobs (user_id BIGINT PRIMARY KEY, chat_id BIGINT, card_id BIGINT, "
                        "username TEXT, tag TEXT, running BOOLEAN, body TEXT, updated_at TIMESTAMPTZ DEFAULT now())")
+        await _bulk_db("CREATE TABLE IF NOT EXISTS bulk_waits (tag TEXT PRIMARY KEY, user_id BIGINT, chat_id BIGINT, card_id BIGINT, "
+                       "username TEXT, checking BOOLEAN DEFAULT FALSE, body TEXT, created_at TIMESTAMPTZ DEFAULT now(), "
+                       "updated_at TIMESTAMPTZ DEFAULT now())")
         await _bulk_db("DELETE FROM bulk_jobs WHERE updated_at < now() - interval '48 hours'")
+        await _bulk_db(f"DELETE FROM bulk_waits WHERE updated_at < now() - interval '{BULK_WAIT_DAYS} days'")
         rows = await _bulk_db("SELECT * FROM bulk_jobs WHERE running", fetch=True)
-        for r in rows:
+        checks = await _bulk_db("SELECT * FROM bulk_waits WHERE checking", fetch=True)
+        for r in list(rows) + list(checks):
             ACTIVE_SUBMISSIONS.add(r["user_id"])
     except Exception as e:
         print(f"[bulk] resume error: {type(e).__name__}: {e}")
         return
-    if rows:
-        print(f"[bulk] continuing {len(rows)} batch(es)")
+    if rows or checks:
+        print(f"[bulk] continuing {len(rows)} batch(es), {len(checks)} recovery email check(s)")
         async def _go():
             await asyncio.sleep(5)              # partner bots are started first
             for r in rows:
                 asyncio.create_task(_bulk_run(_bulk_job_from_row(r)))
+            for r in checks:
+                asyncio.create_task(_bulk_wait_check(_bulk_wait_from_row(r)))
         asyncio.create_task(_go())
 
 async def _bulk_start(message: Message, state: FSMContext, raw_lines: list, max_items: int = None, source: str = "list"):
@@ -10330,12 +10633,18 @@ async def _bulk_start(message: Message, state: FSMContext, raw_lines: list, max_
     if not BULK_UNLIMITED and len(lines) > cap:
         await _bulk_error(message, state, f"Too many accounts! You sent {len(lines)}; the max for a {source} is {cap}. Send a smaller batch.")
         return
+    sell_type = (await state.get_data()).get('bulk_type') or '2fa'
+    if sell_type not in sell_types():           # switched off by the admin while the list was written
+        await state.update_data(bulk_type=sell_types()[0])
+        await _bulk_error(message, state, f"{SELL_TYPE_NAME[sell_type]} is turned off right now. Please send the list in the format below.")
+        return
     ACTIVE_SUBMISSIONS.add(user_id)
     try:
         card = (await state.get_data()).get('flow_msg_id')
         await state.clear()
         job = {"user_id": user_id, "chat_id": chat_id, "card_id": card, "username": message.from_user.username,
-               "tag": generate_bulk_tag(), "running": True, "left": lines, "ok": 0, "failed": [], "retry": [], "total": len(lines)}
+               "tag": generate_bulk_tag(), "running": True, "left": lines, "ok": 0, "failed": [], "retry": [], "total": len(lines),
+               "type": sell_type, "rec": sell_type == 'no2fa' and SELL_REC_STATUS, "sum": 0.0, "wait": []}
         job["card_id"] = await _flow_edit(chat_id, card, _bulk_progress_text(job), None)
         await _bulk_save(job)
     except BaseException:
@@ -10350,13 +10659,15 @@ def _bulk_progress_text(job: dict) -> str:
         '━━━━━━━━━━━━━━━━━━\n\n'
         f"{render_bulk_progress_bar(done, total)} {int(100 * done / total) if total else 0}%\n"
         f"{E_BOX} <b>Progress:</b> {done}/{total}\n\n"
-        f"{E_OK} <b>Success:</b> {job['ok']}    {E_NO} <b>Failed:</b> {len(job['failed']) + len(job['retry'])}\n\n"
+        f"{E_OK} <b>{'Accepted' if job['rec'] else 'Success'}:</b> {len(job['wait']) if job['rec'] else job['ok']}    "
+        f"{E_NO} <b>Failed:</b> {len(job['failed']) + len(job['retry'])}\n\n"
         f"🏷 <b>Batch Tag:</b> <code>#{job['tag']}</code>"
     )
 
 async def _bulk_check_one(job: dict, line: str):
-    """-> (result, shown_email, reason): 'ok' | 'failed' | 'retry' (no answer right now). Same checks as a single sell."""
-    it = _bulk_parse_line(line)
+    """-> (result, shown_email, reason): 'ok' | 'failed' | 'retry' (no answer right now) | 'wait' (Disable 2FA: accepted, its
+    recovery email has to be added now). Same checks as a single sell."""
+    it = _bulk_parse_line(line, job["type"])
     if it["error"]:
         return "failed", it["show"], it["error"]
     email, password, app_pw = it["email"], it["password"], it["app_pw"]
@@ -10366,30 +10677,46 @@ async def _bulk_check_one(job: dict, line: str):
     if await _gmail_already_known(email):
         return "failed", email, "This Gmail already exists in the database"
     good = await gmail_check_state(email)
-    if good is None:
+    if good is None and not job["rec"]:         # with a recovery email the Gmail proves itself when that is added
         return "retry", email, later
-    if not good:
+    if good is False:
         return "failed", email, "This Gmail doesn't exist"
-    ok = await verify_app_password_state(email, app_pw)
-    if ok is None:
-        await asyncio.sleep(1)
+    if job["rec"]:
+        async with _BULK_FINALIZE_LOCK:         # one at a time: the same Gmail / password twice in a list is caught here
+            if email in job["_other"]:
+                return "failed", email, f"This Gmail is already in your list #{job['_other'][email]}"
+            if any(w[0] == email for w in job["wait"]):
+                return "failed", email, "This Gmail is twice in your list"
+            if UNIQUE_PASSWORD_CHECK and any(w[1] == password for w in job["wait"]):
+                return "failed", email, "This password is twice in your list - every Gmail needs its own"
+            rec = await sell_rec_take(job["user_id"], email)
+            if not rec:
+                return "failed", email, "No recovery email is free right now - send this Gmail again later"
+            job["wait"].append([email, password, rec["id"], rec["address"]])
+        return "wait", email, ""
+    if job["type"] == '2fa':
         ok = await verify_app_password_state(email, app_pw)
-    if ok is None:
-        return "retry", email, later
-    if not ok:
-        return "failed", email, "App Password verification failed"
-    if SELL_MAX_AGE_DAYS > 0:
+        if ok is None:
+            await asyncio.sleep(1)
+            ok = await verify_app_password_state(email, app_pw)
+        if ok is None:
+            return "retry", email, later
+        if not ok:
+            return "failed", email, "App Password verification failed"
+    if SELL_MAX_AGE_DAYS > 0 and job["type"] == '2fa':
         age_state, age_days = await check_sell_gmail_age(email, app_pw)
         if age_state == AGE_UNKNOWN:
             return "retry", email, later
         if age_state != AGE_OK:
             return "failed", email, sell_age_fail_reason(age_state, age_days)
     async with _BULK_FINALIZE_LOCK:             # one at a time: the same Gmail / password twice in a list is caught here
-        res = await finalize_sell_submission(job["user_id"], job["username"], email, password, it["twofa"], app_pw, bulk_tag=job["tag"])
+        res = await finalize_sell_submission(job["user_id"], job["username"], email, password, it["twofa"], app_pw, bulk_tag=job["tag"],
+                                             sell_type=job["type"])
     if res == 'dup':
         return "failed", email, "This Gmail already exists in the database"
     if res == 'dup_pass':
         return "failed", email, "Password already registered in system"
+    job["sum"] += res['amount']
     asyncio.create_task(notify_admin_new_hold(res['hold_id']))
     return "ok", email, ""
 
@@ -10397,6 +10724,7 @@ async def _bulk_run(job: dict):
     user_id, chat_id = job["user_id"], job["chat_id"]
     ACTIVE_SUBMISSIONS.add(user_id)
     todo = list(job["left"])
+    job["_other"] = {w[0]: b["tag"] for b in (await bulk_wait_lists(user_id) if job["rec"] else []) for w in b["wait"]}
 
     async def worker():
         while todo:
@@ -10406,7 +10734,11 @@ async def _bulk_run(job: dict):
             except Exception as e:
                 print(f"[bulk] item error: {type(e).__name__}: {e}")
                 result, shown, reason = "retry", line.split(":")[0][:40], "Could not be checked right now"
-            if result == "ok":
+                if job["rec"]:                  # a list that waits for recovery emails has no 'Try Again' button
+                    result, reason = "failed", "Could not be checked right now - send this Gmail again"
+            if result == "wait":
+                pass
+            elif result == "ok":
                 job["ok"] += 1
             elif result == "retry":
                 job["retry"].append([line, shown])
@@ -10430,6 +10762,9 @@ async def _bulk_run(job: dict):
         await asyncio.gather(*(worker() for _ in range(min(BULK_PARALLEL, len(todo)))))
         tick.cancel()
         await asyncio.gather(tick, return_exceptions=True)
+        if job["wait"]:                         # Disable 2FA: accepted, now the seller adds the recovery emails
+            await _bulk_wait_start(job)
+            return
         job["running"] = False
         await _bulk_save(job)                   # keeps only the lines 'Try Again' needs
         if job["ok"]:
@@ -10457,7 +10792,9 @@ async def _bulk_finish(job: dict):
         f"🏷 <b>Batch Tag:</b> <code>#{job['tag']}</code>",
     ]
     if job["ok"]:
-        lines.append(f"💰 <b>On Hold:</b> {format_currency(GMAIL_SELL_RATE * job['ok'], currency)} ({format_currency(GMAIL_SELL_RATE, currency)} × {job['ok']})")
+        each = job["sum"] / job["ok"]           # the price can have been changed while the list was running: then only the total is shown
+        same = abs(each - sell_rate(job["type"])) < 1e-9
+        lines.append(f"💰 <b>On Hold:</b> {format_currency(job['sum'], currency)}" + (f" ({format_currency(each, currency)} × {job['ok']})" if same else ""))
         lines += ['', f"{E_WARN} <b>Important:</b> Please make sure to <b>logout</b> of these accounts from your device!"]
     if failed:
         lines += ['', f"{E_WARN} <b>Failed Item(s):</b>"]
@@ -10500,13 +10837,249 @@ async def cb_bulk_retry(call: CallbackQuery, state: FSMContext):
             return
         await call.answer()
         left = [line for line, _shown in old["retry"]]
-        job = {**old, "chat_id": call.message.chat.id, "running": True, "left": left, "ok": 0, "failed": [], "retry": [], "total": len(left)}
+        job = {**old, "chat_id": call.message.chat.id, "running": True, "left": left, "ok": 0, "sum": 0.0, "failed": [], "retry": [], "total": len(left)}
         job["card_id"] = await _flow_edit(job["chat_id"], call.message.message_id, _bulk_progress_text(job), None)
         await _bulk_save(job)
     except BaseException:
         ACTIVE_SUBMISSIONS.discard(user_id)
         raise
     await _bulk_run(job)
+
+# ---- Disable 2FA lists: every Gmail got its own recovery email, the seller adds them and taps Check. The list is kept in the
+#      database, so it can be finished in parts and survives a restart. Only Gmails whose recovery email was added are submitted. ----
+BULK_WAIT_DAYS = 14          # an untouched list is closed after this many days
+BULK_WAIT_LISTS = 3          # waiting lists of one seller at the same time
+BULK_WAIT_PAGE = 10          # Gmails on one page of the card
+BULK_WAIT_PARALLEL = 5
+_BULK_WAIT_LAST = {}         # {user_id: time of the last Check}
+
+def _bulk_wait_from_row(r) -> dict:
+    return {"tag": r["tag"], "user_id": r["user_id"], "chat_id": r["chat_id"], "card_id": r["card_id"], "username": r["username"],
+            "checking": r["checking"], **json.loads(r["body"])}
+
+async def bulk_wait_lists(user_id: int) -> list:
+    """The seller's lists that still wait for recovery emails, oldest first."""
+    try:
+        rows = await _bulk_db(f"SELECT * FROM bulk_waits WHERE user_id=$1 AND updated_at > now() - interval '{BULK_WAIT_DAYS} days' "
+                              "ORDER BY created_at", user_id, fetch=True)
+        return [_bulk_wait_from_row(r) for r in rows]
+    except Exception as e:
+        print(f"[bulk-wait] list error: {type(e).__name__}")
+        return []
+
+async def _bulk_wait_save(bw: dict):
+    body = json.dumps({k: bw[k] for k in ("wait", "ok", "sum", "failed", "total")})
+    await _bulk_db(
+        "INSERT INTO bulk_waits (tag, user_id, chat_id, card_id, username, checking, body) VALUES ($1,$2,$3,$4,$5,$6,$7) "
+        "ON CONFLICT (tag) DO UPDATE SET chat_id=EXCLUDED.chat_id, card_id=EXCLUDED.card_id, checking=EXCLUDED.checking, "
+        "body=EXCLUDED.body, updated_at=now()",
+        bw["tag"], bw["user_id"], bw["chat_id"], bw["card_id"], bw["username"], bw["checking"], body)
+
+async def _bulk_wait_start(job: dict):
+    """The list was read: it is saved as a waiting list (a list that is already there is never overwritten) and shown."""
+    bw = {"tag": job["tag"], "user_id": job["user_id"], "chat_id": job["chat_id"], "card_id": job["card_id"], "username": job["username"],
+          "checking": False, "wait": job["wait"], "ok": job["ok"], "sum": job["sum"], "failed": job["failed"], "total": job["total"]}
+    bw = next((b for b in await bulk_wait_lists(job["user_id"]) if b["tag"] == job["tag"]), None) or bw
+    await _bulk_wait_save(bw)
+    await _bulk_db("DELETE FROM bulk_jobs WHERE user_id=$1 AND tag=$2", job["user_id"], job["tag"])
+    text, kb = bulk_wait_view(bw)
+    bw["card_id"] = await _flow_edit(bw["chat_id"], bw["card_id"], text, kb)
+    await _bulk_wait_save(bw)
+
+def bulk_wait_view(bw: dict, page: int = 0, note: str = ""):
+    """The list with one recovery email per Gmail (pages of 10) + Check."""
+    wait, tag = bw["wait"], bw["tag"]
+    pages = max(1, -(-len(wait) // BULK_WAIT_PAGE))
+    page = min(max(page, 0), pages - 1)
+    first = page * BULK_WAIT_PAGE
+    lines = [f"{tg(RECOVERY_ICON, '📬')} <b>Add the Recovery Emails</b>", '━━━━━━━━━━━━━━━━━━', '']
+    if note:
+        lines += [note, '']
+    lines += [f"{E_TIME} <b>Waiting:</b> {len(wait)}    {E_OK} <b>Submitted:</b> {bw['ok']}    {E_NO} <b>Failed:</b> {len(bw['failed'])}",
+              f"🏷 <b>Batch Tag:</b> <code>#{tag}</code>", '',
+              f"<blockquote>{E_WARN} Every Gmail has its <b>own</b> recovery email. Add it in that Gmail (Google Account → Security → "
+              "Recovery email), then tap <b>Check</b>. Leave 2FA off.\nTap an address to copy it. You can finish the list in parts, "
+              f"it stays open for {BULK_WAIT_DAYS} days.</blockquote>", '']
+    for i, (email, _pw, _rid, address) in enumerate(wait[first:first + BULK_WAIT_PAGE], start=first + 1):
+        lines += [f"<b>{i}.</b> <code>{_esc(email)}</code>\n      <code>{_esc(address)}</code>"]
+    if bw["failed"] and page == 0:
+        lines += ['', f"{E_NO} <b>Not accepted:</b>"] + [f"• <code>{_esc(em)}</code> — {_esc(reason)}" for em, reason in bw["failed"][:5]]
+        if len(bw["failed"]) > 5:
+            lines.append(f"<i>...and {len(bw['failed']) - 5} more (all of them are listed at the end)</i>")
+    kb = InlineKeyboardBuilder()
+    kb.row(InlineKeyboardButton(text=f"Check ({len(wait)})", icon_custom_emoji_id=ICON_OK, callback_data=f"bw:c:{tag}", style="success"))
+    if pages > 1:
+        nav = [InlineKeyboardButton(text="Prev", icon_custom_emoji_id=pe_id("◀️") or None, callback_data=f"bw:v:{tag}:{page - 1}")] if page else []
+        nav.append(InlineKeyboardButton(text=f"{page + 1}/{pages}", callback_data=f"bw:n:{tag}"))
+        if page < pages - 1:
+            nav.append(InlineKeyboardButton(text="Next", icon_custom_emoji_id=pe_id("▶️") or None, callback_data=f"bw:v:{tag}:{page + 1}"))
+        kb.row(*nav)
+    kb.row(InlineKeyboardButton(text="Get Excel File", icon_custom_emoji_id=pe_id("📄") or None, callback_data=f"bw:f:{tag}", style="primary"),
+           InlineKeyboardButton(text="How to Add?", icon_custom_emoji_id="5420323339723881652", callback_data="rec2_help", style="danger"))
+    _tb = tut_button("recovery", 0)
+    if _tb:
+        kb.row(_tb)
+    kb.row(InlineKeyboardButton(text="Back", icon_custom_emoji_id=ICON_BACK, callback_data="sell_mode_bulk"),
+           InlineKeyboardButton(text="Cancel the Rest", icon_custom_emoji_id=ICON_CANCEL, callback_data=f"bw:x:{tag}", style="danger"))
+    return "\n".join(lines), kb.as_markup()
+
+async def _bulk_wait_end(bw: dict):
+    """Nothing waits any more (all submitted, or the rest was cancelled): the normal result card."""
+    await _bulk_finish({"user_id": bw["user_id"], "chat_id": bw["chat_id"], "card_id": bw["card_id"], "tag": bw["tag"], "type": 'no2fa',
+                        "total": bw["ok"] + len(bw["failed"]), "ok": bw["ok"], "sum": bw["sum"], "failed": bw["failed"], "retry": []})
+    await _bulk_db("DELETE FROM bulk_waits WHERE tag=$1", bw["tag"])
+
+def _bulk_wait_progress(bw: dict, done: int, total: int, ok: int) -> str:
+    return (f"{E_CHECK} <b>Checking your list...</b>\n━━━━━━━━━━━━━━━━━━\n\n"
+            f"{render_bulk_progress_bar(done, total)} {int(100 * done / total) if total else 100}%\n"
+            f"{E_BOX} <b>Progress:</b> {done}/{total}\n\n{E_OK} <b>Submitted:</b> {ok}\n\n"
+            f"🏷 <b>Batch Tag:</b> <code>#{bw['tag']}</code>")
+
+async def _bulk_wait_check(bw: dict):
+    """Check: the Gmails whose recovery email was added are submitted, the others stay in the list."""
+    user_id, chat_id = bw["user_id"], bw["chat_id"]
+    ACTIVE_SUBMISSIONS.add(user_id)
+    todo, total = list(bw["wait"]), len(bw["wait"])
+    n = {"done": 0, "ok": 0, "bad": 0, "silent": 0}
+
+    async def worker():
+        while todo:
+            item = todo.pop(0)
+            email, password, rid, _address = item
+            try:
+                rec = await recovery_get(rid)
+                found, when = await recovery_check_verify(rec, email) if rec else (False, None)
+                if found is None:
+                    n["silent"] += 1
+                elif found:
+                    async with _BULK_FINALIZE_LOCK:
+                        res = await finalize_sell_submission(user_id, bw["username"], email, password, None, None, bulk_tag=bw["tag"],
+                                                             sell_type='no2fa', rec=rec, rec_verified_at=when or datetime.utcnow())
+                        bw["wait"].remove(item)
+                        if res in ('dup', 'dup_pass'):
+                            n["bad"] += 1
+                            bw["failed"].append([email, "This Gmail already exists in the database" if res == 'dup' else "Password already registered in system"])
+                            await sell_rec_release([rid])
+                        else:
+                            n["ok"] += 1
+                            bw["ok"] += 1
+                            bw["sum"] += res['amount']
+                            asyncio.create_task(notify_admin_new_hold(res['hold_id']))
+                        await _bulk_wait_save(bw)
+            except Exception as e:
+                print(f"[bulk-wait] item error: {type(e).__name__}: {e}")
+                n["silent"] += 1
+            n["done"] += 1
+
+    async def ticker():
+        while True:
+            await asyncio.sleep(1.5)
+            try:
+                await bot.edit_message_text(text=_bulk_wait_progress(bw, n["done"], total, n["ok"]), chat_id=chat_id,
+                                            message_id=bw["card_id"], parse_mode=ParseMode.HTML)
+            except TelegramRetryAfter as e:
+                await asyncio.sleep(float(e.retry_after))
+            except Exception:
+                pass
+
+    tick = asyncio.create_task(ticker())
+    try:
+        await asyncio.gather(*(worker() for _ in range(min(BULK_WAIT_PARALLEL, len(todo)))))
+        tick.cancel()
+        await asyncio.gather(tick, return_exceptions=True)
+        bw["checking"] = False
+        await _bulk_wait_save(bw)
+        if n["ok"]:
+            asyncio.create_task(alert_workers_new_sell())
+        if not bw["wait"]:
+            await _bulk_wait_end(bw)
+            return
+        note = [f"{E_OK} <b>{n['ok']} submitted now.</b>"] if n["ok"] else []
+        if n["bad"]:
+            note.append(f"{E_NO} <b>{n['bad']} not accepted.</b>")
+        if n["silent"] >= total:
+            note.append(f"{E_WARN} <b>Could not check right now.</b> Please wait a minute and tap <b>Check</b> again.")
+        else:
+            note.append(f"{E_WARN} <b>{len(bw['wait'])} not ready yet.</b> Add the recovery email - or tap <b>Send a new code</b> on "
+                        "Google's recovery email page - then tap <b>Check</b> again.")
+        text, kb = bulk_wait_view(bw, 0, "\n".join(note))
+        bw["card_id"] = await _flow_edit(chat_id, bw["card_id"], text, kb)
+        await _bulk_wait_save(bw)
+    except Exception as e:
+        print(f"[bulk-wait] {type(e).__name__}: {e}")
+        traceback.print_exc()
+    finally:
+        tick.cancel()
+        ACTIVE_SUBMISSIONS.discard(user_id)
+
+@dp.callback_query(F.data.startswith("bw:"))
+async def cb_bulk_wait(call: CallbackQuery, state: FSMContext):
+    """Buttons of a list that waits for its recovery emails: v = page, c = check, f = file, x / xy = cancel the rest."""
+    parts = call.data.split(":")
+    act, tag = parts[1], parts[2]
+    user_id, chat_id, mid = call.from_user.id, call.message.chat.id, call.message.message_id
+    if act == "n":
+        await call.answer()
+        return
+    bw = next((b for b in await bulk_wait_lists(user_id) if b["tag"] == tag), None)
+    if not bw or not bw["wait"]:
+        await _flow_session_gone(call)
+        return
+    if user_id in ACTIVE_SUBMISSIONS:
+        await call.answer("⏳ Your previous submission is still running. Please wait for it to finish.", show_alert=True)
+        return
+    bw.update(chat_id=chat_id, card_id=mid)
+    if act == "f":
+        await call.answer()
+        data = build_simple_xlsx([(w[0], w[3]) for w in bw["wait"]], headers=("Gmail", "Recovery Email"), sheet_name="Recovery emails")
+        await bot.send_document(chat_id, BufferedInputFile(data, filename=f"recovery_emails_{tag}.xlsx"),
+                                caption=f"{tg(RECOVERY_ICON, '📬')} <b>{len(bw['wait'])}</b> Gmail(s) with their recovery email - batch #{tag}", parse_mode=ParseMode.HTML)
+        return
+    if act == "x":
+        await call.answer()
+        kb = InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="Yes, cancel the rest", icon_custom_emoji_id=ICON_NO, callback_data=f"bw:xy:{tag}", style="danger")],
+            [InlineKeyboardButton(text="Back", icon_custom_emoji_id=ICON_BACK, callback_data=f"bw:v:{tag}:0", style="primary")]])
+        await _flow_edit(chat_id, mid, (
+            f"{E_WARN} <b>Cancel the {len(bw['wait'])} waiting Gmail(s)?</b>\n━━━━━━━━━━━━━━━━━━\n\n"
+            "<blockquote>They will <b>not</b> be submitted." + (f" The {bw['ok']} already submitted stay submitted." if bw["ok"] else "") + "</blockquote>"), kb)
+        return
+    if act == "xy":
+        await call.answer("Cancelled")
+        await sell_rec_release([w[2] for w in bw["wait"]])
+        bw["wait"] = []
+        if bw["ok"] or bw["failed"]:
+            await _bulk_wait_end(bw)
+        else:
+            await _bulk_db("DELETE FROM bulk_waits WHERE tag=$1", tag)
+            await cb_menu_back(call, state)
+        return
+    if act == "c":
+        if not SELL_GMAIL_STATUS:
+            await call.answer("⚠️ Selling Gmail is currently disabled by Admin!", show_alert=True)
+            return
+        if time.time() - _BULK_WAIT_LAST.get(user_id, 0) < 5:
+            await call.answer("⏳ Please wait a few seconds.")
+            return
+        ACTIVE_SUBMISSIONS.add(user_id)
+        try:
+            await call.answer()
+            if len(_BULK_WAIT_LAST) > 5000:
+                _BULK_WAIT_LAST.clear()
+            bw["checking"] = True
+            bw["card_id"] = await _flow_edit(chat_id, mid, _bulk_wait_progress(bw, 0, len(bw["wait"]), 0), None)
+            await _bulk_wait_save(bw)
+        except BaseException:
+            ACTIVE_SUBMISSIONS.discard(user_id)
+            raise
+        await _bulk_wait_check(bw)
+        _BULK_WAIT_LAST[user_id] = time.time()
+        return
+    await call.answer()                         # v: another page of the list
+    page = int(parts[3]) if len(parts) > 3 and parts[3].lstrip("-").isdigit() else 0
+    text, kb = bulk_wait_view(bw, page)
+    bw["card_id"] = await _flow_edit(chat_id, mid, text, kb)
+    await _bulk_wait_save(bw)
 
 _SELL_RETRY_AT = {}      # {user_id: time} - when the last "send it again" screen was shown (older queued messages are dropped)
 _STEP_OK_AT = {}         # {user_id: time} - when the last QR / key was accepted (extra photos of the same album are dropped)
@@ -10529,7 +11102,9 @@ async def process_sell_text(message: Message, state: FSMContext):
             if cur == UserState.selling_password.state:
                 await _sell_got_password(message.chat.id, message.from_user, message.text.strip(), state)
                 return
-        if cur == UserState.submitting_twofa.state:         # the user was faster than the bot
+        if cur == UserState.selling_type.state:             # the user was faster than the bot
+            await process_sell_type_message(message, state)
+        elif cur == UserState.submitting_twofa.state:
             await process_twofa_input(message, state)
         elif cur == UserState.submitting_apppass.state:
             await process_app_password(message, state)
@@ -10658,20 +11233,164 @@ async def _sell_got_password(chat_id: int, user, password: str, state: FSMContex
         await _sell_repeat(chat_id, user_id, state, text, kb)
         return
 
-    if sell_twofa_required():
-        # Next: Recovery Email (skipped when /no email is active) -> 2FA key / QR -> OTP code -> App Password -> submitted
+    await state.update_data(flow='sell', email=username, gmail_password=password, sell_password=password)
+    types = sell_types()
+    if len(types) > 1:
+        await state.set_state(UserState.selling_type)
+        text, kb = await sell_type_prompt(user_id, username)
+        await _sell_show(chat_id, state, text, kb)
+        return
+    await _sell_go_type(chat_id, user, state, types[0])
+
+async def _sell_go_type(chat_id: int, user, state: FSMContext, sell_type: str):
+    """The type is known: shows its next step, or submits when nothing more is needed."""
+    data = await state.get_data()
+    email = data.get('email')
+    if sell_type == '2fa':
+        # Recovery Email (skipped when /no email is active) -> 2FA key / QR -> OTP code -> App Password -> submitted
         next_state, text, kb = build_post_password_prompt('sell')
-        await state.update_data(flow='sell', email=username, gmail_password=password, sell_password=password, twofa_tries=0)
+        await state.update_data(twofa_tries=0, twofa_secret=None, sell_rec_id=None, sell_rec_addr=None)
         await state.set_state(next_state)
         await _sell_show(chat_id, state, text, kb)
         return
+    if not SELL_REC_STATUS:                 # Disable 2FA without the recovery email step: Username -> Password -> submitted
+        await _sell_submit_no2fa(chat_id, user, state)
+        return
+    rec = await sell_rec_take(user.id, email)
+    if not rec:
+        await state.set_state(UserState.selling_type)
+        text, kb = await sell_type_prompt(
+            user.id, email, f"{E_WARN} <b>Every recovery email is busy right now.</b>\nPlease tap <b>Disable 2FA</b> again in a few minutes.")
+        await _sell_show(chat_id, state, text, kb)
+        return
+    await state.update_data(sell_rec_id=rec['id'], sell_rec_addr=rec['address'], twofa_secret=None)
+    await state.set_state(UserState.selling_recovery)
+    text, kb = build_sell_recovery_prompt(email, rec['address'])
+    await _sell_show(chat_id, state, text, kb)
 
-    # 2FA step is OFF (and no age limit): Username -> Password -> submit immediately
+@dp.callback_query(F.data.startswith("sell_type:"))
+async def cb_sell_type(call: CallbackQuery, state: FSMContext):
+    """Enable 2FA / Disable 2FA was tapped."""
+    user_id, sell_type = call.from_user.id, call.data.split(":", 1)[1]
+    async with _twofa_user_lock(user_id):                   # a double tap is handled once
+        data = await state.get_data()
+        cur = await state.get_state()
+        if data.get('flow') != 'sell' or cur != UserState.selling_type.state:
+            if data.get('flow') == 'sell' and data.get('flow_msg_id') == call.message.message_id and cur:
+                await call.answer()                         # second tap: the next step is already on the screen
+            else:
+                await _flow_session_gone(call)
+            return
+        if not SELL_GMAIL_STATUS:
+            await call.answer()
+            await _sell_closed(call.message.chat.id, state)
+            return
+        await state.update_data(flow_msg_id=call.message.message_id, last_menu_msg_id=call.message.message_id)
+        if sell_type not in sell_types():                   # switched off by the admin in the meantime
+            await call.answer(f"{SELL_TYPE_NAME.get(sell_type, 'This type')} is turned off right now.", show_alert=True)
+            text, kb = await sell_type_prompt(user_id, data.get('email') or '')
+            await _sell_show(call.message.chat.id, state, text, kb)
+            return
+        await call.answer()
+        await _sell_go_type(call.message.chat.id, call.from_user, state, sell_type)
+
+@dp.callback_query(F.data == "sell_type_back")
+async def cb_sell_type_back(call: CallbackQuery, state: FSMContext):
+    """'Back' on the 2FA step or on the recovery email step: the other type can be chosen."""
+    data = await state.get_data()
+    if data.get('flow') != 'sell' or not data.get('email') or await state.get_state() not in (
+            UserState.submitting_twofa.state, UserState.selling_recovery.state, UserState.selling_type.state):
+        await _flow_session_gone(call)
+        return
+    await call.answer()
+    await clear_recovery_new_code_hint(call.message.chat.id)
+    await state.set_state(UserState.selling_type)
+    await state.update_data(flow_msg_id=call.message.message_id, last_menu_msg_id=call.message.message_id,
+                            twofa_secret=None, twofa_tries=0, sell_rec_id=None, sell_rec_addr=None)
+    text, kb = await sell_type_prompt(call.from_user.id, data['email'])
+    await _sell_show(call.message.chat.id, state, text, kb)
+
+@dp.message(UserState.selling_type, F.photo | F.document | (F.text & ~F.text.startswith("/") & ~F.text.in_(MENU_BUTTONS)))
+async def process_sell_type_message(message: Message, state: FSMContext):
+    """A QR or a 2FA key while the type is still asked means Enable 2FA - the seller does not have to send it again."""
+    has_key = bool(message.photo or message.document or extract_secret(message.text or ""))
+    if has_key and '2fa' in sell_types() and not RECOVERY_EMAIL_ENABLED:
+        async with _twofa_user_lock(message.from_user.id):
+            if await state.get_state() == UserState.selling_type.state:
+                await state.update_data(twofa_tries=0, twofa_secret=None)
+                await state.set_state(UserState.submitting_twofa)
+        await process_twofa_input(message, state)
+        return
+    await _sell_button_needed(message, state)
+
+@dp.message(StateFilter(UserState.selling_type, UserState.selling_recovery), ~F.text)
+@dp.message(UserState.selling_recovery, F.text, ~F.text.startswith("/"), ~F.text.in_(MENU_BUTTONS))
+async def _sell_button_needed(message: Message, state: FSMContext):
+    """A message on a step that only needs a button: the step is shown again with a short note."""
+    delete_user_input(message)
+    screen = await sell_current_screen(message.from_user.id, state)
+    if not screen:
+        return
+    todo = ("Choose one with the buttons below." if await state.get_state() == UserState.selling_type.state
+            else "Add the recovery email, then tap Done.")
+    await _sell_show(message.chat.id, state, f"{E_WARN} <b>{todo}</b>\n\n{screen[0]}", screen[1])
+
+@dp.callback_query(F.data == "sell_rec_done")
+async def cb_sell_recovery_done(call: CallbackQuery, state: FSMContext):
+    """Disable 2FA: 'Done' after the recovery email was added -> looks for it, then submits."""
+    user_id, chat_id, msg_id = call.from_user.id, call.message.chat.id, call.message.message_id
+    data = await state.get_data()
+    email, rid = data.get('email'), data.get('sell_rec_id')
+    if data.get('flow') != 'sell' or not rid or await state.get_state() != UserState.selling_recovery.state:
+        await _flow_session_gone(call)
+        return
+    key = (user_id, f"sell{rid}")
+    if key in _REC_VERIFY_BUSY or user_id in ACTIVE_SUBMISSIONS:
+        await call.answer("⏳ Already checking - please wait...")
+        return
+    if time.time() - _REC_LAST_CHECK.get(key, 0) < 4:
+        await call.answer("⏳ Please wait a few seconds.")
+        return
+    await call.answer()
+    if len(_REC_LAST_CHECK) > 5000:
+        _REC_LAST_CHECK.clear()
+    _REC_LAST_CHECK[key] = time.time()
+    rec = await recovery_get(rid)
+    if not rec or rec.get('status') != 'assigned' or rec.get('gmail') != email:
+        await _sell_go_type(chat_id, call.from_user, state, 'no2fa')      # a very old card: its address was given back, take one again
+        return
+
+    _REC_VERIFY_BUSY.add(key)
+    try:
+        found, mail_dt, api_errors, msg_id = await rec_wait_for_mail(chat_id, msg_id, rec, email)
+    finally:
+        _REC_VERIFY_BUSY.discard(key)
+    now_data = await state.get_data()
+    if await state.get_state() != UserState.selling_recovery.state or now_data.get('sell_rec_id') != rid:
+        if now_data.get('flow_msg_id') != msg_id:           # cancelled / another submission was opened while it was checked
+            await _flow_closed(chat_id, msg_id)
+        return
+    await state.update_data(flow_msg_id=msg_id, last_menu_msg_id=msg_id)
+    if found:
+        await clear_recovery_new_code_hint(chat_id)
+        await _sell_submit_no2fa(chat_id, call.from_user, state, rec, mail_dt or datetime.utcnow())
+        return
+    no_answer = api_errors >= REC_VERIFY_STEPS
+    text, kb = build_sell_recovery_prompt(email, rec['address'], rec_not_found_text(no_answer))
+    await _sell_show(chat_id, state, text, kb)
+    if not no_answer:
+        await send_recovery_new_code_hint(chat_id)
+
+async def _sell_submit_no2fa(chat_id: int, user, state: FSMContext, rec=None, verified_at=None):
+    """Disable 2FA: everything is there -> submitted (rec = the recovery email that was added, None when that step is OFF)."""
+    user_id = user.id
     if user_id in ACTIVE_SUBMISSIONS:
         return
     ACTIVE_SUBMISSIONS.add(user_id)
     try:
-        res = await finalize_sell_submission(user_id, user.username, username, password, None, None)
+        data = await state.get_data()
+        username, password = data.get('email'), data.get('gmail_password')
+        res = await finalize_sell_submission(user_id, user.username, username, password, None, None, sell_type='no2fa', rec=rec, rec_verified_at=verified_at)
         if res == 'dup':
             await state.set_state(UserState.selling_username)
             text, kb = await sell_username_prompt(
@@ -10679,8 +11398,9 @@ async def _sell_got_password(chat_id: int, user, password: str, state: FSMContex
             await _sell_repeat(chat_id, user_id, state, text, kb)
             return
         if res == 'dup_pass':
+            await state.set_state(UserState.selling_password)
             text, kb = sell_password_prompt(username, password_already_registered_text())
-            await _sell_repeat(chat_id, user_id, state, text, kb)
+            await _sell_repeat(chat_id, user_id, state, text, kb, sell_username=username)
             return
         await state.clear()
         user_data = await get_user_data(user_id)
@@ -11441,9 +12161,10 @@ async def admin_cmd_list_hidden_commands(message: Message, state: FSMContext):
         f"• <code>/sent pending</code> — send <b>all</b> pending Gmails straight to the Holder &amp; post their credentials (+ .txt file if more than 38)\n"
         f"• <code>/adduser 123456789 gmail password</code> — assign <b>one existing Gmail task</b> to a user (must not be Pending / Holder / Released); the user is notified\n"
         f"• <code>/clear all</code> — wipe every user's <b>main balance</b> to 0 (two confirmations required)\n"
-        f"• <code>/file</code> — checks the App Password of Sell Gmails not given yet (Pending, Holder, Paid), then <b>Confirm</b> → .xlsx. Each Gmail only once; nothing is rejected\n"
-        f"• <code>/text</code> — Holder + Pending Gmails as <code>gmail:password:2fakey:app-password</code> lines with a summary first (each Gmail only once)\n"
-        f"• <code>/give</code> — Gmails <b>currently in the Holder</b>: pick <b>2FA task | Recovery task | Sell Gmail</b>, output uses your own line format (<code>{{gmail}} {{password}} {{2fa}} {{app}} {{recovery}} {{inbox}} {{link}}</code>, change it with <b>Edit format</b>). Each Gmail only once\n"
+        f"<i>The exports ask <b>Enable 2FA</b> or <b>Disable 2FA</b> every time:</i>\n"
+        f"• <code>/file</code> — checks the Gmails not given yet (Pending, Holder, Paid), then <b>Confirm</b> → .xlsx. Each Gmail only once; nothing is rejected\n"
+        f"• <code>/text</code> — Holder + Pending Gmails as plain lines with a summary first (each Gmail only once)\n"
+        f"• <code>/give</code> — Gmails <b>currently in the Holder</b>, output uses your own line format (<code>{{gmail}} {{password}} {{2fa}} {{app}} {{recovery}} {{inbox}} {{link}}</code>, change it with <b>Edit format</b>). Each Gmail only once\n"
         f"• <code>/paid</code> — same for <b>Released &amp; Paid</b> Gmails; never lists a Gmail that <code>/give</code> already gave\n"
         f"• <code>/give 5</code> / <code>/paid sell 10-15</code> — only Gmails that are 5 days / 10 to 15 days old\n"
         f"• <code>/all</code> — <b>every</b> Gmail (Released / Pending / Holder / Rejected) as <code>gmail / pass / 2fa / app pass</code> blocks; the Gmail + App Password are checked first and only <b>valid</b> ones are given\n"
@@ -12732,7 +13453,7 @@ async def cb_hold_send_all(call: CallbackQuery):
     try:
         await call.message.edit_text(
             f"{E_OK} <b>{len(moved)} {hold_kind_label(kind)} request(s) moved to the Holder.</b>\n"
-            f"{E_HOLDER} Credentials are posted below (gmail / password / 2fakey / app password).",
+            f"{E_HOLDER} Credentials are posted below ({creds_format_text(moved)}).",
             parse_mode=ParseMode.HTML, reply_markup=None
         )
     except Exception:
@@ -12755,7 +13476,7 @@ async def post_moved_credentials(message: Message, kind: str, moved: list):
     label = hold_kind_label(kind)
     await message.answer(
         f"{E_OK} <b>{len(moved)} {label} request(s) moved to the Holder.</b>\n"
-        f"{E_HOLDER} Credentials are posted below (gmail / password / 2fakey / app password).",
+        f"{E_HOLDER} Credentials are posted below ({creds_format_text(moved)}).",
         parse_mode=ParseMode.HTML
     )
     blocks = [hold_creds_text(h) for h in moved]
@@ -12765,7 +13486,7 @@ async def post_moved_credentials(message: Message, kind: str, moved: list):
         try:
             await message.answer_document(
                 BufferedInputFile("\n\n".join(blocks).encode("utf-8"), filename=f"{kind}_gmail_holder_{len(moved)}.txt"),
-                caption=f"{E_HOLDER} {len(moved)} {label} - gmail / password / 2fakey / app password",
+                caption=f"{E_HOLDER} {len(moved)} {label} - {creds_format_text(moved)}",
                 parse_mode=ParseMode.HTML
             )
         except Exception as e:
@@ -13010,6 +13731,7 @@ async def render_holder_dashboard():
         t_count = await conn.fetchval("SELECT COUNT(*) FROM holds WHERE kind='task' AND COALESCE(task_type,'') <> 'recovery' AND status='in_holder'") or 0
         r_count = await conn.fetchval("SELECT COUNT(*) FROM holds WHERE kind='task' AND task_type='recovery' AND status='in_holder'") or 0
         s_count = await conn.fetchval("SELECT COUNT(*) FROM holds WHERE kind='sell' AND status='in_holder'") or 0
+        s_no = await conn.fetchval(f"SELECT COUNT(*) FROM holds h WHERE {hold_section_sql('sell_no2fa')} AND h.status='in_holder'") or 0
         total_amt = await conn.fetchval("SELECT COALESCE(SUM(amount), 0) FROM holds WHERE status='in_holder'") or 0.0
         due = await conn.fetchval("SELECT COUNT(*) FROM holds WHERE status='in_holder' AND release_at <= $1", datetime.utcnow()) or 0
 
@@ -13027,7 +13749,7 @@ async def render_holder_dashboard():
 
     text = (
         f"{E_HOLDER} <b>Holder</b>\n━━━━━━━━━━━━━━━━━━\n"
-        f"{E_BOX} <b>Sell Gmail in Holder:</b> <code>{s_count}</code>\n"
+        f"{E_BOX} <b>Sell Gmail in Holder:</b> <code>{s_count}</code>{sell_split_text(s_count, s_no)}\n"
         f"{E_UP} <b>Task Gmail (2FA) in Holder:</b> <code>{t_count}</code>\n"
         f"{tg('5310278924616356636', '📬')} <b>Recovery Gmail in Holder:</b> <code>{r_count}</code>\n"
         f"{E_MONEY} <b>Total Amount Held:</b> ${to_usd(float(total_amt)):.2f}\n"
@@ -22843,16 +23565,15 @@ async def cb_giveaway_play(call: CallbackQuery):
 
 def build_change_values_text() -> str:
     """Builds the 'Change System Rates & Limits' panel text (same output as the old repeated blocks)."""
-    task_usd = DEFAULT_TASK_RATE / USD_TO_INR
-    sell_usd = GMAIL_SELL_RATE / USD_TO_INR
-    min_w_usd = MIN_WITHDRAWAL_AMT / USD_TO_INR
+    on_off = lambda on: f"{E_GREEN} ON" if on else f"{E_RED} OFF"
+    no2fa_price = money_usd(SELL_NO2FA_RATE) if SELL_NO2FA_RATE else "not set"
 
     return (
         f"<tg-emoji emoji-id=\"5893161718179173515\">⚙️</tg-emoji> <b>Change System Rates & Limits</b>\n"
         f"━━━━━━━━━━━━━━━━━━\n"
         f"📝 <b>Tasks Rate:</b> {money_usd(DEFAULT_TASK_RATE)}\n"
         f"{tg('5310278924616356636', '📬')} <b>Recovery Task Rate:</b> {money_usd(RECOVERY_TASK_RATE)}\n"
-        f"<tg-emoji emoji-id=\"5377548235709619284\">📨</tg-emoji> <b>Sell Rate:</b> {money_usd(GMAIL_SELL_RATE)}\n"
+        f"<tg-emoji emoji-id=\"5377548235709619284\">📨</tg-emoji> <b>Sell Rate:</b> Enable 2FA {money_usd(GMAIL_SELL_RATE)} • Disable 2FA {no2fa_price}\n"
         f"<tg-emoji emoji-id=\"5444856076954520455\">💸</tg-emoji> <b>Min. Withdrawal:</b> {money_usd(MIN_WITHDRAWAL_AMT)}\n"
         f"<tg-emoji emoji-id=\"6005570495603282482\">🔑</tg-emoji> <b>Task Password:</b> <code>{DEFAULT_TASK_PASS}</code>\n"
         f"🔒 <b>Password Mode:</b> {'<tg-emoji emoji-id=\"5416081784641168838\">🟢</tg-emoji> Fixed Default' if DEFAULT_TASK_PASS_STATUS else '<tg-emoji emoji-id=\"5411225014148014586\">🔴</tg-emoji> Random'}\n"
@@ -22862,8 +23583,9 @@ def build_change_values_text() -> str:
         f"<tg-emoji emoji-id=\"5197269100878907942\">✍️</tg-emoji> <b>Single Tasks:</b> {'<tg-emoji emoji-id=\"5416081784641168838\">🟢</tg-emoji> ON' if SINGLE_TASK_STATUS else '<tg-emoji emoji-id=\"5411225014148014586\">🔴</tg-emoji> OFF (Unlimited)'}\n"
         f"<tg-emoji emoji-id=\"5377548235709619284\">📨</tg-emoji> <b>Sell Gmail:</b> {'<tg-emoji emoji-id=\"5416081784641168838\">🟢</tg-emoji> ON' if SELL_GMAIL_STATUS else '<tg-emoji emoji-id=\"5411225014148014586\">🔴</tg-emoji> OFF'}\n"
         f"{E_LOCK} <b>Task 2FA Step:</b> {'<tg-emoji emoji-id=\"5416081784641168838\">🟢</tg-emoji> ON' if TWOFA_TASK_STATUS else '<tg-emoji emoji-id=\"5411225014148014586\">🔴</tg-emoji> OFF (validate & submit instantly)'}\n"
-        f"{E_LOCK} <b>Sell 2FA Step:</b> {'<tg-emoji emoji-id=\"5416081784641168838\">🟢</tg-emoji> ON' if TWOFA_SELL_STATUS else '<tg-emoji emoji-id=\"5411225014148014586\">🔴</tg-emoji> OFF (validate, password & submit)'}\n"
-        f"{E_TIME} <b>Sell Gmail Age:</b> {(E_GREEN + f' {sell_age_window_text()} old - 2FA + App Password always asked') if SELL_MAX_AGE_DAYS > 0 else E_RED + ' OFF (any age)'}\n"
+        f"{E_LOCK} <b>Sell Types:</b> Enable 2FA {on_off('2fa' in sell_types())} • Disable 2FA {on_off('no2fa' in sell_types())}"
+        + (f" (recovery email {'ON' if SELL_REC_STATUS else 'OFF'})" if 'no2fa' in sell_types() else "") + "\n"
+        f"{E_TIME} <b>Sell Gmail Age:</b> {(E_GREEN + f' {sell_age_window_text()} old (checked for Enable 2FA only)') if SELL_MAX_AGE_DAYS > 0 else E_RED + ' OFF (any age)'}\n"
         f"<tg-emoji emoji-id=\"5195033767969839232\">⚡️</tg-emoji> <b>Ultra Gateway:</b> {'<tg-emoji emoji-id=\"5416081784641168838\">🟢</tg-emoji> ON (shown in withdrawal options)' if ULTRA_STATUS else '<tg-emoji emoji-id=\"5411225014148014586\">🔴</tg-emoji> OFF (hidden from withdrawal options)'}\n"
         f"<tg-emoji emoji-id=\"5444856076954520455\">💸</tg-emoji> <b>Withdrawal:</b> {E_GREEN + ' ON' if WITHDRAWAL_STATUS else E_RED + ' OFF (users cannot withdraw)'}\n"
         f"━━━━━━━━━━━━━━━━━━\n\n"
@@ -22994,33 +23716,188 @@ async def cb_admin_toggle_ultra_status(call: CallbackQuery):
     except Exception:
         pass
 
+def build_sell_types_text() -> str:
+    """Change Values > Sell: Enable / Disable 2FA - both types, their prices and the recovery email step."""
+    types = sell_types()
+    state = lambda on: f"{E_GREEN} ON" if on else f"{E_RED} OFF"
+    no2fa = f"{state('no2fa' in types)} · <b>{money_usd(SELL_NO2FA_RATE)}</b>" if SELL_NO2FA_RATE else (
+        f"{E_GREEN} ON · <b>{money_usd(GMAIL_SELL_RATE)}</b> (no own price yet)" if 'no2fa' in types else f"{E_RED} OFF - <b>set its price to turn it ON</b>")
+    if len(types) > 1:
+        now = "After Gmail and password the bot asks the seller: <b>Enable 2FA</b> or <b>Disable 2FA</b>."
+    elif types[0] == '2fa':
+        now = "Only Enable 2FA is ON, so sellers are not asked. They go straight to the 2FA step."
+    else:
+        now = "Only Disable 2FA is ON, so sellers are not asked. " + ("They go straight to the recovery email step." if SELL_REC_STATUS else "The Gmail is submitted right after the password.")
+    text = (
+        f"{E_LOCK} <b>Sell Gmail: Enable / Disable 2FA</b>\n━━━━━━━━━━━━━━━━━━\n"
+        f"{now} Bulk Sell works the same way.\n\n"
+        f"{sell_type_icon('2fa')} <b>Enable 2FA:</b> {state('2fa' in types)} · <b>{money_usd(GMAIL_SELL_RATE)}</b>\n"
+        f"{sell_type_icon('no2fa')} <b>Disable 2FA:</b> {no2fa}\n"
+        f"{tg(RECOVERY_ICON, '📬')} <b>Recovery email step:</b> {state(SELL_REC_STATUS)}\n"
+        "<i>" + ("Disable 2FA: the seller must add the recovery email the bot gives him before the Gmail is submitted."
+                 if SELL_REC_STATUS else "Disable 2FA: no recovery email is asked, the Gmail is submitted right after the password.") + "</i>"
+    )
+    if SELL_MAX_AGE_DAYS > 0:
+        text += (f"\n\n{E_WARN} <b>Sell Gmail Age ({sell_age_window_text()}) is checked for Enable 2FA only.</b> "
+                 "A Disable 2FA Gmail has no App Password, so the bot cannot see its age.")
+    return text
+
+def get_sell_types_keyboard():
+    types = sell_types()
+    kb = InlineKeyboardBuilder()
+    kb.button(text=f"Enable 2FA: {'ON' if '2fa' in types else 'OFF'}", icon_custom_emoji_id=pe_id("🔐") or None,
+              callback_data="admin_toggle_twofa_sell", style="success" if '2fa' in types else "danger")
+    kb.button(text=f"Disable 2FA: {'ON' if 'no2fa' in types else 'OFF'}", icon_custom_emoji_id=pe_id("🔓") or None,
+              callback_data="admin_toggle_no2fa_sell", style="success" if 'no2fa' in types else "danger")
+    kb.button(text="Enable 2FA Price", icon_custom_emoji_id="5417924076503062111", callback_data="admin_change_sell_rate", style="primary")
+    kb.button(text="Disable 2FA Price", icon_custom_emoji_id="5417924076503062111", callback_data="admin_sell_no2fa_rate", style="primary")
+    kb.button(text=f"Recovery Email Step: {'ON' if SELL_REC_STATUS else 'OFF'}", icon_custom_emoji_id=RECOVERY_ICON,
+              callback_data="admin_toggle_sell_rec", style="success" if SELL_REC_STATUS else "danger")
+    kb.button(text="Back", icon_custom_emoji_id=ICON_BACK, callback_data="admin_change_values")
+    kb.adjust(2, 2, 1, 1)
+    return kb.as_markup()
+
+async def _sell_types_show(call: CallbackQuery):
+    try:
+        await call.message.edit_text(build_sell_types_text(), parse_mode=ParseMode.HTML, reply_markup=get_sell_types_keyboard())
+    except TelegramBadRequest as e:
+        if "message is not modified" not in str(e):
+            await call.message.answer(build_sell_types_text(), parse_mode=ParseMode.HTML, reply_markup=get_sell_types_keyboard())
+
+async def _save_setting(key: str, value: str):
+    async with db_pool.acquire() as conn:
+        await conn.execute("INSERT INTO bot_settings (key, value) VALUES ($1, $2) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value", key, value)
+
+@dp.callback_query(F.data == "admin_sell_types")
+async def cb_admin_sell_types(call: CallbackQuery, state: FSMContext):
+    await call.answer()
+    if call.from_user.id != ADMIN_ID:
+        return
+    await state.clear()
+    await _sell_types_show(call)
+
+@dp.callback_query(F.data == "admin_change_values")
+async def cb_admin_change_values(call: CallbackQuery, state: FSMContext):
+    await call.answer()
+    if call.from_user.id != ADMIN_ID:
+        return
+    await state.clear()
+    try:
+        await call.message.edit_text(build_change_values_text(), parse_mode=ParseMode.HTML, reply_markup=get_change_values_inline_keyboard())
+    except TelegramBadRequest as e:
+        if "message is not modified" not in str(e):
+            await call.message.answer(build_change_values_text(), parse_mode=ParseMode.HTML, reply_markup=get_change_values_inline_keyboard())
+
 @dp.callback_query(F.data == "admin_toggle_twofa_sell")
 async def cb_admin_toggle_twofa_sell(call: CallbackQuery):
+    """Enable 2FA ON / OFF."""
     if call.from_user.id != ADMIN_ID:
         return
     global TWOFA_SELL_STATUS
     if TWOFA_SELL_STATUS and SELL_MAX_AGE_DAYS > 0:
         await call.answer(
             f"Sell Gmail Age is set to {SELL_MAX_AGE_DAYS} day(s). The age check needs the App Password, "
-            "so Sell 2FA must stay ON. Set Sell Gmail Age to 0 first.",
+            "so Enable 2FA must stay ON. Set Sell Gmail Age to 0 first.",
             show_alert=True
         )
         return
+    if TWOFA_SELL_STATUS and 'no2fa' not in sell_types():
+        await call.answer("One type must stay ON. Turn Disable 2FA ON first - or turn Sell Gmail OFF in Change Values.", show_alert=True)
+        return
     TWOFA_SELL_STATUS = not TWOFA_SELL_STATUS
-    new_val = 'on' if TWOFA_SELL_STATUS else 'off'
+    await _save_setting('twofa_sell_status', 'on' if TWOFA_SELL_STATUS else 'off')
+    await call.answer(f"Enable 2FA is now {'ON' if TWOFA_SELL_STATUS else 'OFF'}.")
+    await _sell_types_show(call)
 
-    async with db_pool.acquire() as conn:
-        await conn.execute("INSERT INTO bot_settings (key, value) VALUES ('twofa_sell_status', $1) ON CONFLICT (key) DO UPDATE SET value = $1", new_val)
+@dp.callback_query(F.data == "admin_toggle_no2fa_sell")
+async def cb_admin_toggle_no2fa_sell(call: CallbackQuery, state: FSMContext):
+    """Disable 2FA ON / OFF. Without a price it cannot be ON: the price is asked first."""
+    if call.from_user.id != ADMIN_ID:
+        return
+    global SELL_NO2FA_STATUS
+    on = 'no2fa' in sell_types()
+    if on and not sell_twofa_required():
+        await call.answer("One type must stay ON. Turn Enable 2FA ON first - or turn Sell Gmail OFF in Change Values.", show_alert=True)
+        return
+    SELL_NO2FA_STATUS = not on
+    await _save_setting('sell_no2fa_status', 'on' if SELL_NO2FA_STATUS else 'off')
+    if SELL_NO2FA_STATUS and not SELL_NO2FA_RATE:
+        await cb_admin_sell_no2fa_rate(call, state)
+        return
+    await call.answer(f"Disable 2FA is now {'ON' if SELL_NO2FA_STATUS else 'OFF'}.")
+    await _sell_types_show(call)
 
-    await call.answer(
-        f"Sell 2FA Step is now {'ON' if TWOFA_SELL_STATUS else 'OFF - Gmail, Password then instant submit'}!",
-        show_alert=True
+@dp.callback_query(F.data == "admin_toggle_sell_rec")
+async def cb_admin_toggle_sell_rec(call: CallbackQuery):
+    """Recovery email step of Disable 2FA sells ON / OFF."""
+    if call.from_user.id != ADMIN_ID:
+        return
+    global SELL_REC_STATUS
+    SELL_REC_STATUS = not SELL_REC_STATUS
+    await _save_setting('sell_recovery_status', 'on' if SELL_REC_STATUS else 'off')
+    await call.answer(f"Recovery email step is now {'ON' if SELL_REC_STATUS else 'OFF'}.")
+    await _sell_types_show(call)
+
+@dp.callback_query(F.data == "admin_sell_no2fa_rate")
+async def cb_admin_sell_no2fa_rate(call: CallbackQuery, state: FSMContext):
+    await call.answer()
+    if call.from_user.id != ADMIN_ID:
+        return
+    await state.set_state(AdminState.waiting_for_sell_no2fa_rate)
+    await call.message.answer(
+        f"{sell_type_icon('no2fa')} <b>Disable 2FA Price:</b> {money_usd(SELL_NO2FA_RATE) if SELL_NO2FA_RATE else 'not set'}\n"
+        f"{sell_type_icon('2fa')} Enable 2FA Price: {money_usd(GMAIL_SELL_RATE)}\n\n"
+        "Send the price for a <b>Disable 2FA</b> Gmail in <b>USD</b> (e.g. <code>0.25</code>):\n"
+        "<i>It is used for Single Sell and Bulk Sell. Gmails that were already submitted keep their price.</i>",
+        parse_mode=ParseMode.HTML
     )
 
+@dp.message(AdminState.waiting_for_sell_no2fa_rate, ~F.text.startswith("/"), ~F.text.in_(MENU_BUTTONS))
+async def process_sell_no2fa_rate(message: Message, state: FSMContext):
+    if message.from_user.id != ADMIN_ID:
+        return
+    global SELL_NO2FA_RATE
+    rate = _price_from_text(message.text)
+    if not rate:
+        await message.answer("❌ Invalid amount. Send a number like <code>0.25</code>, or /cancel.", parse_mode=ParseMode.HTML)
+        return
+    await state.clear()
+    first = not SELL_NO2FA_RATE
+    SELL_NO2FA_RATE = rate
+    await _save_setting('sell_no2fa_rate', str(rate))
+    note = f"{E_OK} <b>Disable 2FA Price: {money_usd(rate)}</b>"
+    if first and 'no2fa' in sell_types():
+        note += "\nDisable 2FA is ON now: sellers can choose it in Single Sell and Bulk Sell."
+    await message.answer(note, parse_mode=ParseMode.HTML)
+    await message.answer(build_sell_types_text(), parse_mode=ParseMode.HTML, reply_markup=get_sell_types_keyboard())
+
+def _price_from_text(text: str):
+    """'0.25' / '$0.25' / '0,25' -> price in USD, None when it is not a usable number."""
     try:
-        await call.message.edit_text(build_change_values_text(), parse_mode=ParseMode.HTML, reply_markup=get_change_values_inline_keyboard())
-    except Exception:
-        pass
+        rate = usd_to_units(float((text or "").strip().lstrip("$").strip().replace(",", ".")))
+    except ValueError:
+        return None
+    return rate if 0 < rate < 1000 else None
+
+async def ask_sell_no2fa_price():
+    """Once after the update: Disable 2FA is only offered when it has a price, so the admin is asked for it."""
+    try:
+        await asyncio.sleep(6)
+        if SELL_NO2FA_RATE or await ss_get("sell_no2fa_asked"):
+            return
+        kb = InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="Set Disable 2FA Price", icon_custom_emoji_id="5417924076503062111", callback_data="admin_sell_no2fa_rate", style="success")],
+            [InlineKeyboardButton(text="Open Sell Settings", icon_custom_emoji_id=pe_id("🔐") or None, callback_data="admin_sell_types", style="primary")]])
+        await main_bot.send_message(
+            ADMIN_ID,
+            f"{E_LOCK} <b>New in Sell Gmail: Enable 2FA / Disable 2FA</b>\n━━━━━━━━━━━━━━━━━━\n"
+            "After Gmail and password the seller can choose one of them, also in Bulk Sell. Each type has its own price.\n\n"
+            f"{sell_type_icon('2fa')} Enable 2FA: <b>{money_usd(GMAIL_SELL_RATE)}</b>\n"
+            f"{sell_type_icon('no2fa')} Disable 2FA: <b>set its price to turn it ON</b>",
+            parse_mode=ParseMode.HTML, reply_markup=kb)
+        await ss_set("sell_no2fa_asked", "1")
+    except Exception as e:
+        print(f"[sell-types] could not ask for the price: {type(e).__name__}: {e}")
 
 @dp.callback_query(F.data == "admin_change_sell_age")
 async def cb_admin_change_sell_age(call: CallbackQuery, state: FSMContext):
@@ -23043,7 +23920,8 @@ async def cb_admin_change_sell_age(call: CallbackQuery, state: FSMContext):
         "• a single <b>maximum</b> <code>14</code> - at most that old (no minimum)\n"
         "• <code>0</code> to turn the age check OFF\n\n"
         "<i>The age is taken from the oldest email in the Gmail, checked with the App Password right after the "
-        "App Password step. While an age is set, Sell 2FA (2FA key + App Password) is always ON.</i>",
+        "App Password step. While an age is set, Enable 2FA is always ON. A Disable 2FA Gmail has no App Password, "
+        "so its age cannot be checked.</i>",
         parse_mode=ParseMode.HTML
     )
 
@@ -23084,7 +23962,9 @@ async def process_change_sell_age(message: Message, state: FSMContext):
         note = (f"{E_OK} <b>Sell Gmail Age set to {window}.</b>\n"
                 "Only Gmails inside this window can be sold; others are rejected.")
         if forced:
-            note += f"\n{E_LOCK} <b>Sell 2FA was OFF and has been turned ON</b> (the age check needs the App Password)."
+            note += f"\n{E_LOCK} <b>Enable 2FA was OFF and has been turned ON</b> (the age check needs the App Password)."
+        if 'no2fa' in sell_types():
+            note += f"\n{E_WARN} Disable 2FA Gmails have no App Password: their age is <b>not</b> checked."
     else:
         note = f"{E_OK} <b>Sell Gmail Age is OFF.</b> Gmails of any age can be sold."
     await message.answer(note, parse_mode=ParseMode.HTML)
@@ -23168,8 +24048,10 @@ async def cb_admin_change_sell_rate(call: CallbackQuery, state: FSMContext):
         return
     await state.set_state(AdminState.waiting_for_change_sell_rate)
     await call.message.answer(
-        f"<tg-emoji emoji-id=\"5377548235709619284\">📨</tg-emoji> <b>Current Gmail Sell Rate:</b> ${to_usd(GMAIL_SELL_RATE):.2f}\n\n"
-        f"Send the new Sell Gmail rate in <b>USD</b> (e.g. <code>0.35</code>):",
+        f"{sell_type_icon('2fa')} <b>Enable 2FA Price:</b> {money_usd(GMAIL_SELL_RATE)}\n"
+        f"{sell_type_icon('no2fa')} Disable 2FA Price: {money_usd(SELL_NO2FA_RATE) if SELL_NO2FA_RATE else 'not set'}\n\n"
+        f"Send the price for an <b>Enable 2FA</b> Gmail in <b>USD</b> (e.g. <code>0.35</code>):\n"
+        "<i>It is used for Single Sell and Bulk Sell. Gmails that were already submitted keep their price.</i>",
         parse_mode=ParseMode.HTML
     )
 
@@ -23187,10 +24069,11 @@ async def process_change_sell_rate_step(message: Message, state: FSMContext):
             await conn.execute("INSERT INTO bot_settings (key, value) VALUES ('gmail_sell_rate', $1) ON CONFLICT (key) DO UPDATE SET value = $1", str(new_rate))
 
         await message.answer(
-            f"<tg-emoji emoji-id=\"6217663806110175239\">✅</tg-emoji> <b>Gmail Sell Rate Updated Successfully!</b>\n\nNew Rate: ${to_usd(new_rate):.2f}",
+            f"{E_OK} <b>Enable 2FA Price: {money_usd(new_rate)}</b>",
             parse_mode=ParseMode.HTML,
             reply_markup=get_admin_menu_keyboard()
         )
+        await message.answer(build_sell_types_text(), parse_mode=ParseMode.HTML, reply_markup=get_sell_types_keyboard())
     except ValueError:
         await message.answer("❌ Invalid amount. Please send a valid number.", reply_markup=get_admin_menu_keyboard())
     await state.clear()
@@ -24190,30 +25073,52 @@ FILE_RETRY_SECONDS = 2
 _FILE_LOCK = asyncio.Lock()
 
 FILE_KINDS = {"sell": ["sell"], "task": ["task"], "both": ["sell", "task"]}
+FILE_KIND_NAME = {"sell": "Sell", "task": "Task", "both": "Sell + Task"}
 
-@dp.message(Command("file"), StateFilter("*"))
-async def admin_file_command(message: Message, state: FSMContext):
-    """/file -> asks Sell / Task / Both, then checks the App Password of those Gmails (Pending + Holder + Paid)
-    and Confirm sends the .xlsx. Only a report: no Gmail is ever rejected, moved or marked."""
-    if message.from_user.id != ADMIN_ID:
-        return
-    await state.clear()
+def ask_2fa_rows(callback: str, n_2fa=None, n_no2fa=None) -> list:
+    """Enable 2FA | Disable 2FA - every export command asks this. callback + ':2fa' / ':no2fa'; the numbers are shown when given."""
+    label = lambda t, n: SELL_TYPE_NAME[t] + (f" ({n})" if n is not None else "")
+    return [[InlineKeyboardButton(text=label('2fa', n_2fa), icon_custom_emoji_id=pe_id("🔐") or None, callback_data=f"{callback}:2fa", style="primary"),
+             InlineKeyboardButton(text=label('no2fa', n_no2fa), icon_custom_emoji_id=pe_id("🔓") or None, callback_data=f"{callback}:no2fa", style="primary")]]
+
+def _file_first_screen():
     kb = InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="📥 Sell", callback_data="file_kind:sell"),
          InlineKeyboardButton(text="📋 Task", callback_data="file_kind:task")],
         [InlineKeyboardButton(text="🗂 Both", callback_data="file_kind:both")],
         [InlineKeyboardButton(text="Export history (/file)", callback_data="exh:l:file:0")]])
-    await message.answer(
-        f"{E_HOLDER} <b>/file — which accounts?</b>\n"
-        f"Check the App Password of <b>Sell</b>, <b>Task</b>, or <b>both</b>, then Confirm to get the .xlsx.",
-        parse_mode=ParseMode.HTML, reply_markup=kb)
+    return (f"{E_HOLDER} <b>/file — which accounts?</b>\n"
+            f"<b>Sell</b>, <b>Task</b>, or <b>both</b>. They are checked first, then Confirm gives the .xlsx."), kb
+
+@dp.message(Command("file"), StateFilter("*"))
+async def admin_file_command(message: Message, state: FSMContext):
+    """/file -> asks Sell / Task / Both and Enable 2FA / Disable 2FA, then checks those Gmails (Pending + Holder + Paid)
+    and Confirm sends the .xlsx. Only a report: no Gmail is ever rejected, moved or marked."""
+    if message.from_user.id != ADMIN_ID:
+        return
+    await state.clear()
+    text, kb = _file_first_screen()
+    await message.answer(text, parse_mode=ParseMode.HTML, reply_markup=kb)
 
 @dp.callback_query(F.data.startswith("file_kind:"))
 async def cb_file_kind(call: CallbackQuery):
     if call.from_user.id != ADMIN_ID:
         await call.answer()
         return
-    kinds = FILE_KINDS.get(call.data.split(":", 1)[1], ["sell"])
+    parts = call.data.split(":")                     # file_kind:sell -> asks the type | file_kind:sell:no2fa -> runs | file_kind:- -> back
+    if len(parts) < 3:
+        await call.answer()
+        if parts[1] not in FILE_KINDS:
+            text, kb = _file_first_screen()
+        else:
+            text = (f"{E_HOLDER} <b>/file — {FILE_KIND_NAME[parts[1]]}: Enable 2FA or Disable 2FA?</b>\n\n"
+                    f"{sell_type_icon('2fa')} <b>Enable 2FA:</b> Gmail + App Password\n"
+                    f"{sell_type_icon('no2fa')} <b>Disable 2FA:</b> Gmail + Password + Recovery Email")
+            kb = InlineKeyboardMarkup(inline_keyboard=ask_2fa_rows(f"file_kind:{parts[1]}") + [
+                [InlineKeyboardButton(text="Back", icon_custom_emoji_id=ICON_BACK, callback_data="file_kind:-")]])
+        await _edit_or_send(call, text, kb)
+        return
+    kinds = FILE_KINDS.get(parts[1], ["sell"])
     if _FILE_LOCK.locked():
         await call.answer("A /file check is already running - wait for it to finish.", show_alert=True)
         return
@@ -24224,17 +25129,28 @@ async def cb_file_kind(call: CallbackQuery):
         pass
     async with _FILE_LOCK:
         try:
-            await run_file_check(call.message, kinds)
+            await run_file_check(call.message, kinds, no2fa=parts[2] == "no2fa")
         except Exception as e:
             print(f"/file error: {e}")
             traceback.print_exc()
             await call.message.answer(f"{E_NO} <b>/file failed:</b> <code>{_esc(e)}</code>", parse_mode=ParseMode.HTML)
 
-async def run_file_check(message: Message, kinds=("sell",)):
+async def _file_check_no2fa(r):
+    """Check of a Gmail without 2FA: (True, "") fine | (False, reason) changed or gone | (None, "") no answer right now."""
+    if r['task_type'] == 'recovery':
+        errors, unverified, _why = await holder_precheck_recovery_detailed(r)
+    else:
+        errors, unverified, _why = await holder_precheck_detailed(r['email'], None)
+    return (False, errors[0]) if errors else (None, "") if unverified else (True, "")
+
+async def run_file_check(message: Message, kinds=("sell",), no2fa: bool = False):
+    """no2fa: the Disable 2FA Gmails (Gmail + Password + Recovery Email), otherwise the Enable 2FA ones (Gmail + App Password)."""
     kinds = list(kinds)
-    kind_label = {("sell",): "Sell", ("task",): "Task"}.get(tuple(kinds), "Sell/Task")
+    kind_label = {("sell",): "Sell", ("task",): "Task"}.get(tuple(kinds), "Sell/Task") + (" · Disable 2FA" if no2fa else " · Enable 2FA")
     async with db_pool.acquire() as conn:
-        rows = await conn.fetch("SELECT id, email, app_password, status, file_bad_at FROM holds WHERE kind = ANY($1::text[]) ORDER BY id ASC", kinds)
+        rows = await conn.fetch(
+            "SELECT h.id, h.kind, h.email, h.gmail_password, h.app_password, h.recovery_email, h.recovery_id, h.rec_verified_at, h.task_type, h.status, "
+            f"h.file_bad_at FROM holds h WHERE h.kind = ANY($1::text[]) AND {'' if no2fa else 'NOT '}{hold_no2fa_sql('h')} ORDER BY h.id ASC", kinds)
         given_rows = await conn.fetch("SELECT email FROM holds WHERE file_exported_at IS NOT NULL AND kind = ANY($1::text[])", kinds)
     already = {normalize_gmail(r['email']) for r in given_rows if r['email']}
     items, rejected, no_app, given_skip, bad_seen = {}, set(), set(), set(), set()   # items[key] = (app password, status, hold id)
@@ -24248,8 +25164,11 @@ async def run_file_check(message: Message, kinds=("sell",)):
         if key in already:
             given_skip.add(key)
             continue
-        if r['file_bad_at'] is not None:              # this submission was already checked and the App Password failed
+        if r['file_bad_at'] is not None:              # this submission was already checked and was not fine
             bad_seen.add(key)
+            continue
+        if no2fa:
+            items[key] = (r, r['status'], r['id'])
             continue
         pw = clean_app_password(r['app_password'])
         if pw:
@@ -24268,27 +25187,38 @@ async def run_file_check(message: Message, kinds=("sell",)):
         return
 
     total = len(items)
-    mid = await _flow_edit(message.chat.id, None, f"{E_TIME} <b>Checking App Passwords...</b> 0/{total}", None)
-    results, last_edit = {}, [time.time()]
+    what = "Gmails" if no2fa else "App Passwords"
+    mid = await _flow_edit(message.chat.id, None, f"{E_TIME} <b>Checking {what}...</b> 0/{total}", None)
+    results, reasons, last_edit = {}, {}, [time.time()]
     sem = asyncio.Semaphore(FILE_EXPORT_WORKERS)
 
     async def one(gmail, pw):
         async with sem:
-            res = await holder_app_password_state(gmail, pw)
-            if res is None:                         # no answer: one more try
-                await asyncio.sleep(FILE_RETRY_SECONDS)
-                res = await holder_app_password_state(gmail, pw)
+            for attempt in range(2):
+                if attempt:                         # no answer: one more try
+                    await asyncio.sleep(FILE_RETRY_SECONDS)
+                if no2fa:
+                    try:
+                        res, reasons[gmail] = await _file_check_no2fa(pw)      # pw = the whole row here
+                    except Exception as e:
+                        print(f"/file check error: {type(e).__name__}: {e}")
+                        res = None
+                else:
+                    res = await holder_app_password_state(gmail, pw)
+                if res is not None:
+                    break
             results[gmail] = res
             if time.time() - last_edit[0] >= 2 and len(results) < total:
                 last_edit[0] = time.time()
                 try:
-                    await bot.edit_message_text(text=f"{E_TIME} <b>Checking App Passwords...</b> {len(results)}/{total}",
+                    await bot.edit_message_text(text=f"{E_TIME} <b>Checking {what}...</b> {len(results)}/{total}",
                                                 chat_id=message.chat.id, message_id=mid, parse_mode=ParseMode.HTML)
                 except Exception:
                     pass
     await asyncio.gather(*(one(g, v[0]) for g, v in items.items()))
 
-    good = [(g, v[0]) for g, v in items.items() if results[g] is True]
+    good = [(g, str(v[0]['gmail_password'] or "").strip(), str(v[0]['recovery_email'] or "").strip()) if no2fa else (g, v[0])
+            for g, v in items.items() if results[g] is True]
     good_ids = [items[g][2] for g in items if results[g] is True]
     invalid = [g for g in items if results[g] is False]
     bad_ids = [items[g][2] for g in invalid]
@@ -24299,12 +25229,12 @@ async def run_file_check(message: Message, kinds=("sell",)):
         except Exception as e:
             print(f"/file bad-mark error: {e}")
     unknown = [g for g in items if results[g] is None]
-    lines = [f"{E_HOLDER} <b>/file check finished</b>", "━━━━━━━━━━━━━━━━━━", f"{E_OK} <b>Working:</b> <code>{len(good)}</code> of <code>{total}</code>"]
-    lines += [f"• {label}: <code>{n}</code>" for st, label in FILE_STATUSES.items() if (n := sum(1 for g, _pw in good if items[g][1] == st))]
-    for title, icon, group in (("App Password invalid", E_NO, invalid), ("No answer from Google", E_WARN, unknown)):
+    lines = [f"{E_HOLDER} <b>/file check finished</b> · {kind_label}", "━━━━━━━━━━━━━━━━━━", f"{E_OK} <b>Working:</b> <code>{len(good)}</code> of <code>{total}</code>"]
+    lines += [f"• {label}: <code>{n}</code>" for st, label in FILE_STATUSES.items() if (n := sum(1 for g in good if items[g[0]][1] == st))]
+    for title, icon, group in (("Changed or not available" if no2fa else "App Password invalid", E_NO, invalid), ("No answer right now" if no2fa else "No answer from Google", E_WARN, unknown)):
         if group:
             lines += ["", f"{icon} <b>{title}:</b> <code>{len(group)}</code>"]
-            lines += [f"• <code>{_esc(g)}</code> ({FILE_STATUSES[items[g][1]]})" for g in group[:15]]
+            lines += [f"• <code>{_esc(g)}</code> ({FILE_STATUSES[items[g][1]]})" + (f" - {_esc(reasons[g])}" if reasons.get(g) else "") for g in group[:15]]
             if len(group) > 15:
                 lines.append(f"…and {len(group) - 15} more")
     if notes:
@@ -24315,7 +25245,7 @@ async def run_file_check(message: Message, kinds=("sell",)):
         for k in [k for k, v in FILE_LISTS.items() if time.time() - v["at"] > FILE_LIST_TTL]:
             FILE_LISTS.pop(k, None)
         token = secrets.token_hex(4)
-        FILE_LISTS[token] = {"rows": good, "ids": good_ids, "kinds": kinds, "at": time.time()}
+        FILE_LISTS[token] = {"rows": good, "ids": good_ids, "kinds": kinds, "no2fa": no2fa, "at": time.time()}
         lines.append(f"Tap <b>Confirm</b> to get the .xlsx with the <b>{len(good)}</b> working Gmail(s).")
         kb = InlineKeyboardMarkup(inline_keyboard=[
             [InlineKeyboardButton(text=f"Confirm ({len(good)})", icon_custom_emoji_id=ICON_OK, callback_data=f"file_ok:{token}", style="success")],
@@ -24335,14 +25265,15 @@ async def cb_file_confirm(call: CallbackQuery):
     await call.answer("Generating the file...")
     n = len(entry["rows"])
     fk = entry.get("kinds") or ["sell"]
-    fpref = "sell" if fk == ["sell"] else "task" if fk == ["task"] else "gmail"
-    flabel = {("sell",): "Sell", ("task",): "Task"}.get(tuple(fk), "Sell/Task")
+    fno = bool(entry.get("no2fa"))
+    fpref = ("sell" if fk == ["sell"] else "task" if fk == ["task"] else "gmail") + ("_no2fa" if fno else "_gmail_app")
+    flabel = {("sell",): "Sell", ("task",): "Task"}.get(tuple(fk), "Sell/Task") + (" · Disable 2FA" if fno else " · Enable 2FA")
     fstamp = datetime.utcnow().strftime('%Y%m%d_%H%M%S')
-    fxlsx = build_simple_xlsx(entry["rows"])
+    fxlsx = build_simple_xlsx(entry["rows"], headers=("Gmail", "Password", "Recovery Email")) if fno else build_simple_xlsx(entry["rows"])
     try:
         await call.message.answer_document(
-            BufferedInputFile(fxlsx, filename=f"{fpref}_gmail_app_{n}_{fstamp}.xlsx"),
-            caption=f"{E_OK} <b>{n} {flabel} Gmail(s)</b> - Gmail + App Password (checked)", parse_mode=ParseMode.HTML)
+            BufferedInputFile(fxlsx, filename=f"{fpref}_{n}_{fstamp}.xlsx"),
+            caption=f"{E_OK} <b>{n} {flabel} Gmail(s)</b> - Gmail + {'Password + Recovery Email' if fno else 'App Password'} (checked)", parse_mode=ParseMode.HTML)
     except Exception as e:
         print(f"/file send error: {e}")
         FILE_LISTS[token] = entry
@@ -24354,9 +25285,9 @@ async def cb_file_confirm(call: CallbackQuery):
                                entry.get("ids") or [], datetime.utcnow())
     except Exception as e:
         print(f"/file mark error: {e}")
-    hid = await log_export("file", f"{flabel} (App Password checked)", [str(r[0]) for r in entry["rows"]], entry.get("ids") or [],
-                           f"{fpref}_gmail_app_{n}_{fstamp}.txt", "\n".join(":".join(str(c) for c in r) for r in entry["rows"]),
-                           f"{fpref}_gmail_app_{n}_{fstamp}.xlsx", fxlsx)
+    hid = await log_export("file", f"{flabel} ({'checked' if fno else 'App Password checked'})", [str(r[0]) for r in entry["rows"]], entry.get("ids") or [],
+                           f"{fpref}_{n}_{fstamp}.txt", "\n".join(":".join(str(c) for c in r).rstrip(":") for r in entry["rows"]),
+                           f"{fpref}_{n}_{fstamp}.xlsx", fxlsx)
     await exh_notice(call.message, hid)
     try:
         await call.message.edit_reply_markup(reply_markup=None)
@@ -24373,7 +25304,8 @@ async def cb_file_cancel(call: CallbackQuery):
     await _flow_edit(call.message.chat.id, call.message.message_id, f"{E_NO} <b>/file cancelled.</b> Nothing was changed.", None)
 
 # ====================================================================================================
-# /text  ->  Holder + Pending Gmails as plain text lines  gmail:password:2fakey:app-password  (each Gmail only once)
+# /text  ->  Holder + Pending Gmails as plain text lines (each Gmail only once). Asks Enable 2FA / Disable 2FA every time:
+#            gmail:password:2fakey:app-password  |  gmail:password:recovery-email
 # ====================================================================================================
 _TEXT_EXPORT_LOCK = None
 TEXT_CHUNK_CHARS = 3500       # max characters of one message of lines
@@ -24389,12 +25321,21 @@ async def _mark_text_exported(ids: list):
     except Exception as e:
         print(f"/text mark error: {e}")
 
-async def run_text_export(message: Message, kinds: list):
+TEXT_FORMATS = {False: "gmail:password:2fakey:app-password", True: "gmail:password:recovery-email"}      # key: without 2FA?
+
+def _plain_fields(r, no2fa: bool) -> tuple:
+    """(gmail, password, 2fa, app) of a hold row; without 2FA: (gmail, password, recovery email)."""
+    gmail, password = normalize_gmail(r['email']), str(r['gmail_password'] or "").strip()
+    if no2fa:
+        return gmail, password, str(r['recovery_email'] or "").strip()
+    return gmail, password, str(r['twofa_key'] or "").replace(" ", "").strip(), str(r['app_password'] or "").replace(" ", "").strip()
+
+async def run_text_export(message: Message, kinds: list, no2fa: bool = False):
     async with db_pool.acquire() as conn:
         rows = await conn.fetch(
-            "SELECT id, kind, status, email, gmail_password, twofa_key, app_password FROM holds "
-            "WHERE status IN ('in_holder', 'pending_review') AND kind = ANY($1::text[]) AND text_exported_at IS NULL "
-            "ORDER BY id ASC", kinds)
+            "SELECT h.id, h.kind, h.status, h.email, h.gmail_password, h.twofa_key, h.app_password, h.recovery_email FROM holds h "
+            "WHERE h.status IN ('in_holder', 'pending_review') AND h.kind = ANY($1::text[]) AND h.text_exported_at IS NULL "
+            f"AND {'' if no2fa else 'NOT '}{hold_no2fa_sql('h')} ORDER BY h.id ASC", kinds)
         given_rows = await conn.fetch("SELECT email FROM holds WHERE text_exported_at IS NOT NULL")
 
     already = {normalize_gmail(r['email']) for r in given_rows if r['email']}
@@ -24409,18 +25350,14 @@ async def run_text_export(message: Message, kinds: list):
             dup_skipped += 1
             continue
         seen.add(key)
-        line = ":".join([
-            key,
-            str(r['gmail_password'] or "").strip(),
-            str(r['twofa_key'] or "").replace(" ", "").strip(),
-            str(r['app_password'] or "").replace(" ", "").strip(),
-        ])
+        fields = _plain_fields(r, no2fa)
+        line = ":".join(fields if fields[-1] or not no2fa else fields[:-1])      # no recovery email: only gmail:password
         items.append((r['id'], line, r['status'], r['kind']))
 
     if not items:
         extra = f"\n• {dup_skipped} item(s) skipped - already given in an earlier /text." if dup_skipped else ""
         await message.answer(
-            f"{E_EMPTY} <b>No new Gmail to list.</b>\nEvery Holder / Pending Gmail was already given.{extra}",
+            f"{E_EMPTY} <b>No new {SELL_TYPE_NAME['no2fa' if no2fa else '2fa']} Gmail to list.</b>\nEvery one in the Holder / Pending was already given.{extra}",
             parse_mode=ParseMode.HTML
         )
         return
@@ -24431,7 +25368,7 @@ async def run_text_export(message: Message, kinds: list):
     task_n = sum(1 for it in items if it[3] == 'task')
 
     summary = [
-        f"{E_HOLDER} <b>/text summary</b>",
+        f"{E_HOLDER} <b>/text summary · {SELL_TYPE_NAME['no2fa' if no2fa else '2fa']}</b>",
         "━━━━━━━━━━━━━━━━━━",
         f"{E_BOX} <b>Total Gmails:</b> <code>{len(items)}</code>",
         f"• {E_HOLDER} In Holder: <code>{in_holder}</code>",
@@ -24441,7 +25378,7 @@ async def run_text_export(message: Message, kinds: list):
     if dup_skipped:
         summary.append(f"• Skipped (already given): <code>{dup_skipped}</code>")
     summary.append("")
-    summary.append(f"{E_KEY} <b>Format:</b> <code>gmail:password:2fakey:app-password</code>")
+    summary.append(f"{E_KEY} <b>Format:</b> <code>{TEXT_FORMATS[no2fa]}</code>")
     summary.append("<i>Each Gmail is listed only once.</i>")
     await message.answer("\n".join(summary), parse_mode=ParseMode.HTML)
 
@@ -24464,8 +25401,8 @@ async def run_text_export(message: Message, kinds: list):
         stamp = datetime.utcnow().strftime("%Y%m%d_%H%M%S")
         try:
             await message.answer_document(
-                BufferedInputFile(all_lines.encode("utf-8"), filename=f"gmail_list_{len(items)}_{stamp}.txt"),
-                caption=f"{E_OK} {len(items)} Gmail(s) - gmail:password:2fakey:app-password",
+                BufferedInputFile(all_lines.encode("utf-8"), filename=f"gmail_list_{'no2fa_' if no2fa else ''}{len(items)}_{stamp}.txt"),
+                caption=f"{E_OK} {len(items)} Gmail(s) - {TEXT_FORMATS[no2fa]}",
                 parse_mode=ParseMode.HTML
             )
         except Exception as e:
@@ -24473,7 +25410,7 @@ async def run_text_export(message: Message, kinds: list):
             await message.answer(f"{E_NO} <b>The list could not be sent</b> - nothing was marked as given, run /text again.", parse_mode=ParseMode.HTML)
             return
         await _mark_text_exported([it[0] for it in items])
-        await _text_log_history(message, kinds, items, stamp)
+        await _text_log_history(message, kinds, items, stamp, no2fa)
         return
 
     sent_ids = []
@@ -24489,59 +25426,87 @@ async def run_text_export(message: Message, kinds: list):
         await asyncio.sleep(0.4)
     await _mark_text_exported(sent_ids)
     _sent = set(sent_ids)
-    await _text_log_history(message, kinds, [it for it in items if it[0] in _sent], datetime.utcnow().strftime("%Y%m%d_%H%M%S"))
+    await _text_log_history(message, kinds, [it for it in items if it[0] in _sent], datetime.utcnow().strftime("%Y%m%d_%H%M%S"), no2fa)
     if failed:
         await message.answer(
             f"{E_WARN} <b>Sending stopped early.</b> {len(sent_ids)} of {len(items)} Gmail(s) were given - run /text again for the rest.",
             parse_mode=ParseMode.HTML
         )
 
-async def _text_log_history(message: Message, kinds: list, items: list, stamp: str):
+async def _text_log_history(message: Message, kinds: list, items: list, stamp: str, no2fa: bool = False):
     """Saves what /text gave (items: (hold_id, line, status, kind)) to the export history."""
     if not items:
         return
-    label = " + ".join({"sell": "Sell", "task": "Task"}.get(k, k) for k in kinds) + " (Holder + Pending)"
+    label = " + ".join({"sell": "Sell", "task": "Task"}.get(k, k) for k in kinds) + f" · {SELL_TYPE_NAME['no2fa' if no2fa else '2fa']} (Holder + Pending)"
     hid = await log_export("text", label, [it[1].split(":", 1)[0] for it in items], [it[0] for it in items],
-                           f"gmail_list_{len(items)}_{stamp}.txt", "\n".join(it[1] for it in items))
+                           f"gmail_list_{'no2fa_' if no2fa else ''}{len(items)}_{stamp}.txt", "\n".join(it[1] for it in items))
     await exh_notice(message, hid)
 
 @dp.message(Command("text"), StateFilter("*"))
 async def admin_text_command(message: Message, command: CommandObject, state: FSMContext):
-    """/text -> Sell Gmails that are in the Holder or Pending, as gmail:password:2fakey:app-password lines (summary first).
-    /text task -> Task Gmails only, /text all -> Sell + Task. Each Gmail is given only once."""
+    """/text -> Sell Gmails that are in the Holder or Pending, as plain lines (summary first).
+    /text task -> Task Gmails only, /text all -> Sell + Task. Asks Enable 2FA / Disable 2FA. Each Gmail is given only once."""
     if message.from_user.id != ADMIN_ID:
         return
-    global _TEXT_EXPORT_LOCK
     arg = (command.args or "").strip().lower()
     if arg not in ("", "sell", "task", "all"):
         await message.answer(
             f"{E_WARN} <b>Usage:</b>\n"
-            f"<code>/text</code> — Sell Gmails in the Holder + Pending as <code>gmail:password:2fakey:app-password</code> lines\n"
+            f"<code>/text</code> — Sell Gmails in the Holder + Pending as plain lines\n"
             f"<code>/text task</code> — Task Gmails only\n"
             f"<code>/text all</code> — Sell + Task\n\n"
-            f"A summary comes first. Each Gmail is given only once.",
+            f"The bot asks Enable 2FA or Disable 2FA. A summary comes first. Each Gmail is given only once.",
             parse_mode=ParseMode.HTML
         )
         return
-    kinds = ['sell', 'task'] if arg == "all" else (['task'] if arg == "task" else ['sell'])
+    await state.clear()
+    group = arg or "sell"
+    n2, nn = await _count_2fa_types("h.status IN ('in_holder', 'pending_review') AND h.text_exported_at IS NULL", TEXT_GROUPS[group])
+    await message.answer(
+        f"{E_HOLDER} <b>/text — {FILE_KIND_NAME['both' if group == 'all' else group]} Gmails (Holder + Pending)</b>\n"
+        "<b>Enable 2FA or Disable 2FA?</b>\n\n"
+        f"{sell_type_icon('2fa')} <b>Enable 2FA:</b> <code>{TEXT_FORMATS[False]}</code>\n"
+        f"{sell_type_icon('no2fa')} <b>Disable 2FA:</b> <code>{TEXT_FORMATS[True]}</code>",
+        parse_mode=ParseMode.HTML, reply_markup=InlineKeyboardMarkup(inline_keyboard=ask_2fa_rows(f"textx:{group}", n2, nn)))
 
+TEXT_GROUPS = {"sell": ['sell'], "task": ['task'], "all": ['sell', 'task']}
+
+async def _count_2fa_types(where: str, kinds: list) -> tuple:
+    """(Enable 2FA, Disable 2FA) - how many holds of these kinds match `where` (static SQL)."""
+    async with db_pool.acquire() as conn:
+        r = await conn.fetchrow(
+            f"SELECT COUNT(*) FILTER (WHERE NOT {hold_no2fa_sql('h')}) AS a, COUNT(*) FILTER (WHERE {hold_no2fa_sql('h')}) AS b "
+            f"FROM holds h WHERE h.kind = ANY($1::text[]) AND {where}", kinds)
+    return int(r['a'] or 0), int(r['b'] or 0)
+
+@dp.callback_query(F.data.startswith("textx:"))
+async def cb_text_export(call: CallbackQuery):
+    """Enable 2FA / Disable 2FA was chosen for /text."""
+    if call.from_user.id != ADMIN_ID:
+        await call.answer()
+        return
+    global _TEXT_EXPORT_LOCK
+    _p, group, sub = call.data.split(":")
+    if group not in TEXT_GROUPS:
+        await call.answer()
+        return
     if _TEXT_EXPORT_LOCK is None:
         _TEXT_EXPORT_LOCK = asyncio.Lock()
     if _TEXT_EXPORT_LOCK.locked():
-        await message.answer(f"{E_TIME} A /text export is already running - wait for it to finish.", parse_mode=ParseMode.HTML)
+        await call.answer("A /text export is already running - wait for it to finish.", show_alert=True)
         return
-    await state.clear()
+    await call.answer()
     async with _TEXT_EXPORT_LOCK:
         try:
-            await run_text_export(message, kinds)
+            await run_text_export(call.message, TEXT_GROUPS[group], no2fa=sub == "no2fa")
         except Exception as e:
             print(f"/text export error: {e}")
             traceback.print_exc()
-            await message.answer(f"{E_NO} <b>/text failed:</b> <code>{_esc(e)}</code>", parse_mode=ParseMode.HTML)
+            await call.message.answer(f"{E_NO} <b>/text failed:</b> <code>{_esc(e)}</code>", parse_mode=ParseMode.HTML)
 
 # ====================================================================================================
-# /export  ->  TASK Gmails (Holder + Pending) as plain lines  gmail:password:2fakey:app-password  AND an .xlsx
-#              (columns: gmail | pass | 2fa | app - no heading row). Each Gmail is exported only once.
+# /export  ->  TASK Gmails (Holder + Pending) as plain lines AND an .xlsx (no heading row). Each Gmail is exported only once.
+#              Asks every time: Enable 2FA (gmail:password:2fakey:app-password) | Disable 2FA (gmail:password:recovery-email)
 #              /export = text + xlsx, /export text = text only, /export xlsx = xlsx only
 # ====================================================================================================
 _EXPORT_LOCK = None
@@ -24556,31 +25521,27 @@ async def _mark_export_done(ids: list):
     except Exception as e:
         print(f"/export mark error: {e}")
 
-async def run_task_export(message: Message, want_text: bool, want_xlsx: bool):
+async def run_task_export(message: Message, want_text: bool, want_xlsx: bool, no2fa: bool = False):
     async with db_pool.acquire() as conn:
         rows = await conn.fetch(
-            "SELECT id, email, gmail_password, twofa_key, app_password FROM holds "
-            "WHERE status IN ('in_holder', 'pending_review') AND kind = 'task' AND COALESCE(task_type, '') <> 'recovery' AND export_exported_at IS NULL "
-            "ORDER BY id ASC")
+            "SELECT h.id, h.email, h.gmail_password, h.twofa_key, h.app_password, h.recovery_email FROM holds h "
+            f"WHERE h.status IN ('in_holder', 'pending_review') AND {hold_section_sql('recovery' if no2fa else 'task')} AND h.export_exported_at IS NULL "
+            "ORDER BY h.id ASC")
         given_rows = await conn.fetch("SELECT email FROM holds WHERE export_exported_at IS NOT NULL")
     already = {normalize_gmail(r['email']) for r in given_rows if r['email']}
-    seen, items = set(), []      # items: (hold_id, (gmail, pass, 2fa, app))
+    seen, items = set(), []      # items: (hold_id, (gmail, pass, 2fa, app) | (gmail, pass, recovery))
     for r in rows:
         key = normalize_gmail(r['email'])
         if not key or key in already or key in seen:
             continue
         seen.add(key)
-        items.append((r['id'], (
-            key,
-            str(r['gmail_password'] or "").strip(),
-            str(r['twofa_key'] or "").replace(" ", "").strip(),
-            str(r['app_password'] or "").replace(" ", "").strip(),
-        )))
+        items.append((r['id'], _plain_fields(r, no2fa)))
+    label = GP_TYPES['rec' if no2fa else '2fa'][0]
     if not items:
-        await message.answer(f"{E_EMPTY} <b>No new Task Gmail to export.</b>", parse_mode=ParseMode.HTML)
+        await message.answer(f"{E_EMPTY} <b>No new {label} Gmail to export.</b>", parse_mode=ParseMode.HTML)
         return
 
-    stamp = datetime.utcnow().strftime("%Y%m%d_%H%M%S")
+    name = f"task_gmails_{'no2fa_' if no2fa else ''}{len(items)}_{datetime.utcnow().strftime('%Y%m%d_%H%M%S')}"
     lines = [":".join(it[1]) for it in items]
 
     if want_text:
@@ -24595,7 +25556,7 @@ async def run_task_export(message: Message, want_text: bool, want_xlsx: bool):
         if cur:
             chunks.append(cur)
         if len(chunks) > TEXT_MAX_MESSAGES:
-            await message.answer_document(BufferedInputFile("\n".join(lines).encode("utf-8"), filename=f"task_gmails_{len(items)}_{stamp}.txt"))
+            await message.answer_document(BufferedInputFile("\n".join(lines).encode("utf-8"), filename=f"{name}.txt"))
         else:
             for ch in chunks:
                 await message.answer("<pre>" + "\n".join(ch) + "</pre>", parse_mode=ParseMode.HTML)
@@ -24603,45 +25564,59 @@ async def run_task_export(message: Message, want_text: bool, want_xlsx: bool):
 
     xlsx_bytes = build_simple_xlsx([it[1] for it in items], headers=None, sheet_name="Task Gmails")
     if want_xlsx:
-        await message.answer_document(BufferedInputFile(xlsx_bytes, filename=f"task_gmails_{len(items)}_{stamp}.xlsx"))
+        await message.answer_document(BufferedInputFile(xlsx_bytes, filename=f"{name}.xlsx"))
 
     await _mark_export_done([it[0] for it in items])
-    hid = await log_export("export", "Task Gmails", [it[1][0] for it in items], [it[0] for it in items],
-                           f"task_gmails_{len(items)}_{stamp}.txt", "\n".join(lines),
-                           f"task_gmails_{len(items)}_{stamp}.xlsx", xlsx_bytes)
+    hid = await log_export("export", label, [it[1][0] for it in items], [it[0] for it in items],
+                           f"{name}.txt", "\n".join(lines), f"{name}.xlsx", xlsx_bytes)
     await exh_notice(message, hid)
 
 @dp.message(Command("export"), StateFilter("*"))
 async def admin_export_command(message: Message, command: CommandObject, state: FSMContext):
-    """/export -> Task Gmails (Holder + Pending) as gmail:password:2fakey:app-password lines + an .xlsx, no headings."""
+    """/export -> Task Gmails (Holder + Pending) as plain lines + an .xlsx, no headings. Asks Enable 2FA / Disable 2FA."""
     if message.from_user.id != ADMIN_ID:
         return
-    global _EXPORT_LOCK
     arg = (command.args or "").strip().lower()
     if arg not in ("", "both", "text", "txt", "xlsx", "excel"):
         await message.answer(
             f"{E_WARN} <b>Usage:</b>\n"
             f"<code>/export</code> — Task Gmails as plain lines + .xlsx\n"
             f"<code>/export text</code> — plain lines only\n"
-            f"<code>/export xlsx</code> — .xlsx only",
+            f"<code>/export xlsx</code> — .xlsx only\n\n"
+            f"The bot asks Enable 2FA or Disable 2FA.",
             parse_mode=ParseMode.HTML
         )
         return
-    want_text = arg in ("", "both", "text", "txt")
-    want_xlsx = arg in ("", "both", "xlsx", "excel")
+    await state.clear()
+    mode = "t" if arg in ("text", "txt") else "x" if arg in ("xlsx", "excel") else "b"
+    n2, nn = await _count_2fa_types("h.status IN ('in_holder', 'pending_review') AND h.export_exported_at IS NULL", ['task'])
+    await message.answer(
+        f"{E_UP} <b>/export — Task Gmails (Holder + Pending)</b>\n<b>Enable 2FA or Disable 2FA?</b>\n\n"
+        f"{sell_type_icon('2fa')} <b>Enable 2FA:</b> <code>{TEXT_FORMATS[False]}</code>\n"
+        f"{sell_type_icon('no2fa')} <b>Disable 2FA:</b> <code>{TEXT_FORMATS[True]}</code>",
+        parse_mode=ParseMode.HTML, reply_markup=InlineKeyboardMarkup(inline_keyboard=ask_2fa_rows(f"expx:{mode}", n2, nn)))
+
+@dp.callback_query(F.data.startswith("expx:"))
+async def cb_task_export(call: CallbackQuery):
+    """Enable 2FA / Disable 2FA was chosen for /export."""
+    if call.from_user.id != ADMIN_ID:
+        await call.answer()
+        return
+    global _EXPORT_LOCK
+    _p, mode, sub = call.data.split(":")
     if _EXPORT_LOCK is None:
         _EXPORT_LOCK = asyncio.Lock()
     if _EXPORT_LOCK.locked():
-        await message.answer(f"{E_TIME} An /export is already running - wait for it to finish.", parse_mode=ParseMode.HTML)
+        await call.answer("An /export is already running - wait for it to finish.", show_alert=True)
         return
-    await state.clear()
+    await call.answer()
     async with _EXPORT_LOCK:
         try:
-            await run_task_export(message, want_text, want_xlsx)
+            await run_task_export(call.message, mode in ("t", "b"), mode in ("x", "b"), no2fa=sub == "no2fa")
         except Exception as e:
             print(f"/export error: {e}")
             traceback.print_exc()
-            await message.answer(f"{E_NO} <b>/export failed:</b> <code>{_esc(e)}</code>\nNothing was marked as exported - run it again.", parse_mode=ParseMode.HTML)
+            await call.message.answer(f"{E_NO} <b>/export failed:</b> <code>{_esc(e)}</code>\nNothing was marked as exported - run it again.", parse_mode=ParseMode.HTML)
 
 # ====================================================================================================
 # /paid  ->  same as /export, but ONLY for Released & Paid Gmails (status 'released')
@@ -24661,15 +25636,20 @@ async def _mark_paid_export_done(ids: list):
     except Exception as e:
         print(f"/paid mark error: {e}")
 
-# ---- shared engine for /give and /paid: type picker (2FA | Recovery | Sell) + admin-editable line template ----
+# ---- shared engine for /give and /paid: type picker (Task / Sell, Enable / Disable 2FA) + admin-editable line template ----
 GP_TYPES = {                 # key -> (button label, hold section for hold_section_sql)
-    '2fa':  ("2FA task", 'task'),
-    'rec':  ("Recovery task", 'recovery'),
-    'sell': ("Sell Gmail", 'sell'),
+    '2fa':   ("Task · Enable 2FA", 'task'),
+    'rec':   ("Task · Disable 2FA", 'recovery'),
+    'sell':  ("Sell · Enable 2FA", 'sell_2fa'),
+    'selln': ("Sell · Disable 2FA", 'sell_no2fa'),
 }
+GP_NO2FA = ('rec', 'selln')
+GP_FILE_NAME = {'2fa': "task_2fa", 'rec': "task_no2fa", 'sell': "sell_2fa", 'selln': "sell_no2fa"}
 GP_DEFAULT_FMT = {
-    'give': {'2fa': "{gmail}---{password}---{2fa}", 'rec': "{gmail}---{password}---{recovery}", 'sell': "{gmail}---{password}---{2fa}"},
-    'paid': {'2fa': "{gmail}:{password}:{2fa}:{app}", 'rec': "{gmail}:{password}:{recovery}", 'sell': "{gmail}:{password}:{2fa}:{app}"},
+    'give': {'2fa': "{gmail}---{password}---{2fa}", 'rec': "{gmail}---{password}---{recovery}", 'sell': "{gmail}---{password}---{2fa}",
+             'selln': "{gmail}---{password}---{recovery}"},
+    'paid': {'2fa': "{gmail}:{password}:{2fa}:{app}", 'rec': "{gmail}:{password}:{recovery}", 'sell': "{gmail}:{password}:{2fa}:{app}",
+             'selln': "{gmail}:{password}:{recovery}"},
 }
 GP_PLACEHOLDERS = ("gmail", "password", "2fa", "app", "recovery")
 _GP_PH_RE = re.compile(r"\{(gmail|password|pass|2fa|key|app|recovery|inbox|link)\}", re.I)
@@ -24706,16 +25686,17 @@ def gp_age_text(age) -> str:
     return f"{age[0]} day{'s' if age[0] != 1 else ''}" if age[0] == age[1] else f"{age[0]}-{age[1]} days"
 
 def _gp_age_sql(age, alias: str = "h") -> str:
-    """A task Gmail is new when it is submitted, so its age runs from there. A sold one needs its real creation time."""
+    """A task Gmail is new when it is submitted, so its age runs from there. A sold one needs its real creation time - only a sold
+    Gmail without 2FA has no App Password to read it with, so that one also counts from its submission."""
     if not age:
         return "TRUE"
     lo, hi = int(age[0]), int(age[1])
-    born = f"COALESCE({alias}.gmail_born_at, CASE WHEN {alias}.kind = 'sell' THEN NULL ELSE {alias}.created_at END)"
+    born = f"COALESCE({alias}.gmail_born_at, CASE WHEN {hold_section_sql('sell_2fa', alias)} THEN NULL ELSE {alias}.created_at END)"
     return f"FLOOR(EXTRACT(EPOCH FROM ((now() AT TIME ZONE 'UTC') - {born})) / 86400) BETWEEN {lo} AND {hi}"
 
 def _gp_age_missing_sql(age, alias: str = "h") -> str:
     """Sold Gmails whose age is not known yet and could match (already in the bot longer than the maximum = too old, no check needed)."""
-    return (f"{alias}.kind = 'sell' AND {alias}.gmail_born_at IS NULL AND "
+    return (f"{hold_section_sql('sell_2fa', alias)} AND {alias}.gmail_born_at IS NULL AND "
             f"{alias}.created_at > (now() AT TIME ZONE 'UTC') - INTERVAL '{int(age[1]) + 1} days'")
 
 async def gp_fill_ages(target: Message, cmd: str, ttype: str, age, only_file: bool = False) -> dict:
@@ -24766,17 +25747,26 @@ def _gp_cmd_title(cmd: str) -> str:
     return "Give - Gmails in the Holder" if cmd == 'give' else "Paid - Released & Paid Gmails"
 
 async def gp_get_fmt(cmd: str, ttype: str) -> str:
-    try:
-        v = await ss_get(f"gpfmt_{cmd}_{ttype}")
-    except Exception:
-        v = ""
-    return v if (v or "").strip() else GP_DEFAULT_FMT[cmd][ttype]
+    for t in ([ttype, 'rec'] if ttype == 'selln' else [ttype]):      # Sell · Disable 2FA: the format of the same tasks until it has its own
+        try:
+            v = await ss_get(f"gpfmt_{cmd}_{t}")
+        except Exception:
+            v = ""
+        if (v or "").strip():
+            return v
+    return GP_DEFAULT_FMT[cmd][ttype]
 
 def gp_render(fmt: str, vals: dict) -> str:
     def sub(m):
         k = m.group(1).lower()
         return vals.get(_GP_ALIAS.get(k, k), "")
     return _GP_PH_RE.sub(sub, fmt)
+
+def gp_line(fmt: str, vals: dict, ttype: str) -> str:
+    """One exported Gmail. Without 2FA and without a recovery email: its separator at the end of the line goes away too."""
+    if ttype in GP_NO2FA and not vals.get("recovery"):
+        fmt = re.sub(r"[^\w{}]+\{recovery\}\s*$", "", fmt, flags=re.I)
+    return gp_render(fmt, vals)
 
 async def gp_only_file(cmd: str) -> bool:
     """When ON, /give and /paid show and export ONLY the Gmails that were given out by /file. OFF = normal."""
@@ -24803,7 +25793,7 @@ async def gp_confirm_view(cmd: str, ttype: str, mode: str):
     base, age = gp_split_mode(mode)
     counts = await gp_counts(cmd, age, only_file=await gp_only_file(cmd))
     n = counts.get(ttype, 0)
-    unknown = counts.get('unknown', 0) if age else 0
+    unknown = counts.get('unknown', 0) if age and ttype == 'sell' else 0
     word = "release" if cmd == 'paid' else "give"
     agestr = f" · {gp_age_text(age)} old" if age else ""
     kb = InlineKeyboardBuilder()
@@ -24824,24 +25814,27 @@ async def gp_confirm_view(cmd: str, ttype: str, mode: str):
     text += f"\nTap <b>Export all {n}</b>, or <b>Custom amount</b> to choose how many (oldest first)."
     return text, kb.as_markup()
 
-async def gp_picker(cmd: str, mode: str):
+async def gp_picker(cmd: str, mode: str, only: list = None):
+    """Which Gmails? Every type with its number (only = the types that fit what was typed after the command)."""
     _base, age = gp_split_mode(mode)
+    shown = [t for t in GP_TYPES if not only or t in only]
     only_file = await gp_only_file(cmd)
     counts = await gp_counts(cmd, age, only_file=only_file)
     what = "currently in the Holder" if cmd == 'give' else "Released &amp; Paid"
     extra = "" if cmd == 'give' else "\n<i>Gmails already exported by /give are never listed here.</i>"
     if only_file:
         extra = "\n<i>📁 Only Gmails already given out by /file are shown.</i>" + extra
-    if counts['unknown']:
-        extra = f"\n<i>{counts['unknown']} more Sell Gmail(s) have no known age yet: tap Sell Gmail and they are checked first.</i>" + extra
+    if counts['unknown'] and 'sell' in shown:
+        extra = f"\n<i>{counts['unknown']} more sold Gmail(s) have no known age yet: tap {GP_TYPES['sell'][0]} and they are checked first.</i>" + extra
     text = (f"{E_UP} <b>/{cmd}</b> — {what} Gmails\n━━━━━━━━━━━━━━━━━━\n"
             + (f"{E_CAL} <b>Age:</b> {gp_age_text(age)} old\n\n" if age else "") +
-            f"Choose which type to export (each Gmail is given only once):\n\n"
-            f"• 2FA task: <b>{counts['2fa']}</b>\n• Recovery task: <b>{counts['rec']}</b>\n• Sell Gmail: <b>{counts['sell']}</b>{extra}")
+            f"<b>Enable 2FA or Disable 2FA?</b> Each Gmail is given only once.\n\n"
+            + "\n".join(f"• {GP_TYPES[t][0]}: <b>{counts[t]}</b>" for t in shown) + extra)
     kb = InlineKeyboardBuilder()
-    for t, (label, _s) in GP_TYPES.items():
-        icon = '5310278924616356636' if t == 'rec' else None
-        _kb_btn(kb, f"{label} ({counts[t]})", icon=icon, callback_data=f"gp:{cmd}:{t}:{mode}")
+    for t in shown:
+        _kb_btn(kb, f"{GP_TYPES[t][0]} ({counts[t]})", icon=pe_id("🔓" if t in GP_NO2FA else "🔐") or None, callback_data=f"gp:{cmd}:{t}:{mode}")
+    if only:
+        kb.button(text="All types", callback_data=f"gpm:{cmd}:{mode}")
     if age:
         kb.button(text="✖️ Remove age filter", callback_data=f"gpm:{cmd}:{_base}")
     kb.button(text=f"📁 Only /file-given: {'ON' if only_file else 'OFF'}", callback_data=f"gpfile:{cmd}:{mode}")
@@ -24909,7 +25902,7 @@ async def gp_run(target: Message, cmd: str, ttype: str, mode: str, limit: int = 
         await target.answer(f"{E_EMPTY} <b>No new {label} Gmail to give.</b>{note}", parse_mode=ParseMode.HTML)
         return
     stamp = (f"age{age[0]}-{age[1]}_" if age else "") + datetime.utcnow().strftime("%Y%m%d_%H%M%S")
-    blocks = [gp_render(fmt, it[1]) for it in items]
+    blocks = [gp_line(fmt, it[1], ttype) for it in items]
     sep = "\n\n" if "\n" in fmt.strip() else "\n"
     if mode in ("t", "b"):
         chunks, cur, cur_len = [], [], 0
@@ -24923,7 +25916,7 @@ async def gp_run(target: Message, cmd: str, ttype: str, mode: str, limit: int = 
         if cur:
             chunks.append(cur)
         if len(chunks) > TEXT_MAX_MESSAGES:
-            await target.answer_document(BufferedInputFile(sep.join(blocks).encode("utf-8"), filename=f"{cmd}_{ttype}_{len(items)}_{stamp}.txt"))
+            await target.answer_document(BufferedInputFile(sep.join(blocks).encode("utf-8"), filename=f"{cmd}_{GP_FILE_NAME[ttype]}_{len(items)}_{stamp}.txt"))
         else:
             for ch in chunks:
                 await target.answer("<pre>" + sep.join(ch) + "</pre>", parse_mode=ParseMode.HTML)
@@ -24931,14 +25924,14 @@ async def gp_run(target: Message, cmd: str, ttype: str, mode: str, limit: int = 
     cols = [(_GP_ALIAS.get(m.lower(), m.lower())) for m in _GP_PH_RE.findall(fmt)] or ["gmail", "password"]
     xlsx_bytes = build_simple_xlsx([tuple(it[1].get(c, "") for c in cols) for it in items], headers=None, sheet_name=GP_TYPES[ttype][0][:30])
     if mode in ("x", "b"):
-        await target.answer_document(BufferedInputFile(xlsx_bytes, filename=f"{cmd}_{ttype}_{len(items)}_{stamp}.xlsx"))
+        await target.answer_document(BufferedInputFile(xlsx_bytes, filename=f"{cmd}_{GP_FILE_NAME[ttype]}_{len(items)}_{stamp}.xlsx"))
     if cmd == 'give':
         await _mark_give_done([it[0] for it in items] + dup_ids)
     else:
         await _mark_paid_export_done([it[0] for it in items] + dup_ids)
     hid = await log_export(cmd, label, [it[1]["gmail"] for it in items], [it[0] for it in items],
-                           f"{cmd}_{ttype}_{len(items)}_{stamp}.txt", sep.join(blocks),
-                           f"{cmd}_{ttype}_{len(items)}_{stamp}.xlsx", xlsx_bytes)
+                           f"{cmd}_{GP_FILE_NAME[ttype]}_{len(items)}_{stamp}.txt", sep.join(blocks),
+                           f"{cmd}_{GP_FILE_NAME[ttype]}_{len(items)}_{stamp}.xlsx", xlsx_bytes)
     if note:
         await target.answer(note.strip(), parse_mode=ParseMode.HTML)
     await exh_notice(target, hid)
@@ -24962,35 +25955,42 @@ async def _gp_command(message: Message, command: CommandObject, state: FSMContex
         return
     args = re.sub(r"(?<=\d)\s*(?:-|–|—|\bto\b)\s*(?=\d)", "-", (command.args or "").strip().lower())       # "10 - 15", "10 to 15" -> "10-15"
     args = re.sub(r"(?<=\d)\s*days?\b", "", re.sub(r"\bage\b[\s:=]*", " ", args))
+    args = re.sub(r"\b(enable|disable)d?(?:\s*2fa)?\b", r"\1", args)         # "disabled 2fa" -> "disable"
     tokens = [t for t in args.split() if t]
     ages = [a for a in (gp_parse_age(t) for t in tokens) if a]
     tokens = [t for t in tokens if not gp_parse_age(t)]
-    tmap = {"2fa": "2fa", "task": "2fa", "rec": "rec", "recovery": "rec", "sell": "sell"}
+    # a word keeps the types it means: "sell" -> both sell types (the bot asks), "sell disable" -> exactly one (no question)
+    tmap = {"sell": {'sell', 'selln'}, "task": {'2fa', 'rec'}, "enable": {'2fa', 'sell'}, "disable": {'rec', 'selln'},
+            "2fa": {'2fa', 'sell'}, "rec": {'rec', 'selln'}, "recovery": {'rec', 'selln'}, "no2fa": {'rec', 'selln'}}
     mmap = {"text": "t", "txt": "t", "xlsx": "x", "excel": "x", "both": "b"}
     if len(ages) > 1 or any(t not in tmap and t not in mmap for t in tokens):
         await message.answer(
-            f"{E_WARN} <b>Usage:</b>\n<code>/{cmd}</code> — pick 2FA task | Recovery task | Sell Gmail\n"
-            f"<code>/{cmd} 2fa</code> / <code>/{cmd} recovery</code> / <code>/{cmd} sell</code> — skip the picker\n"
+            f"{E_WARN} <b>Usage:</b>\n<code>/{cmd}</code> — pick Task or Sell, Enable 2FA or Disable 2FA\n"
+            f"<code>/{cmd} sell</code> / <code>/{cmd} task</code> — only these, the bot asks Enable 2FA or Disable 2FA\n"
+            f"<code>/{cmd} sell enable</code> / <code>/{cmd} sell disable</code> — no question\n"
             f"<code>/{cmd} 5</code> — only Gmails 5 days old\n<code>/{cmd} sell 10-15</code> — only Sell Gmails 10 to 15 days old\n"
             f"Add <code>text</code> or <code>xlsx</code> to get only text or only a spreadsheet.", parse_mode=ParseMode.HTML)
         return
     mode = gp_join_mode(next((mmap[t] for t in tokens if t in mmap), "b"), ages[0] if ages else None)
-    types = [tmap[t] for t in tokens if t in tmap]
+    words = [t for t in tokens if t in tmap]
+    types = [t for t in GP_TYPES if all(t in tmap[w] for w in words)]
+    if words in (["2fa"], ["rec"], ["recovery"]):       # these words alone always meant the Task Gmails
+        types = ['2fa' if words == ["2fa"] else 'rec']
     await state.clear()
-    if len(set(types)) == 1:
+    if words and len(types) == 1:
         await gp_run_locked(message, cmd, types[0], mode)
         return
-    text, kb = await gp_picker(cmd, mode)
+    text, kb = await gp_picker(cmd, mode, types if words and types else None)
     await message.answer(text, parse_mode=ParseMode.HTML, reply_markup=kb)
 
 @dp.message(Command("paid"), StateFilter("*"))
 async def admin_paid_command(message: Message, command: CommandObject, state: FSMContext):
-    """/paid -> Released & Paid Gmails by type (2FA | Recovery | Sell) using the admin's line template; never repeats /give's Gmails."""
+    """/paid -> Released & Paid Gmails by type (Task / Sell, Enable / Disable 2FA) using the admin's line template; never repeats /give's Gmails."""
     await _gp_command(message, command, state, 'paid')
 
 @dp.message(Command("give"), StateFilter("*"))
 async def admin_give_command(message: Message, command: CommandObject, state: FSMContext):
-    """/give -> Gmails currently in the Holder by type (2FA | Recovery | Sell) using the admin's line template."""
+    """/give -> Gmails currently in the Holder by type (Task / Sell, Enable / Disable 2FA) using the admin's line template."""
     await _gp_command(message, command, state, 'give')
 
 @dp.callback_query(F.data.startswith("gp:"))
@@ -25019,7 +26019,9 @@ async def cb_gp_pick(call: CallbackQuery, state: FSMContext):
         kb.adjust(1)
         text = (f"{E_CAL} <b>/{cmd} — {GP_TYPES[ttype][0]}</b>\n━━━━━━━━━━━━━━━━━━\n<b>Which age?</b> Send the days:\n\n"
                 "• <code>5</code> — exactly 5 days old\n• <code>10-15</code> — 10 to 15 days old\n\nor tap <b>All ages</b>.\n\n<i>"
-                + ("The real age of the account." if ttype == 'sell' else "Counted from the day it was submitted, because it was new then.") + "</i>")
+                + ("The real age of the account." if ttype == 'sell' else
+                   "Counted from the day it was submitted: without an App Password the real age cannot be read." if ttype == 'selln' else
+                   "Counted from the day it was submitted, because it was new then.") + "</i>")
         try:
             await call.message.edit_text(text, parse_mode=ParseMode.HTML, reply_markup=kb.as_markup())
         except TelegramBadRequest:
@@ -25202,7 +26204,7 @@ async def cb_gp_edit(call: CallbackQuery, state: FSMContext):
         f"Current:\n<pre>{html.escape(cur, quote=False)}</pre>\n"
         f"Send the new format. Placeholders:\n"
         f"<code>{{gmail}}</code> <code>{{password}}</code> <code>{{2fa}}</code> <code>{{app}}</code> <code>{{recovery}}</code> <code>{{inbox}}</code> <code>{{link}}</code>\n"
-        "<i>{{link}} = private web link to the Gmail's inbox (2FA / Sell, opened with the App Password) or to its recovery email's messages (Recovery)\n"
+        "<i>{{link}} = private web link to the Gmail's inbox (Enable 2FA, opened with the App Password) or to its recovery email's messages (Disable 2FA)\n"
         "{{inbox}} = always the recovery email's messages</i>\n\n"
         f"Example: <code>{{gmail}}:{{password}}:{{2fa}}</code>\n"
         f"A format with several lines is allowed (one blank line is put between Gmails).",
@@ -25216,7 +26218,7 @@ async def cb_gp_reset(call: CallbackQuery, state: FSMContext):
     _, cmd, ttype = call.data.split(":")
     await ss_set(f"gpfmt_{cmd}_{ttype}", "")
     await state.clear()
-    await call.message.answer(f"{E_OK} <b>/{cmd} — {GP_TYPES[ttype][0]}</b> reset to:\n<pre>{html.escape(GP_DEFAULT_FMT[cmd][ttype], quote=False)}</pre>", parse_mode=ParseMode.HTML)
+    await call.message.answer(f"{E_OK} <b>/{cmd} — {GP_TYPES[ttype][0]}</b> reset to:\n<pre>{html.escape(await gp_get_fmt(cmd, ttype), quote=False)}</pre>", parse_mode=ParseMode.HTML)
 
 @dp.message(GpState.waiting_format, ~F.text.startswith("/"))
 async def process_gp_format(message: Message, state: FSMContext):
@@ -25438,7 +26440,8 @@ EXH_OLD_MARKS = {"give": "give_exported_at", "paid": "paid_exported_at", "file":
                  "text": "text_exported_at", "export": "export_exported_at"}
 
 def _exh_hold_type(r) -> str:
-    return "sell" if r['kind'] == 'sell' else ("rec" if r['task_type'] == 'recovery' else "2fa")
+    no2fa = hold_is_no2fa(r)
+    return ("selln" if no2fa else "sell") if r['kind'] == 'sell' else ("rec" if no2fa else "2fa")
 
 async def _exh_rebuild(cmd: str, stamp_at, rows: list):
     """Saves one old export. The files are rebuilt from the Gmail data as it is now. A Gmail rejected since then stays in the
@@ -25459,7 +26462,7 @@ async def _exh_rebuild(cmd: str, stamp_at, rows: list):
         return False
     keep = [it for it in items if it[1] != 'rejected']
     types = [t for t in GP_TYPES if any(it[0] == t for it in items)]
-    kinds = {"sell" if t == "sell" else "task" for t in types}
+    kinds = {"sell" if t in ("sell", "selln") else "task" for t in types}
     kind_label = " + ".join(x for x, k in (("Sell", "sell"), ("Task", "task")) if k in kinds)
     if cmd in ("give", "paid"):
         label = " + ".join(GP_TYPES[t][0] for t in types)
@@ -25474,7 +26477,7 @@ async def _exh_rebuild(cmd: str, stamp_at, rows: list):
             for _t, _s, v in keep:
                 v["link"] = (glinks.get(v["gmail"], "") if v["app"] else "") or v.get("inbox", "")
         sep = "\n\n" if any("\n" in f.strip() for f in fmts.values()) else "\n"
-        body = sep.join(gp_render(fmts[t], v) for t, _s, v in keep)
+        body = sep.join(gp_line(fmts[t], v, t) for t, _s, v in keep)
         cols = []
         for t in types:
             for m in _GP_PH_RE.findall(fmts[t]):
@@ -25483,12 +26486,12 @@ async def _exh_rebuild(cmd: str, stamp_at, rows: list):
                     cols.append(c)
         xl_rows = [tuple(v.get(c, "") for c in (cols or ["gmail", "password"])) for _t, _s, v in keep]
     elif cmd == "file":
-        label = f"{kind_label} (App Password checked)"
-        xl_rows = [(v["gmail"], v["app"]) for _t, _s, v in keep]
+        label = f"{kind_label} · Disable 2FA (checked)" if all(t in GP_NO2FA for t in types) else f"{kind_label} (App Password checked)"
+        xl_rows = [(v["gmail"], v["password"], v["recovery"]) if t in GP_NO2FA else (v["gmail"], v["app"]) for t, _s, v in keep]
         body = "\n".join(":".join(x) for x in xl_rows)
     else:
         label = "Task Gmails" if cmd == "export" else f"{kind_label} (Holder + Pending)"
-        xl_rows = [(v["gmail"], v["password"], v["2fa"], v["app"]) for _t, _s, v in keep]
+        xl_rows = [(v["gmail"], v["password"], v["recovery"]) if t in GP_NO2FA else (v["gmail"], v["password"], v["2fa"], v["app"]) for t, _s, v in keep]
         body = "\n".join(":".join(x) for x in xl_rows)
     name = f"{cmd}_old_{len(keep)}_{stamp_at.strftime('%Y%m%d_%H%M%S')}"
     xlsx = None
@@ -26252,7 +27255,7 @@ _SEARCH_FILE_BYTES = 5 * 1024 * 1024
 
 def _search_type(h: dict) -> str:
     if h['kind'] == 'sell':
-        return "Sell Gmail"
+        return f"Sell Gmail · {SELL_TYPE_NAME['no2fa' if hold_is_no2fa(h) else '2fa']}"
     return "Recovery task" if h.get('task_type') == 'recovery' else "2FA task"
 
 def _plain(s) -> str:
@@ -26376,7 +27379,7 @@ def _search_blocks(g: str, d: dict) -> list:
              f"{E_USER} <b>User:</b> {u}(<code>{h['user_id']}</code>)"]
         if h['status'] != 'rejected':       # logins of rejected (unpaid) Gmails belong to the user and are not listed
             L.append(f"{E_KEY} <b>Password:</b> <code>{_esc(h.get('gmail_password'))}</code>")
-            if h.get('task_type') != 'recovery':
+            if not hold_is_no2fa(h):
                 L += [f"{E_LOCK} <b>2FA Key:</b> <code>{_esc(h.get('twofa_key'))}</code>",
                       f"{E_SHIELD} <b>App Password:</b> <code>{_esc(h.get('app_password'))}</code>"]
         if h.get('recovery_email'):
@@ -30472,8 +31475,8 @@ async def send_recovery_help(chat_id: int):
     await send_not_found_help(chat_id, (
         f'{E_WARN} <b>How To Add The Recovery Email</b>\n'
         '━━━━━━━━━━━━━━━━━━\n\n'
-        '1️⃣ Open <code>myaccount.google.com/signinoptions/rescue-email</code> and sign in with the Gmail of your task\n'
-        '2️⃣ Tap <b>Recovery email</b> → enter the address shown on your task → <b>Save</b>\n'
+        '1️⃣ Open <code>myaccount.google.com/signinoptions/rescue-email</code> and sign in with that Gmail\n'
+        '2️⃣ Tap <b>Recovery email</b> → enter the address the bot shows you → <b>Save</b>\n'
         '3️⃣ Come back here and tap <b>Done</b>'
     ), [])
 
@@ -31089,6 +32092,31 @@ def rec_progress_text(pct: int, gmail: str, address: str) -> str:
         '<i>Please wait...</i>'
     )
 
+async def rec_wait_for_mail(chat_id: int, msg_id: int, rec: dict, email: str):
+    """'Done' on a recovery email card: looks for the confirmation a few times, with a progress bar on that card.
+    -> (found, mail_datetime, number of looks without an answer, message id of the card)"""
+    found, mail_dt, api_errors = False, None, 0
+    for i in range(REC_VERIFY_STEPS):
+        pct = int(i * 100 / REC_VERIFY_STEPS)
+        msg_id = await _flow_edit(chat_id, msg_id, rec_progress_text(pct, email, rec['address']), None)
+        res, dt = await recovery_check_verify(rec, email)
+        if res is True:
+            found, mail_dt = True, dt
+            break
+        if res is None:
+            api_errors += 1
+        if i < REC_VERIFY_STEPS - 1:
+            await asyncio.sleep(REC_VERIFY_GAP)
+    if found:
+        msg_id = await _flow_edit(chat_id, msg_id, rec_progress_text(100, email, rec['address']), None)
+    return found, mail_dt, api_errors, msg_id
+
+def rec_not_found_text(no_answer: bool) -> str:
+    if no_answer:
+        return f"{E_WARN} <b>Could not check right now.</b> Please wait a minute and tap <b>Done</b> again."
+    return (f"{E_NO} <b>Verification failed.</b>\n"
+            "Tap <b>Send a new code</b> on the recovery email page, then tap <b>Done</b> again.")
+
 @dp.callback_query(F.data.startswith("rec2_done:"))
 async def cb_recovery_task_done(call: CallbackQuery, state: FSMContext):
     user_id = call.from_user.id
@@ -31119,21 +32147,8 @@ async def cb_recovery_task_done(call: CallbackQuery, state: FSMContext):
         return
 
     _REC_VERIFY_BUSY.add(key)
-    found, mail_dt, api_errors = False, None, 0
     try:
-        for i in range(REC_VERIFY_STEPS):
-            pct = int(i * 100 / REC_VERIFY_STEPS)
-            msg_id = await _flow_edit(chat_id, msg_id, rec_progress_text(pct, email, rec['address']), None)
-            res, dt = await recovery_check_verify(rec, email)
-            if res is True:
-                found, mail_dt = True, dt
-                break
-            if res is None:
-                api_errors += 1
-            if i < REC_VERIFY_STEPS - 1:
-                await asyncio.sleep(REC_VERIFY_GAP)
-        if found:
-            msg_id = await _flow_edit(chat_id, msg_id, rec_progress_text(100, email, rec['address']), None)
+        found, mail_dt, api_errors, msg_id = await rec_wait_for_mail(chat_id, msg_id, rec, email)
     finally:
         _REC_VERIFY_BUSY.discard(key)
 
@@ -31143,14 +32158,8 @@ async def cb_recovery_task_done(call: CallbackQuery, state: FSMContext):
         return
 
     if not found:
-        if api_errors >= REC_VERIFY_STEPS:
-            header = f"{E_WARN} <b>Could not check right now.</b> Please wait a minute and tap <b>Done</b> again."
-            help_needed = False
-        else:
-            header = (f"{E_NO} <b>Verification failed.</b>\n"
-                      f"Tap <b>Send a new code</b> on the recovery email page, then tap <b>Done</b> again.")
-            help_needed = True
-        text, kb = await _recovery_card_payload(user_id, fresh, header)
+        help_needed = api_errors < REC_VERIFY_STEPS
+        text, kb = await _recovery_card_payload(user_id, fresh, rec_not_found_text(not help_needed))
         await _flow_edit(chat_id, msg_id, text, kb)
         if help_needed:
             await send_recovery_new_code_hint(chat_id)
@@ -31205,13 +32214,13 @@ async def admin_recstock_cmd(message: Message, command: CommandObject):
     await message.answer(
         f'{tg(RECOVERY_ICON, "📬")} <b>Recovery Email Pool</b> <code>@{RECOVERY_DOMAIN}</code>\n'
         '━━━━━━━━━━━━━━━━━━\n'
-        + (f'🌐 <b>Own domain (catch-all):</b> unlimited - every task gets its own new address\n'
+        + (f'🌐 <b>Own domain (catch-all):</b> unlimited - every Gmail gets its own new address\n'
            f'✅ <b>Used (one Gmail each):</b> <code>{c.get("retired", 0)}</code>\n'
            if CFMAIL_ON else
            f'📦 <b>Mailboxes:</b> <code>{total}</code> / <code>{RECOVERY_POOL_SIZE}</code> <i>(smtp.dev limit - reused 1/1)</i>\n')
         + f'🟢 <b>Free (ready):</b> <code>{c.get("free", 0)}</code>\n'
-        f'🟡 <b>Assigned (task running):</b> <code>{c.get("assigned", 0)}</code>\n'
-        f'🔁 <b>Submitted tasks so far:</b> <code>{uses}</code> <i>(per mailbox: {int(mx["lo"])}-{int(mx["hi"])})</i>\n'
+        f'🟡 <b>Assigned (task or sell running):</b> <code>{c.get("assigned", 0)}</code>\n'
+        f'🔁 <b>Submitted Gmails so far:</b> <code>{uses}</code> <i>(per mailbox: {int(mx["lo"])}-{int(mx["hi"])})</i>\n'
         + (f'⏭ <b>Next in queue:</b> <code>{_esc(nxt)}</code>\n' if nxt else '')
         + f'\n💰 <b>Rate:</b> {money_usd(RECOVERY_TASK_RATE)} <i>(Change Values)</i>\n'
         '<code>/recstock refill</code> - create / adopt missing mailboxes',
@@ -33036,11 +34045,11 @@ async def wk_get_check(check_id: int, worker_id: int):
     return dict(r) if r else None
 
 async def wk_avail_counts(worker_id: int):
-    """(2FA tasks waiting, Non-2FA tasks waiting) for this worker. Non-2FA = the recovery-email tasks."""
+    """(2FA tasks waiting, Non-2FA tasks waiting) for this worker. Non-2FA = the recovery-email tasks and the Disable 2FA sells."""
     async with db_pool.acquire() as conn:
-        r = await conn.fetchrow('''
-            SELECT COUNT(*) FILTER (WHERE COALESCE(h.task_type, '') <> 'recovery') AS a,
-                   COUNT(*) FILTER (WHERE h.task_type = 'recovery') AS b
+        r = await conn.fetchrow(f'''
+            SELECT COUNT(*) FILTER (WHERE NOT {hold_no2fa_sql('h')}) AS a,
+                   COUNT(*) FILTER (WHERE {hold_no2fa_sql('h')}) AS b
             FROM holds h
             WHERE h.status = 'pending_review' AND h.wk_claimed_by IS NULL
               AND h.created_at <= (CASE WHEN h.kind = 'sell' THEN $3::timestamp ELSE $2::timestamp END)
@@ -33069,9 +34078,9 @@ async def wk_claim_next(worker_id: int, ttype: str = None):
     ('2fa' / 'non2fa' / None = any). None = nothing available."""
     type_sql = ""
     if ttype == "2fa":
-        type_sql = " AND COALESCE(h.task_type, '') <> 'recovery'"
+        type_sql = f" AND NOT {hold_no2fa_sql('h')}"
     elif ttype == "non2fa":
-        type_sql = " AND h.task_type = 'recovery'"
+        type_sql = f" AND {hold_no2fa_sql('h')}"
     async with db_pool.acquire() as conn:
         async with conn.transaction():
             active = await conn.fetchrow(
@@ -33232,7 +34241,7 @@ async def wk_show_home(msg, wk: dict, edit: bool = True):
 
 def wk_panel_text(c: dict) -> str:
     has_2fa = bool((c.get('twofa_key') or '').strip())
-    if c.get('task_type') == 'recovery':
+    if c.get('task_type') in ('recovery', 'no2fa'):
         tfa = "🧩 <b>Type:</b> Non-2FA task\n🔐 <b>2FA:</b> <i>not required for this account</i>"
     elif not has_2fa:
         tfa = "🔐 <b>2FA:</b> <i>not required for this account</i>"
@@ -38238,6 +39247,7 @@ async def main():
     asyncio.create_task(auto_release_worker()) # Holder: auto release when the hold period completes
     asyncio.create_task(miniapp_relay_worker())     # Withdraw Mini App: outgoing WebSocket to the Cloudflare relay
     asyncio.create_task(recovery_stock_worker())   # Recovery-email tasks: keeps the smtp.dev mailbox stock topped up
+    asyncio.create_task(ask_sell_no2fa_price())    # Sell Gmail: Disable 2FA needs its own price (asked once)
     asyncio.create_task(start_all_worker_bots())   # Worker bots added by the admin start running
     asyncio.create_task(worker_notify_loop())      # hourly "tasks available" notification to workers
     asyncio.create_task(start_all_payer_bots())    # Payer bots added by the admin start running
