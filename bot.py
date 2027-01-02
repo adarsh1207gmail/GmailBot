@@ -118,18 +118,30 @@ class DurableStorage(MemoryStorage):
             await conn.execute("CREATE TABLE IF NOT EXISTS fsm_sessions (bot_id BIGINT, chat_id BIGINT, user_id BIGINT, "
                                "state TEXT NOT NULL, data TEXT NOT NULL, updated_at TIMESTAMPTZ DEFAULT now(), "
                                "PRIMARY KEY (bot_id, chat_id, user_id))")
-            await conn.execute("DELETE FROM fsm_sessions WHERE updated_at < now() - interval '48 hours'")
-            rows = await conn.fetch("SELECT * FROM fsm_sessions")
+            rows = await conn.fetch("SELECT *, updated_at < now() - interval '48 hours' AS is_old FROM fsm_sessions")
+            taken = {(r["task_id"], r["user_id"]) for r in await conn.fetch(
+                "SELECT ta.task_id, ta.user_id FROM task_assignments ta JOIN tasks t ON t.id = ta.task_id "
+                "WHERE t.status IN ('assigned', 'verifying')")}
+        dropped = []
         for r in rows:
             key = StorageKey(bot_id=r["bot_id"], chat_id=r["chat_id"], user_id=r["user_id"])
-            if self.storage[key].state is not None:
-                continue
             try:
-                self.storage[key].data = json.loads(r["data"])
+                saved = json.loads(r["data"])
+                # A taken task never expires: its step is kept until the task is finished or cancelled, no matter how long
+                # the bot was off. Only other old sessions (a Sell that was left open) are closed after 48 hours.
+                if r["is_old"] and not (saved.get("flow") == "task" and (saved.get("task_id"), r["user_id"]) in taken):
+                    dropped.append((r["bot_id"], r["chat_id"], r["user_id"]))
+                    continue
+                if self.storage[key].state is not None:
+                    continue
+                self.storage[key].data = saved
                 self.storage[key].state = r["state"]
                 self._saved.add(key)
             except Exception as e:
                 print(f"[sessions] could not restore one session: {type(e).__name__}")
+        if dropped:
+            async with db_pool.acquire() as conn:
+                await conn.executemany("DELETE FROM fsm_sessions WHERE bot_id=$1 AND chat_id=$2 AND user_id=$3", dropped)
         self._ready = True
         print(f"[sessions] restored {len(self._saved)} running submission(s)")
 
@@ -577,10 +589,9 @@ SQL_NODOT_TITLE = "replace(LOWER(title), '.', '')"
 # ============================================
 # TASK TIMING + AUTO TASK GENERATOR
 # ============================================
-# A task is handed to ONE user only and there is NO 30-minute limit any more:
+# A task is handed to ONE user only and it has NO time limit: it stays with him until he hands it in or cancels it,
+# also while the bot is OFF or stopped.
 #   * the user cancels it     -> straight to the Dustbin (never back to the public queue)
-#   * 24 hours untouched      -> SILENT expiry: the task message just disappears from the user's chat (no notification)
-#                                and the task goes to the Dustbin as well.
 TASK_EXPIRY_ENABLED = False                  # NO task expiry any more (no 24h / 23h30m auto delete anywhere)
 TASK_ASSIGNED_LIFETIME = timedelta(hours=24) # only used if TASK_EXPIRY_ENABLED is switched on again
 ASSIGNED_TASK_EXPIRE_ACTION = "dustbin"      # "dustbin" (default) or "pool" (give an expired task back to the public queue)
@@ -6496,6 +6507,49 @@ def off_text_for_context() -> str:
     return PARTNER_OFF_TEXT if CURRENT_PARTNER.get() else BOT_OFF_MESSAGE
 
 
+OFF_TASK_NOTE = "Your task is saved and will not expire. Finish it when the bot is back."
+TG_POPUP_MAX = 200          # Telegram refuses a longer popup, and then the user sees nothing at all
+
+
+def popup_text(text: str, note: str = "") -> str:
+    """Plain text for a popup, cut to the length Telegram accepts. The note is always complete."""
+    size = lambda v: len(v.encode("utf-16-le")) // 2
+    body, tail = plain_text(text).strip(), (f"\n\n{note}" if note else "")
+    if size(body + tail) <= TG_POPUP_MAX:
+        return (body + tail).strip()
+    body = body[:TG_POPUP_MAX]
+    while body and size(body + "…" + tail) > TG_POPUP_MAX:
+        body = body[:-1]
+    return body.rstrip() + "…" + tail
+
+
+async def count_taken_tasks(user_id: int = None) -> int:
+    """Tasks that were taken and are not finished yet: of one user, or of everybody."""
+    try:
+        async with db_pool.acquire() as conn:
+            return int(await conn.fetchval(
+                "SELECT COUNT(*) FROM task_assignments ta JOIN tasks t ON t.id = ta.task_id "
+                "WHERE t.status IN ('assigned', 'verifying') AND ($1::bigint IS NULL OR ta.user_id = $1::bigint)", user_id) or 0)
+    except Exception as e:
+        print(f"[taken-tasks] {type(e).__name__}: {e}")
+        return 0
+
+
+async def send_off_notice(event) -> None:
+    """The bot is OFF: the admin's message. A user who already took a task also reads that it is saved."""
+    off = off_text_for_context()
+    has_task = bool(await count_taken_tasks(event.from_user.id))
+    if isinstance(event, CallbackQuery):
+        await event.answer(popup_text(off, OFF_TASK_NOTE if has_task else ""), show_alert=True)
+        return
+    if has_task and len(plain_text(off)) < 3900:
+        off += f"\n\n{E_BOX} <b>{OFF_TASK_NOTE}</b>"
+    try:
+        await event.answer(off, parse_mode=ParseMode.HTML)
+    except TelegramBadRequest:
+        await event.answer(plain_text(off)[:4000])
+
+
 def storage_bot_id(uid: int) -> int:
     """Bot id used in the FSM storage key of a user (every bot has its own state storage)."""
     pid = USER_PARTNER.get(uid)
@@ -8197,10 +8251,7 @@ async def global_message_middleware(handler, event: Message, data):
         return await handler(event, data)
 
     if not BOT_STATUS:
-        try:
-            await event.answer(off_text_for_context(), parse_mode=ParseMode.HTML)
-        except TelegramBadRequest:
-            await event.answer(plain_text(off_text_for_context()))
+        await send_off_notice(event)
         return
 
     if await is_banned(user_id):
@@ -8240,7 +8291,7 @@ async def global_callback_middleware(handler, event: CallbackQuery, data):
 
     if not BOT_STATUS:
         try:
-            await event.answer(plain_text(off_text_for_context()), show_alert=True)
+            await send_off_notice(event)
         except Exception:
             pass
         return
@@ -11568,7 +11619,9 @@ async def admin_btn_toggle_bot_status(message: Message, state: FSMContext):
     async with db_pool.acquire() as conn:
         await conn.execute("INSERT INTO bot_settings (key, value) VALUES ('bot_status', 'on') ON CONFLICT (key) DO UPDATE SET value = 'on'")
 
-    await message.answer("<tg-emoji emoji-id=\"5416081784641168838\">🟢</tg-emoji> <b>Bot is now ON and accessible to all users!</b>", parse_mode=ParseMode.HTML, reply_markup=get_admin_menu_keyboard())
+    taken = await count_taken_tasks()
+    note = f"\n\n{E_BOX} <b>Taken tasks: {taken}</b>\nTheir users can finish them now." if taken else ""
+    await message.answer("<tg-emoji emoji-id=\"5416081784641168838\">🟢</tg-emoji> <b>Bot is now ON and accessible to all users!</b>" + note, parse_mode=ParseMode.HTML, reply_markup=get_admin_menu_keyboard())
 
 @dp.message(AdminState.waiting_for_bot_off_message, ~F.text.startswith("/"), ~F.text.in_(MENU_BUTTONS))
 async def process_bot_off_message(message: Message, state: FSMContext):
@@ -11584,8 +11637,11 @@ async def process_bot_off_message(message: Message, state: FSMContext):
         await conn.execute("INSERT INTO bot_settings (key, value) VALUES ('bot_off_message', $1) ON CONFLICT (key) DO UPDATE SET value = $1", BOT_OFF_MESSAGE)
 
     await state.clear()
+    taken = await count_taken_tasks()
+    note = (f"\n\n{E_BOX} <b>Taken tasks: {taken}</b>\nThey stay with their users and do not expire. These users also see:\n"
+            f"<i>{OFF_TASK_NOTE}</i>") if taken else ""
     await message.answer(
-        f"<tg-emoji emoji-id=\"5411225014148014586\">🔴</tg-emoji> <b>Bot is now OFF.</b>\n\nUsers will see:\n\n{BOT_OFF_MESSAGE}",
+        f"<tg-emoji emoji-id=\"5411225014148014586\">🔴</tg-emoji> <b>Bot is now OFF.</b>\n\nUsers will see:\n\n{BOT_OFF_MESSAGE}{note}",
         parse_mode=ParseMode.HTML,
         reply_markup=get_admin_menu_keyboard()
     )
@@ -15087,7 +15143,7 @@ DUSTBIN_MENU_TEXT = (
     "• <b>Clear Dust:</b> moves every <b>Available</b> and <b>Assigned</b> task into the Dustbin (users with an active task are told). "
     "Tasks under review and completed tasks are never touched.\n"
     "• <b>Clear All:</b> deletes <u>everything</u> in the Dustbin (asks first).\n\n"
-    "<blockquote>A task lands here when a user cancels it, when it expires after 24 hours, when a worker marks it as a problem, "
+    "<blockquote>A task lands here when a user cancels it, when a worker marks it as a problem, "
     "or when you unassign / remove it.</blockquote>"
 )
 
