@@ -298,6 +298,7 @@ BOT_USERNAME = ""             # filled from Telegram at startup (refresh_bot_ide
 BOT_NAME = "our bot"         # filled from Telegram at startup; used in every user-facing text
 BOT_ID = None
 BOT_STATUS = True           # True = ON, False = OFF
+BOT_OFF_AT = None           # scheduled OFF time (aware datetime, UTC) - until then nobody can take a new task
 BOT_OFF_MESSAGE = "<tg-emoji emoji-id=\"5420323339723881652\">⚠️</tg-emoji> Bot is Currently Off, Wait For Admin To On The Bot"   # Shown to users while bot is OFF; admin can customize it
 REF_STATUS = True           # True = ON, False = OFF (Silent Referral Disabling)
 ULTRA_STATUS = True         # True = ON, False = OFF
@@ -3723,6 +3724,7 @@ class AdminState(StatesGroup):
     waiting_for_dustbin_replace = State()
     waiting_for_video_link = State()
     waiting_for_bot_off_message = State()
+    waiting_for_bot_off_time = State()
     waiting_for_emoji_id = State()
     waiting_for_ref_commission = State()
     waiting_for_ref_lb_rewards = State()
@@ -4190,7 +4192,7 @@ async def refresh_bot_identity():
             await asyncio.sleep(1.5 * (attempt + 1))
 
 async def load_settings_and_cache():
-    global BANNED_USERS_CACHE, MUST_JOIN_CHANNEL, PAYOUT_CHANNEL, PROOF_CHANNEL, JOIN_ALERT_CHANNEL, BOT_USERNAME, BOT_STATUS, BOT_OFF_MESSAGE, REF_STATUS, REF_LB_STATUS, ULTRA_STATUS, SINGLE_TASK_STATUS, SELL_GMAIL_STATUS, EMAILABLE_API_KEY, VALIDATOR_ENABLED, VALIDATOR_PROVIDER, ADMIN_ID
+    global BOT_OFF_AT, BANNED_USERS_CACHE, MUST_JOIN_CHANNEL, PAYOUT_CHANNEL, PROOF_CHANNEL, JOIN_ALERT_CHANNEL, BOT_USERNAME, BOT_STATUS, BOT_OFF_MESSAGE, REF_STATUS, REF_LB_STATUS, ULTRA_STATUS, SINGLE_TASK_STATUS, SELL_GMAIL_STATUS, EMAILABLE_API_KEY, VALIDATOR_ENABLED, VALIDATOR_PROVIDER, ADMIN_ID
     global DEFAULT_TASK_RATE, GMAIL_SELL_RATE, MIN_WITHDRAWAL_AMT, DEFAULT_TASK_PASS, DEFAULT_TASK_PASS_STATUS, UPI_FEES, USDT_FEES, ULTRA_FEES, BANK_FEES, LTC_FEES, REDEEM_FEES, BKASH_FEES, ULTRA_TOKEN, ULTRA_KEY
     global TWOFA_TASK_STATUS, TWOFA_SELL_STATUS, HOLD_DAYS, SELL_MAX_AGE_DAYS, SELL_MIN_AGE_DAYS
     global SELL_NO2FA_STATUS, SELL_REC_STATUS, SELL_NO2FA_RATE
@@ -4231,6 +4233,8 @@ async def load_settings_and_cache():
 
         status_val = await conn.fetchval("SELECT value FROM bot_settings WHERE key='bot_status'")
         BOT_STATUS = (status_val != 'off')
+        off_at_val = await conn.fetchval("SELECT value FROM bot_settings WHERE key='bot_off_at'")
+        BOT_OFF_AT = datetime.fromisoformat(off_at_val) if off_at_val and BOT_STATUS else None
 
         off_msg_val = await conn.fetchval("SELECT value FROM bot_settings WHERE key='bot_off_message'")
         if off_msg_val:
@@ -5706,7 +5710,7 @@ def get_main_menu_keyboard():
     kb = InlineKeyboardBuilder()
     _pp = CURRENT_PARTNER.get()
     _how = None if _pp else HOWTO_VIDEO_LINK
-    kb.button(text="Register an account", icon_custom_emoji_id="5807510737332998730", callback_data="menu_get_task", style="success" if TASKS_AVAILABLE else "danger")
+    kb.button(text="Register an account", icon_custom_emoji_id="5807510737332998730", callback_data="menu_get_task", style="success" if TASKS_AVAILABLE and not BOT_OFF_AT else "danger")
     if SELL_GMAIL_STATUS:
         kb.button(text="Sell Gmail", icon_custom_emoji_id="5377548235709619284", callback_data="menu_sell_gmail", style="success")
     kb.button(text="Balance", icon_custom_emoji_id="5417924076503062111", callback_data="menu_balance")
@@ -9879,6 +9883,10 @@ async def cb_get_task(call: CallbackQuery, state: FSMContext):
     user_id = call.from_user.id
     chat_id = call.message.chat.id
 
+    if BOT_OFF_AT:                      # OFF is scheduled: nobody gets a new task any more
+        await call.answer(popup_text(off_soon_text(len(await active_task_gmails(user_id)))), show_alert=True)
+        return
+
     # ---- rate limit: 3 tasks per 3 minutes ----
     wait = task_take_wait_seconds(user_id)
     if wait > 0:
@@ -12360,28 +12368,271 @@ async def cb_notifications_panel(call: CallbackQuery):
         if "message is not modified" not in str(e):
             print(f"[notifications] panel refresh error: {e}")
 
+# ---- Scheduled OFF: no new tasks from now on, users finish what they have, then the bot goes OFF by itself ----
+OFF_CHOICES = (1, 3, 6, 12, 24)               # hours
+OFF_MIN, OFF_MAX = timedelta(minutes=5), timedelta(days=7)
+OFF_LAST_CALL = timedelta(minutes=30)         # second notice to users who still have a task, this long before OFF
+OFF_RECENT_MIN = 30                           # users active in the last X minutes are told too
+
+def off_left() -> timedelta:
+    return max(BOT_OFF_AT - datetime.now(timezone.utc), timedelta(0)) if BOT_OFF_AT else timedelta(0)
+
+def fmt_hm(d: timedelta) -> str:
+    """12H / 11H 32M / 32M"""
+    m = max(1, -int(-d.total_seconds() // 60))
+    return " ".join(x for x in (f"{m // 60}H" if m >= 60 else "", f"{m % 60}M" if m % 60 else "") if x)
+
+def fmt_utc(t: datetime) -> str:
+    return t.astimezone(timezone.utc).strftime("%d %b %Y, %H:%M UTC")
+
+def off_soon_text(tasks: int) -> str:
+    """What users read before the bot goes OFF. The admin's OFF message is never part of it: that one is shown only once the bot is OFF."""
+    return (f"{E_TIME} <b>Bot will be off in {fmt_hm(off_left())}</b>\n{E_CAL} {fmt_utc(BOT_OFF_AT)}\n\n"
+            + (f"{E_WARN} <b>Complete your active task{'s' if tasks > 1 else ''} before that.</b>\n" if tasks else "")
+            + "New tasks are closed until the bot is back.")
+
+async def active_task_gmails(user_id: int = None) -> dict:
+    """{user_id: [Gmail, ...]} of the tasks users have right now; with user_id: the list of that user."""
+    async with db_pool.acquire() as conn:
+        rows = await conn.fetch("SELECT ta.user_id, t.title, t.details FROM task_assignments ta JOIN tasks t ON t.id = ta.task_id "
+                                "WHERE t.status IN ('assigned', 'verifying') AND ($1::bigint IS NULL OR ta.user_id = $1) ORDER BY t.id", user_id)
+    out = {}
+    for r in rows:
+        out.setdefault(r['user_id'], []).append(extract_task_email(r['details'], r['title']))
+    return out.get(user_id, []) if user_id else out
+
+async def off_tell_users(recent: bool) -> int:
+    """Notice to every user who has a task (with his Gmails); recent=True: also to users active in the last 30 minutes. -> how many got it"""
+    todo, when = await active_task_gmails(), BOT_OFF_AT
+    async with db_pool.acquire() as conn:
+        if recent:
+            for r in await conn.fetch("SELECT user_id FROM users WHERE last_active >= CURRENT_TIMESTAMP - make_interval(mins => $1)", OFF_RECENT_MIN):
+                todo.setdefault(r['user_id'], [])
+        skip = {r['user_id'] for r in await conn.fetch("SELECT user_id FROM banned_users")} | {ADMIN_ID}
+    sent = 0
+    for uid, mails in todo.items():
+        if BOT_OFF_AT != when or not BOT_STATUS:
+            break                                                    # cancelled, changed or already OFF
+        if uid in skip:
+            continue
+        text = off_soon_text(len(mails))
+        if mails:
+            text += f"\n\n{E_BOX} <b>Your active tasks: {len(mails)}</b>\n" + "\n".join(f"{E_MAIL} <code>{_esc(x)}</code>" for x in mails[:10])
+        for _try in range(2):
+            try:
+                await asyncio.wait_for(bot.send_message(uid, text, parse_mode=ParseMode.HTML), timeout=10)
+                sent += 1
+            except TelegramRetryAfter as e:
+                await asyncio.sleep(e.retry_after + 1)
+                continue
+            except Exception:
+                pass
+            break
+        await asyncio.sleep(0.05)
+    return sent
+
+async def off_tell_and_report(recent: bool):
+    sent = await off_tell_users(recent)
+    try:
+        await main_bot.send_message(ADMIN_ID, f"{E_OK} <b>Notice sent to {sent} user(s).</b>", parse_mode=ParseMode.HTML)
+    except Exception:
+        pass
+
+async def off_save(**values):
+    """Writes bot_settings keys (None = delete)."""
+    async with db_pool.acquire() as conn:
+        for k, v in values.items():
+            if v is None:
+                await conn.execute("DELETE FROM bot_settings WHERE key=$1", k)
+            else:
+                await conn.execute("INSERT INTO bot_settings (key, value) VALUES ($1, $2) ON CONFLICT (key) DO UPDATE SET value = $2", k, v)
+
+async def turn_bot_off(message_html: str) -> str:
+    """OFF now (also ends a schedule). -> text for the admin"""
+    global BOT_STATUS, BOT_OFF_MESSAGE, BOT_OFF_AT
+    BOT_OFF_MESSAGE, BOT_STATUS, BOT_OFF_AT = message_html, False, None
+    await off_save(bot_status='off', bot_off_message=message_html, bot_off_at=None, bot_off_next_message=None, bot_off_reminded=None)
+    taken = await count_taken_tasks()
+    note = (f"\n\n{E_BOX} <b>Taken tasks: {taken}</b>\nThey stay with their users and do not expire. These users also see:\n"
+            f"<i>{OFF_TASK_NOTE}</i>") if taken else ""
+    return f"<tg-emoji emoji-id=\"5411225014148014586\">🔴</tg-emoji> <b>Bot is now OFF.</b>\n\nUsers will see:\n\n{BOT_OFF_MESSAGE}{note}"
+
+async def bot_off_tick():
+    """One look at the schedule: the last call 30 minutes before, then OFF."""
+    when = BOT_OFF_AT
+    if not when or not BOT_STATUS:
+        return
+    if off_left() <= timedelta(0):
+        async with db_pool.acquire() as conn:
+            msg = await conn.fetchval("SELECT value FROM bot_settings WHERE key='bot_off_next_message'")
+        if BOT_OFF_AT != when:                # cancelled in this moment
+            return
+        text = await turn_bot_off(msg or BOT_OFF_MESSAGE)
+        await main_bot.send_message(ADMIN_ID, text, parse_mode=ParseMode.HTML, reply_markup=get_admin_menu_keyboard())
+        return
+    if off_left() <= OFF_LAST_CALL:
+        async with db_pool.acquire() as conn:
+            done = await conn.fetchval("SELECT 1 FROM bot_settings WHERE key='bot_off_reminded'")
+        if not done:
+            await off_save(bot_off_reminded='1')
+            asyncio.create_task(off_tell_users(False))
+
+async def bot_off_worker():
+    while True:
+        try:
+            await bot_off_tick()
+        except Exception as e:
+            print(f"[bot off] {type(e).__name__}: {e}")
+        await asyncio.sleep(5)
+
+def parse_off_time(raw: str):
+    """'12' / '12H' / '1H 30M' / '90m' / '18:30' (UTC, next one) -> aware datetime, or None."""
+    t, now = raw.strip().lower().replace("utc", "").strip(), datetime.now(timezone.utc)
+    m = re.fullmatch(r"(\d{1,2}):(\d{2})", t)
+    if m:
+        if int(m[1]) > 23 or int(m[2]) > 59:
+            return None
+        at = now.replace(hour=int(m[1]), minute=int(m[2]), second=0, microsecond=0)
+        return at if at > now else at + timedelta(days=1)
+    m = re.fullmatch(r"(\d{1,4})\s*(?:m|min|mins|minutes)", t)
+    if m:
+        return now + timedelta(minutes=int(m[1]))
+    m = re.fullmatch(r"(\d{1,3}(?:\.\d+)?)(?:\s*(?:h|hr|hrs|hour|hours)(?:\s*(\d{1,2})\s*(?:m|min|mins|minutes)?)?)?", t)
+    return now + timedelta(hours=float(m[1]), minutes=int(m[2] or 0)) if m else None
+
+def off_time_view():
+    kb = InlineKeyboardBuilder()
+    for h in OFF_CHOICES:
+        kb.button(text=f"{h}H", callback_data=f"boff:h:{h}", style="primary")
+    kb.button(text="Custom Time", icon_custom_emoji_id=pe_id("✍️") or None, callback_data="boff:custom")
+    kb.button(text="Cancel", icon_custom_emoji_id=ICON_CANCEL, callback_data="boff:close", style="danger")
+    kb.adjust(3, 2, 1, 1)
+    return (f"{E_TIME} <b>Schedule Bot OFF</b>\n{DIV}\nWhen should the bot go OFF?\n\n"
+            "<i>From the moment you confirm, nobody can take a new task. Users who have a task get a notice to complete it.</i>"), kb.as_markup()
+
+async def off_schedule_view():
+    """A schedule is running."""
+    tasks = await active_task_gmails()
+    async with db_pool.acquire() as conn:
+        msg = await conn.fetchval("SELECT value FROM bot_settings WHERE key='bot_off_next_message'")
+    kb = InlineKeyboardBuilder()
+    kb.button(text="Turn OFF Now", icon_custom_emoji_id=pe_id("🔴") or None, callback_data="boff:now", style="danger")
+    kb.button(text="Change Time", icon_custom_emoji_id=pe_id("⏳") or None, callback_data="boff:menu", style="primary")
+    kb.button(text="Cancel Schedule", icon_custom_emoji_id=ICON_CANCEL, callback_data="boff:stop", style="success")
+    kb.adjust(1)
+    return (f"{E_TIME} <b>Bot goes OFF in {fmt_hm(off_left())}</b>\n{DIV}\n{E_CAL} {fmt_utc(BOT_OFF_AT)}\n"
+            f"{E_BOX} <b>Active tasks:</b> {sum(map(len, tasks.values()))} ({len(tasks)} user(s))\n"
+            f"{E_NO} <b>New tasks:</b> closed\n\n<b>Shown to users only after it is OFF:</b>\n<blockquote>{msg or ''}</blockquote>"), kb.as_markup()
+
+async def off_ask_message(target, state: FSMContext, at: datetime):
+    await state.set_state(AdminState.waiting_for_bot_off_message)
+    await state.update_data(off_at=at.isoformat())
+    await target.answer(f"{E_CAL} <b>OFF at {fmt_utc(at)}</b> (in {fmt_hm(at - datetime.now(timezone.utc))})\n\n"
+                        "Now send the message users see <b>when the bot is OFF</b>.\n<i>They will not see it before that time.</i>", parse_mode=ParseMode.HTML)
+
+async def _off_edit(call: CallbackQuery, text: str, kb=None):
+    try:
+        await call.message.edit_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
+    except TelegramBadRequest as e:
+        if "message is not modified" not in str(e):
+            await call.message.answer(text, parse_mode=ParseMode.HTML, reply_markup=kb)
+
+@dp.callback_query(F.data.startswith("boff:"))
+async def cb_bot_off_schedule(call: CallbackQuery, state: FSMContext):
+    global BOT_OFF_AT
+    if call.from_user.id != ADMIN_ID:
+        await call.answer()
+        return
+    act = call.data.split(":")
+    if not BOT_STATUS:
+        await call.answer("The bot is already OFF.", show_alert=True)
+        return
+    if act[1] == "menu":
+        await call.answer()
+        await state.clear()
+        await _off_edit(call, *off_time_view())
+    elif act[1] == "h":
+        await call.answer()
+        await off_ask_message(call.message, state, datetime.now(timezone.utc) + timedelta(hours=int(act[2])))
+    elif act[1] == "custom":
+        await call.answer()
+        await state.set_state(AdminState.waiting_for_bot_off_time)
+        await call.message.answer(f"{E_TIME} <b>Send the time</b>\n\n• Hours: <code>12</code> or <code>1H 30M</code>\n• Minutes: <code>45M</code>\n"
+                                  f"• A clock time in <b>UTC</b>: <code>18:30</code>\n\n<i>Now it is {datetime.now(timezone.utc):%H:%M} UTC.</i>", parse_mode=ParseMode.HTML)
+    elif act[1] == "go":
+        data = await state.get_data()
+        msg, at = data.get("off_message"), data.get("off_at")
+        if not msg or not at or datetime.fromisoformat(at) <= datetime.now(timezone.utc):
+            await call.answer("This is too old. Please start again.", show_alert=True)
+            return
+        await call.answer("Scheduled")
+        await state.clear()
+        at = datetime.fromisoformat(at)
+        soon = at - datetime.now(timezone.utc) <= OFF_LAST_CALL + timedelta(minutes=5)       # the first notice is already the last call
+        await off_save(bot_off_at=at.isoformat(), bot_off_next_message=msg, bot_off_reminded='1' if soon else None)
+        BOT_OFF_AT = at
+        await _off_edit(call, *await off_schedule_view())
+        asyncio.create_task(off_tell_and_report(True))
+    elif act[1] == "now":
+        if not BOT_OFF_AT:
+            await call.answer("No schedule is running.", show_alert=True)
+            return
+        await call.answer()
+        async with db_pool.acquire() as conn:
+            msg = await conn.fetchval("SELECT value FROM bot_settings WHERE key='bot_off_next_message'")
+        await _off_edit(call, await turn_bot_off(msg or BOT_OFF_MESSAGE))
+    elif act[1] == "stop":
+        BOT_OFF_AT = None
+        await off_save(bot_off_at=None, bot_off_next_message=None, bot_off_reminded=None)
+        await call.answer("Schedule cancelled")
+        await _off_edit(call, f"{E_OK} <b>Schedule cancelled.</b>\nThe bot stays ON and users can take tasks again.")
+    else:
+        await call.answer()
+        await state.clear()
+        await _off_edit(call, f"{E_OK} Nothing changed. The bot is ON.")
+
+@dp.message(AdminState.waiting_for_bot_off_time, F.text, ~F.text.startswith("/"), ~F.text.in_(MENU_BUTTONS))
+async def process_bot_off_time(message: Message, state: FSMContext):
+    if message.from_user.id != ADMIN_ID:
+        return
+    at = parse_off_time(message.text)
+    if not at or not OFF_MIN <= at - datetime.now(timezone.utc) + timedelta(seconds=5) <= OFF_MAX:
+        await message.answer(f"{E_NO} Send a time between 5 minutes and 7 days from now, for example <code>12</code>, <code>1H 30M</code> or <code>18:30</code> (UTC).", parse_mode=ParseMode.HTML)
+        return
+    await off_ask_message(message, state, at)
+
 @dp.message(F.text.in_({"Bot Status: OFF", "Bot Status: ON", "🔴 Bot Status: OFF", "🟢 Bot Status: ON"}), StateFilter("*"))
 async def admin_btn_toggle_bot_status(message: Message, state: FSMContext):
     if message.from_user.id != ADMIN_ID:
         return
 
-    global BOT_STATUS
+    global BOT_STATUS, BOT_OFF_AT
+
+    if BOT_STATUS and BOT_OFF_AT:
+        await state.clear()
+        text, kb = await off_schedule_view()
+        await message.answer(text, parse_mode=ParseMode.HTML, reply_markup=kb)
+        return
 
     if BOT_STATUS:
         # Bot is currently ON -> admin wants to turn it OFF. Ask for the message to show users first.
         await state.clear()
         await state.set_state(AdminState.waiting_for_bot_off_message)
+        kb = InlineKeyboardBuilder()
+        kb.button(text="Schedule OFF", icon_custom_emoji_id=pe_id("⏳") or None, callback_data="boff:menu", style="primary")
+        kb.button(text="Cancel", icon_custom_emoji_id=ICON_CANCEL, callback_data="boff:close", style="danger")
+        kb.adjust(1)
         await message.answer(
             "<tg-emoji emoji-id=\"5411225014148014586\">🔴</tg-emoji> <b>Turning the Bot OFF</b>\n\n"
-            "Send the message you want shown to all users while the bot is off:",
-            parse_mode=ParseMode.HTML
+            "• <b>OFF now:</b> send the message you want shown to all users while the bot is off.\n"
+            "• <b>OFF later:</b> tap <b>Schedule OFF</b>.",
+            parse_mode=ParseMode.HTML, reply_markup=kb.as_markup()
         )
         return
 
     # Bot is currently OFF -> admin wants to turn it back ON.
-    BOT_STATUS = True
-    async with db_pool.acquire() as conn:
-        await conn.execute("INSERT INTO bot_settings (key, value) VALUES ('bot_status', 'on') ON CONFLICT (key) DO UPDATE SET value = 'on'")
+    BOT_STATUS, BOT_OFF_AT = True, None
+    await off_save(bot_status='on', bot_off_at=None, bot_off_next_message=None, bot_off_reminded=None)
 
     taken = await count_taken_tasks()
     note = f"\n\n{E_BOX} <b>Taken tasks: {taken}</b>\nTheir users can finish them now." if taken else ""
@@ -12392,23 +12643,30 @@ async def process_bot_off_message(message: Message, state: FSMContext):
     if message.from_user.id != ADMIN_ID:
         return
 
-    global BOT_STATUS, BOT_OFF_MESSAGE
-    BOT_OFF_MESSAGE = (message.html_text or message.text or '').strip()   # keeps premium emoji / formatting the admin typed
-    BOT_STATUS = False
-
-    async with db_pool.acquire() as conn:
-        await conn.execute("INSERT INTO bot_settings (key, value) VALUES ('bot_status', 'off') ON CONFLICT (key) DO UPDATE SET value = 'off'")
-        await conn.execute("INSERT INTO bot_settings (key, value) VALUES ('bot_off_message', $1) ON CONFLICT (key) DO UPDATE SET value = $1", BOT_OFF_MESSAGE)
-
+    html_msg = (message.html_text or message.text or '').strip()   # keeps premium emoji / formatting the admin typed
+    if not html_msg:
+        await message.answer(f"{E_NO} Please send the message as text.", parse_mode=ParseMode.HTML)
+        return
+    at = (await state.get_data()).get("off_at")
+    if at:                                                        # scheduled: show everything once, then Confirm
+        at = datetime.fromisoformat(at)
+        await state.set_state(None)
+        await state.update_data(off_message=html_msg)
+        tasks = await active_task_gmails()
+        kb = InlineKeyboardBuilder()
+        kb.button(text="Confirm", icon_custom_emoji_id=ICON_OK, callback_data="boff:go", style="success")
+        kb.button(text="Cancel", icon_custom_emoji_id=ICON_CANCEL, callback_data="boff:close", style="danger")
+        kb.adjust(2)
+        await message.answer(
+            f"{E_TIME} <b>Bot goes OFF in {fmt_hm(at - datetime.now(timezone.utc))}</b>\n{DIV}\n{E_CAL} {fmt_utc(at)}\n"
+            f"{E_BOX} <b>Users with a task now:</b> {len(tasks)}\n\n"
+            "• New tasks are closed at once\n"
+            f"• Users with a task, and users active in the last {OFF_RECENT_MIN} minutes, get a notice now\n"
+            "• 30 minutes before OFF, users who still have a task get it again\n\n"
+            f"<b>Shown only after it is OFF:</b>\n<blockquote>{html_msg}</blockquote>", parse_mode=ParseMode.HTML, reply_markup=kb.as_markup())
+        return
     await state.clear()
-    taken = await count_taken_tasks()
-    note = (f"\n\n{E_BOX} <b>Taken tasks: {taken}</b>\nThey stay with their users and do not expire. These users also see:\n"
-            f"<i>{OFF_TASK_NOTE}</i>") if taken else ""
-    await message.answer(
-        f"<tg-emoji emoji-id=\"5411225014148014586\">🔴</tg-emoji> <b>Bot is now OFF.</b>\n\nUsers will see:\n\n{BOT_OFF_MESSAGE}{note}",
-        parse_mode=ParseMode.HTML,
-        reply_markup=get_admin_menu_keyboard()
-    )
+    await message.answer(await turn_bot_off(html_msg), parse_mode=ParseMode.HTML, reply_markup=get_admin_menu_keyboard())
 
 def holder_check_label() -> str:
     if holder_check_mode() == "manual":
@@ -15552,7 +15810,7 @@ def automation_group_view():
 
 def settings_group_view():
     text = (f"{tg('5893161718179173515', '⚙️')} <b>Settings</b>\n{DIV}\n"
-            f"🤖 <b>Bot:</b> {'🟢 ON' if BOT_STATUS else '🔴 OFF'}    👥 <b>Referrals:</b> {'🟢 ON' if REF_STATUS else '🔴 OFF'}\n{DIV}\n"
+            f"🤖 <b>Bot:</b> {('🟢 ON' + (f' (OFF in {fmt_hm(off_left())})' if BOT_OFF_AT else '')) if BOT_STATUS else '🔴 OFF'}    👥 <b>Referrals:</b> {'🟢 ON' if REF_STATUS else '🔴 OFF'}\n{DIV}\n"
             "<i>Rates & limits, the bot's profile, channels, notifications, help answers and videos.</i>")
     items = [("Change Values", "5893161718179173515", "primary"),
              ("Bot Settings", pe_id("🤖") or None, "primary"),
@@ -39271,6 +39529,7 @@ async def main():
         await exh_recover_old()                  # exports made before the export history existed
     except Exception as e:
         print(f"[export-history] recovery failed: {e}")
+    asyncio.create_task(bot_off_worker())          # scheduled Bot OFF
     asyncio.create_task(task_availability_worker())   # keeps the Get Task button green/red
     asyncio.create_task(saved_media_startup_check())  # saved videos / photos still valid in this bot?
     asyncio.create_task(fx_worker())              # live currency rates, refreshed every 24h
