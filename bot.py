@@ -1869,6 +1869,8 @@ def sell_twofa_required() -> bool:
     return TWOFA_SELL_STATUS or SELL_MAX_AGE_DAYS > 0
 
 SELL_TYPE_NAME = {'2fa': "Enable 2FA", 'no2fa': "Disable 2FA"}
+TYPE_ICON_ID = {'2fa': "5879895758202735862", 'no2fa': "6034962180875490251"}      # the same premium emojis as in Gmail Mart
+TYPE_ICON_EMOJI = {'2fa': "🔐", 'no2fa': "🔓"}                                       # shown where premium emojis are not possible
 
 def sell_types() -> list:
     """The types a seller can choose right now: '2fa' and / or 'no2fa'. Never empty."""
@@ -1878,7 +1880,27 @@ def sell_types() -> list:
     return out
 
 def sell_type_icon(sell_type: str) -> str:
-    return E_LOCK if sell_type == '2fa' else tg(pe_id("🔓"), "🔓")
+    return tg(TYPE_ICON_ID[sell_type], TYPE_ICON_EMOJI[sell_type])
+
+def gmail_type(h) -> str:
+    """'2fa' | 'no2fa' | '' (not known) of a submitted Gmail: a hold row or a dict with the same names."""
+    if h.get('task_type') in ('recovery', 'no2fa'):
+        return 'no2fa'
+    if h.get('task_type') == 'twofa' or (h.get('twofa_key') or '').strip() or (h.get('app_password') or '').strip():
+        return '2fa'
+    return 'no2fa' if h.get('kind') == 'sell' and 'twofa_key' in h.keys() else ''
+
+def gmail_type_text(h, label: str = "") -> str:
+    """Premium emoji + label + 'Enable 2FA' / 'Disable 2FA' ('' when the type is not known)."""
+    t = gmail_type(h)
+    note = " (recovery email)" if t == 'no2fa' and h.get('kind') == 'task' else ""
+    return f"{sell_type_icon(t)} {label}{SELL_TYPE_NAME[t]}{note}" if t else ""
+
+def gmail_lines(h) -> list:
+    """The lines every notification about a Gmail starts with: its address and its type. Never a task or sell number."""
+    email = str(h.get('email') or '').strip()
+    lines = [f"{E_MAIL} <b>Gmail:</b> <code>{_esc(normalize_gmail(email)) if email else '—'}</code>"]
+    return lines + [x for x in [gmail_type_text(h, "<b>Type:</b> ")] if x]
 
 def sell_rate(sell_type: str = '2fa') -> float:
     """USD price of one sold Gmail of this type (Disable 2FA as the only type and without its own price: the sell rate)."""
@@ -2172,11 +2194,11 @@ def build_post_password_prompt(flow: str, email: str = None, task_id=None):
     text, kb = build_twofa_prompt(flow, email=email, task_id=task_id)
     return UserState.submitting_twofa, text, kb
 
-def build_submission_success_text(label: str, ref_id, amt_str: str, release_at) -> str:
-    """Shared 'Submitted Successfully' message - used whether the submission went through the
-    full 2FA + App Password flow, or skipped straight to the hold (2FA step turned OFF).
-    Task submissions never show a task id to the user."""
-    title = f'{label} Submitted Successfully!' if label == "Task" else f'{label} #{ref_id} Submitted Successfully!'
+def build_submission_success_text(res: dict, amt_str: str) -> str:
+    """Shared 'Submitted Successfully' message (res = what finalize_task_submission / finalize_sell_submission returned) - used
+    whether the submission went through the full 2FA + App Password flow, or skipped straight to the hold.
+    It names the Gmail, never a task or sell number."""
+    title = 'Task Submitted Successfully!' if res['kind'] == 'task' else 'Sell Gmail Submitted Successfully!'
     link_line = ""
     _lk = (LOGOUT_GUIDE_LINK or "").strip()
     if re.match(r"^https?://", _lk, re.I):
@@ -2186,9 +2208,10 @@ def build_submission_success_text(label: str, ref_id, amt_str: str, release_at) 
     return (
         f'{E_OK} <b>{title}</b>\n'
         '━━━━━━━━━━━━━━━━━━\n\n'
+        + "\n".join(gmail_lines(res)) + '\n'
         f'{E_HOLD} <b>Status:</b> Goes into {HOLD_DAYS}-Day Hold\n'
         f'{E_MONEY} <b>Hold Balance:</b> +{amt_str}\n'
-        f'{E_CAL} <b>Release Date:</b> {fmt_dt(release_at)} IST\n\n'
+        f'{E_CAL} <b>Release Date:</b> {fmt_dt(res["release_at"])} IST\n\n'
         f'{tg("5253742260054409879", "ℹ️")} Your reward stays in <b>Hold Balance</b> until the bot reviews and releases it.\n\n'
         f'{E_WARN} <b>Important:</b> Please make sure to <b>logout</b> of this account from your device!'
         f'{link_line}'
@@ -2321,23 +2344,27 @@ def hold_section_sql(section: str, alias: str = "h") -> str:
         return f"({alias}.kind = 'task' AND {alias}.task_type = 'recovery')"
     return f"({alias}.kind = 'task' AND COALESCE({alias}.task_type, '') <> 'recovery')"
 
+def build_accepted_notice(h: dict, amt_str: str, from_hold: bool = True) -> str:
+    """The message a user gets when one of his Task / Sell Gmails is accepted and paid (the Gmail address and its type, no number)."""
+    return "\n".join([
+        f"{E_PARTY} <b>{hold_kind_label((h or {}).get('kind') or 'task')} Accepted!</b>",
+        "━━━━━━━━━━━━━━━━━━",
+        "",
+        *gmail_lines(h or {}),
+        f"📍 <b>Status:</b> {E_GREEN} Paid",
+        f"{E_MONEY} <b>Balance:</b> <code>+{amt_str}</code>",
+    ] + ([f"{E_HOLD} <b>Hold Balance:</b> <code>-{amt_str}</code>"] if from_hold else []))
+
 def build_rejection_notice(h: dict, reason: str, amt_str: str = None, extra_note: str = "") -> str:
-    """The message a user gets when one of his Task / Sell Gmails is rejected (shows the rejected Gmail address)."""
+    """The message a user gets when one of his Task / Sell Gmails is rejected (the Gmail address and its type, no number)."""
     kind = (h or {}).get('kind') or 'task'
-    email = str((h or {}).get('email') or '').strip()
-    try:
-        email = normalize_gmail(email) if email else ''
-    except Exception:
-        pass
     title = "Task Gmail Rejected" if kind == 'task' else "Sell Gmail Rejected"
     lines = [
         f"{E_NO} <b>{title}</b>",
         "━━━━━━━━━━━━━━━━━━",
         "",
-        f"{E_MAIL} <b>Gmail:</b> <code>{_esc(email) if email else '—'}</code>",
+        *gmail_lines(h or {}),
     ]
-    if kind != 'task' and (h or {}).get('ref_id') is not None:
-        lines.append(f"🆔 <b>Request:</b> <code>#{h['ref_id']}</code>")
     lines.append(f"📍 <b>Status:</b> {E_RED} Rejected")
     if amt_str:
         lines.append(f"{E_HOLD} <b>Hold Balance:</b> <code>-{amt_str}</code>")
@@ -2359,19 +2386,11 @@ def build_rejection_notice(h: dict, reason: str, amt_str: str = None, extra_note
 
 def _hold_card_secret_lines(h: dict) -> list:
     """The type-specific rows of a hold card: 2FA key + App Password, or the recovery mailbox of a recovery-email task."""
-    if h.get('kind') == 'sell' and hold_is_no2fa(h):
-        return [f"🧩 <b>Type:</b> {SELL_TYPE_NAME['no2fa']}"] + (
-            [f"{tg(RECOVERY_ICON, '📬')} <b>Recovery Email:</b> <code>{_esc(h.get('recovery_email'))}</code>"] if h.get('recovery_email') else [])
-    if h.get('task_type') == 'recovery':
-        return [
-            "🧩 <b>Task Type:</b> Add recovery email",
-            f"{tg(RECOVERY_ICON, '📬')} <b>Recovery Email:</b> <code>{_esc(h.get('recovery_email'))}</code>",
-        ]
-    lines = []
-    if h.get('kind') == 'sell':
-        lines.append(f"🧩 <b>Type:</b> {SELL_TYPE_NAME['2fa']}")
-    elif h.get('task_type') == 'twofa':
-        lines.append("🧩 <b>Task Type:</b> Enable 2FA")
+    lines = gmail_lines(h)[1:]
+    if hold_is_no2fa(h):
+        if h.get('recovery_email') or h.get('task_type') == 'recovery':
+            lines.append(f"{tg(RECOVERY_ICON, '📬')} <b>Recovery Email:</b> <code>{_esc(h.get('recovery_email'))}</code>")
+        return lines
     lines += [
         f"{E_LOCK} <b>2FA Key:</b> <code>{_esc(h.get('twofa_key'))}</code>",
         f"{E_SHIELD} <b>App Password:</b> <code>{_esc(h.get('app_password'))}</code>",
@@ -2410,7 +2429,7 @@ async def get_hold(hold_id: int):
 def render_hold_card(h: dict, header: str = None) -> str:
     kind = h['kind']
     icon = E_UP if kind == 'task' else E_BOX
-    title = header or f"{'Recovery Gmail' if kind == 'task' and h.get('task_type') == 'recovery' else hold_kind_label(kind)} #{h['ref_id']}"
+    title = header or ('Recovery Gmail' if kind == 'task' and h.get('task_type') == 'recovery' else hold_kind_label(kind))
     uname = f"@{_esc(h['username'])}" if h.get('username') else "No username"
     status = h['status']
     status_lbl = {
@@ -2583,7 +2602,7 @@ async def notify_admin_new_hold(hold_id: int):
     if await am_try_enqueue(h):                     # Automation Center sells it to G-Miner (no manual review card)
         return
     header = ("New Gmail Sell Request" if h['kind'] == 'sell' else
-              "New Recovery Task Submission" if h.get('task_type') == 'recovery' else "New Task Submission") + f" #{h['ref_id']}"
+              "New Recovery Task Submission" if h.get('task_type') == 'recovery' else "New Task Submission")
     try:
         await send_admin_typed("admin_new_submission", render_hold_card(h, header=header), parse_mode=ParseMode.HTML, reply_markup=get_hold_card_keyboard(h))
     except Exception as e:
@@ -2591,11 +2610,6 @@ async def notify_admin_new_hold(hold_id: int):
 
 def build_holder_logout_text(h: dict) -> str:
     """'Your Gmail moved to the Holder - log it out from your device' notification (with the How-to-Logout link)."""
-    email = str(h.get('email') or '').strip()
-    try:
-        email = normalize_gmail(email) if email else ''
-    except Exception:
-        pass
     link_line = ""
     _lk = (LOGOUT_GUIDE_LINK or "").strip()
     if re.match(r"^https?://", _lk, re.I):
@@ -2605,7 +2619,7 @@ def build_holder_logout_text(h: dict) -> str:
     return (
         f"{E_WARN} <b>Logout Alert</b>\n"
         "━━━━━━━━━━━━━━━━━━\n\n"
-        f"{E_MAIL} <b>Gmail:</b> <code>{_esc(email) if email else '—'}</code>\n\n"
+        + "\n".join(gmail_lines(h)) + "\n\n"
         f"<blockquote>{E_WARN} <b>Action required:</b> Please <b>logout</b> this Gmail from your phone / PC / browser "
         f"<b>now</b>. Do not open, change or use this account again - otherwise it can be rejected and will not be paid.</blockquote>"
         f"{link_line}"
@@ -2808,7 +2822,8 @@ async def finalize_task_submission(user_id: int, username, task_id: int, email: 
                 user_id, reward, f"Task Gmail {email} #{task_id} submitted - {HOLD_DAYS} day hold", hold_id
             )
     invalidate_user_cache(user_id)
-    return {'hold_id': hold_id, 'amount': reward, 'release_at': release_at, 'added_by': row['added_by'], 'ref_id': task_id}
+    return {'hold_id': hold_id, 'amount': reward, 'release_at': release_at, 'added_by': row['added_by'], 'ref_id': task_id,
+            'kind': 'task', 'email': email, 'task_type': _ttype or ('twofa' if twofa else None)}
 
 async def is_sell_password_used(password: str) -> bool:
     """Gmail-style uniqueness check: a password that has already been used for any
@@ -2870,7 +2885,8 @@ async def finalize_sell_submission(user_id: int, username, sell_username: str, s
                 user_id, rate, note, hold_id
             )
     invalidate_user_cache(user_id)
-    return {'hold_id': hold_id, 'amount': rate, 'release_at': release_at, 'ref_id': sell_id}
+    return {'hold_id': hold_id, 'amount': rate, 'release_at': release_at, 'ref_id': sell_id,
+            'kind': 'sell', 'email': sell_username, 'task_type': task_type or 'twofa'}
 
 async def alert_workers_new_sell():
     """Real-time stock alert to authorized workers (same behaviour as before)."""
@@ -2909,7 +2925,7 @@ async def alert_worker_task_submission(added_by_worker, task_id: int, email: str
             InlineKeyboardButton(text="Decline", icon_custom_emoji_id=ICON_NO, callback_data=f"w_td:{task_id}", style="danger")
         ]])
         worker_msg_text = (
-            f'{E_UP} <b>New Task Submission #{task_id}</b>\n\n'
+            f'{E_UP} <b>New Task Submission</b>\n\n'
             f'{E_MAIL} <b>Email:</b>\n<code>{_esc(email)}</code>\n\n'
             f'{E_KEY} <b>Password:</b>\n<code>{_esc(password)}</code>'
         )
@@ -5836,7 +5852,7 @@ def get_admin_menu_keyboard():
 
 def sell_split_text(total: int, no2fa: int) -> str:
     """' (Enable 2FA 8 · Disable 2FA 4)' behind a number of Sell Gmails; nothing when none of them is without 2FA."""
-    return f" <i>(Enable 2FA {max(total - no2fa, 0)} · Disable 2FA {no2fa})</i>" if no2fa else ""
+    return f" ({sell_type_icon('2fa')} Enable 2FA {max(total - no2fa, 0)} · {sell_type_icon('no2fa')} Disable 2FA {no2fa})" if no2fa else ""
 
 async def reviews_dashboard_view():
     """Reviews: what is waiting + Bulk Reject / Penaltize (always shown, also when nothing is waiting)."""
@@ -5962,7 +5978,7 @@ def get_change_values_inline_keyboard():
     )
 
     kb.button(
-        text="11. Sell: Enable / Disable 2FA", icon_custom_emoji_id=pe_id("🔐") or None,
+        text="11. Sell: Enable / Disable 2FA", icon_custom_emoji_id=TYPE_ICON_ID['2fa'],
         callback_data="admin_sell_types",
         style="primary"
     )
@@ -6370,8 +6386,32 @@ _TX_STYLE = {
 }
 _TX_EMAIL_RE = re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9\-]+(?:\.[A-Za-z0-9\-]+)+")
 
-def render_history_entry(tx, curr: str, is_admin: bool = False) -> str:
-    """One clean, easy-to-read history entry (task ids are never shown to users)."""
+async def history_gmails(rows, user_id: int) -> dict:
+    """{transaction id: {kind, email, task_type, twofa_key, app_password}} - the Gmail each history entry is about. It comes from the
+    submission itself (only the user's own ones), because the notes of the entries only have a task / sell number in some cases."""
+    holds = [r['hold_id'] for r in rows if r['hold_id']]
+    sells = {}                                  # sells from before the hold system: their number is in the note
+    for r in rows:
+        m = re.search(r"#(\d{1,9})\b", str(r['note'] or '')) if (r['type'] or '').lower() == 'sell' and not r['hold_id'] else None
+        if m:
+            sells[r['id']] = int(m.group(1))
+    async with db_pool.acquire() as conn:
+        by_hold = {h['id']: dict(h) for h in await conn.fetch(
+            "SELECT id, kind, email, task_type, twofa_key, app_password FROM holds WHERE id = ANY($1::int[]) AND user_id = $2",
+            holds, user_id)} if holds else {}
+        by_sell = {s['id']: sell_details_email(s['details']) for s in await conn.fetch(
+            "SELECT id, details FROM pending_sells WHERE id = ANY($1::int[]) AND user_id = $2", list(sells.values()), user_id)} if sells else {}
+    out = {r['id']: by_hold[r['hold_id']] for r in rows if r['hold_id'] in by_hold}
+    out.update({tid: {'kind': 'sell', 'email': by_sell[sid]} for tid, sid in sells.items() if by_sell.get(sid)})
+    return out
+
+def note_without_numbers(note: str) -> str:
+    """The stored note of an entry without the task / sell numbers ('x@gmail.com #12' -> 'x@gmail.com')."""
+    note = re.sub(r"(@[\w.-]+\.[A-Za-z]{2,}) #\d+", r"\1", str(note or ""))
+    return re.sub(r"\b(sell|task) #\d+", r"\1", note, flags=re.I)
+
+def render_history_entry(tx, curr: str, is_admin: bool = False, gmail: dict = None) -> str:
+    """One clean, easy-to-read history entry: the Gmail address and its type (task / sell numbers are never shown)."""
     amt = float(tx['amount'] or 0)
     raw_type = (tx['type'] or 'general').lower()
     note = str(tx['note'] or '')
@@ -6390,26 +6430,24 @@ def render_history_entry(tx, curr: str, is_admin: bool = False) -> str:
     lines = [f"{dot} <b>{sign}{format_currency(abs(amt), curr)}</b>  •  {icon} <b>{_esc(label)}</b>"]
 
     m = _TX_EMAIL_RE.search(note)
-    if m:
-        email = m.group(0)
-        try:
-            email = normalize_gmail(email)
-        except Exception:
-            pass
-        lines.append(f"      📧 <code>{_esc(email)}</code>")
+    email = (gmail or {}).get('email') or (m.group(0) if m else '')
+    if email:
+        lines.append(f"      📧 <code>{_esc(normalize_gmail(email))}</code>")
+    if gmail and gmail_type_text(gmail):
+        lines.append(f"      {gmail_type_text(gmail)}")
     if raw_type == 'hold_remove' and note.startswith("Rejected") and ": " in note:
         reason = note.split(": ", 1)[1].strip()
         if reason:
             lines.append(f"      💬 <i>{_esc(reason)}</i>")
     elif raw_type in ('withdrawal', 'withdrawal_paid', 'withdrawal_pending', 'refund', 'gift_code', 'giveaway', 'penalty',
-                      'referral', 'ref_lb_reward') and note and not m:
+                      'referral', 'ref_lb_reward') and note and not email:
         lines.append(f"      📝 <i>{_esc(note)}</i>")
     elif raw_type == 'partner_margin':
         um = re.search(r"user #(\d+)", note)
         if um:
             lines.append(f"      👤 From user <code>{um.group(1)}</code>")
     if is_admin and note:
-        lines.append(f"      🗒 <i>{_esc(note)}</i>")
+        lines.append(f"      🗒 <i>{_esc(note_without_numbers(note))}</i>")
     try:
         lines.append(f"      🗓 <i>{to_ist(tx['created_at']).strftime('%b %d, %Y  •  %I:%M %p')}</i>")
     except Exception:
@@ -6417,14 +6455,14 @@ def render_history_entry(tx, curr: str, is_admin: bool = False) -> str:
     return "\n".join(lines)
 
 async def render_transaction_history_page(target_user_id: int, page: int = 1, is_admin: bool = False):
-    items_per_page = 8
+    items_per_page = 6          # Telegram formats at most 100 pieces of one message
 
     user_data = await get_user_data(target_user_id)
     curr = user_data['currency'] if user_data else "USD"
 
     async with db_pool.acquire() as conn:
         tx_rows = await conn.fetch('''
-            SELECT type, amount, note, created_at
+            SELECT id, type, amount, note, created_at, hold_id
             FROM transactions
             WHERE user_id=$1
             ORDER BY id DESC
@@ -6462,8 +6500,9 @@ async def render_transaction_history_page(target_user_id: int, page: int = 1, is
             f"🧾 <b>Records:</b> {total_items}  •  📄 <b>Page</b> {page}/{total_pages}\n"
             "━━━━━━━━━━━━━━━━━━\n\n"
         )
+        gmails = await history_gmails(page_items, target_user_id)
         for tx in page_items:
-            text += render_history_entry(tx, curr, is_admin) + "\n\n"
+            text += render_history_entry(tx, curr, is_admin, gmails.get(tx['id'])) + "\n\n"
         text = text.rstrip() + "\n\n<i>🟢 credited  •  🔴 debited  •  ⏳ hold balance</i>"
 
     kb = InlineKeyboardBuilder()
@@ -6943,6 +6982,8 @@ def _icon_to_emoji(icon_id) -> str:
     if not _ICON_FALLBACK:
         for emo, eid in _PE_MAP.items():
             _ICON_FALLBACK.setdefault(str(eid), emo)
+        for t, eid in TYPE_ICON_ID.items():
+            _ICON_FALLBACK[eid] = TYPE_ICON_EMOJI[t]
     return _ICON_FALLBACK.get(str(icon_id), "")
 
 
@@ -9001,7 +9042,7 @@ async def cb_referrals(call: CallbackQuery, state: FSMContext):
         if len(set(ex_sell.values())) == 1:
             sell_example_line = f'{E_TARGET} Sell Gmail: <b>+{next(iter(ex_sell.values()))}</b>\n'
         else:
-            sell_example_line = "".join(f'{E_TARGET} Sell Gmail ({SELL_TYPE_NAME[t]}): <b>+{v}</b>\n' for t, v in ex_sell.items())
+            sell_example_line = "".join(f'{sell_type_icon(t)} Sell Gmail ({SELL_TYPE_NAME[t]}): <b>+{v}</b>\n' for t, v in ex_sell.items())
 
     my_rank = await fetch_ref_rank(user_id)
     if my_rank:
@@ -9035,8 +9076,8 @@ async def cb_referrals(call: CallbackQuery, state: FSMContext):
         f'Every time someone you invited gets a Gmail account accepted, you earn a reward - '
         f'no limit, it never expires.\n\n'
         f'{E_CASH} <b>You earn per accepted Gmail</b>\n'
-        f'{E_TARGET} 2FA task: <b>+{ex_2fa}</b>\n'
-        f'{E_TARGET} Non-2FA task: <b>+{ex_rec}</b>\n'
+        f'{sell_type_icon("2fa")} 2FA task: <b>+{ex_2fa}</b>\n'
+        f'{sell_type_icon("no2fa")} Non-2FA task: <b>+{ex_rec}</b>\n'
         f'{sell_example_line}'
         f'{prize_block}\n'
         f'{E_LINK} <b>Your invite link:</b>\n'
@@ -9140,9 +9181,9 @@ async def render_admin_ref_panel():
         f'━━━━━━━━━━━━━━━━━━\n'
         f'{E_BOLT} <b>Referral Status:</b> {status_line}\n'
         f'{E_MONEY} <b>Commission</b> <i>(% of the original price, users only see the amounts)</i>\n'
-        f'   • 2FA task: <code>{fmt_pct(REF_PCT_2FA)}%</code> → <code>${ref_commission_for("task", DEFAULT_TASK_RATE, DEFAULT_TASK_RATE, None, None):.4f}</code>\n'
-        f'   • Non-2FA task: <code>{fmt_pct(REF_PCT_REC)}%</code> → <code>${ref_commission_for("task", RECOVERY_TASK_RATE, RECOVERY_TASK_RATE, None, "recovery"):.4f}</code>\n'
-        f'   • Sell Gmail: <code>{fmt_pct(REF_PCT_SELL)}%</code> → ' + " • ".join(f'{SELL_TYPE_NAME[t]} <code>${v:.4f}</code>' for t, v in ref_sell_amounts().items()) + '\n'
+        f'   {sell_type_icon("2fa")} 2FA task: <code>{fmt_pct(REF_PCT_2FA)}%</code> → <code>${ref_commission_for("task", DEFAULT_TASK_RATE, DEFAULT_TASK_RATE, None, None):.4f}</code>\n'
+        f'   {sell_type_icon("no2fa")} Non-2FA task: <code>{fmt_pct(REF_PCT_REC)}%</code> → <code>${ref_commission_for("task", RECOVERY_TASK_RATE, RECOVERY_TASK_RATE, None, "recovery"):.4f}</code>\n'
+        f'   • Sell Gmail: <code>{fmt_pct(REF_PCT_SELL)}%</code> → ' + " • ".join(f'{sell_type_icon(t)} {SELL_TYPE_NAME[t]} <code>${v:.4f}</code>' for t, v in ref_sell_amounts().items()) + '\n'
         f'{E_TROPHY} <b>Leaderboard:</b> ' + (f"{E_GREEN} ON" if REF_LB_STATUS else f"{E_RED} OFF (hidden from users, no rewards)") + '\n'
         f'{E_CAL} <b>Leaderboard Started:</b> {ref_period_label()}\n'
         f'{E_TIME} <b>Leaderboard Ends:</b> {ref_end_label()}\n\n'
@@ -9484,7 +9525,7 @@ async def render_my_accounts_page(user_id: int, page: int = 1):
     async with db_pool.acquire() as conn:
         # Items that went through the new hold system (Task + Sell)
         holds = await conn.fetch('''
-            SELECT id, kind, ref_id, email, amount, status, created_at, release_at, closed_at, reject_reason
+            SELECT id, kind, email, amount, status, created_at, release_at, closed_at, reject_reason, task_type, twofa_key, app_password
             FROM holds
             WHERE user_id=$1
         ''', user_id)
@@ -9552,6 +9593,7 @@ async def render_my_accounts_page(user_id: int, page: int = 1):
             'status': status_str,
             'bucket': bucket,
             'extra': extra,
+            'gtype': gmail_type_text(h),
             'date': h['created_at']
         })
 
@@ -9683,7 +9725,7 @@ async def render_my_accounts_page(user_id: int, page: int = 1):
             type_lbl = "📝 Task (Register)" if item['type'] == 'Register' else "💼 Sell Gmail"
             text += (
                 f"<b>{i}.</b> {E_MAIL} <code>{_esc(item['title'])}</code>\n"
-                f"      {type_lbl}\n"
+                f"      {type_lbl}{'  •  ' + item['gtype'] if item.get('gtype') else ''}\n"
                 f"      📍 {item['status']}\n"
                 f"      🗓 Submitted: {date_fmt}"
                 f"{item['extra']}\n\n"
@@ -10091,7 +10133,7 @@ async def sell_type_prompt(user_id: int, email: str, error: str = None):
     )
     kb = InlineKeyboardBuilder()
     for t, v in price.items():
-        kb.button(text=f"{SELL_TYPE_NAME[t]} · {v}", icon_custom_emoji_id=pe_id("🔐" if t == '2fa' else "🔓") or None,
+        kb.button(text=f"{SELL_TYPE_NAME[t]} · {v}", icon_custom_emoji_id=TYPE_ICON_ID[t],
                   callback_data=f"sell_type:{t}", style="primary")
     kb.adjust(1)
     kb.row(flow_cancel_button('sell'))
@@ -10266,7 +10308,7 @@ async def bulk_type_prompt(user_id: int):
     )
     kb = InlineKeyboardBuilder()
     for t, v in price.items():
-        kb.button(text=f"{SELL_TYPE_NAME[t]} · {v}", icon_custom_emoji_id=pe_id("🔐" if t == '2fa' else "🔓") or None,
+        kb.button(text=f"{SELL_TYPE_NAME[t]} · {v}", icon_custom_emoji_id=TYPE_ICON_ID[t],
                   callback_data=f"sell_bulk:{t}", style="primary")
     for w in waits:
         kb.button(text=f"Open #{w['tag']} · {len(w['wait'])} waiting", icon_custom_emoji_id=RECOVERY_ICON,
@@ -10282,7 +10324,7 @@ async def bulk_sell_prompt(user_id: int, error: str = None, sell_type: str = '2f
     if sell_type == 'no2fa':
         txt = (
             (f'{error}\n\n' if error else '')
-            + f'{E_BOX} <b>Bulk Gmail Sell · {SELL_TYPE_NAME["no2fa"]}</b>\n'
+            + f'{E_BOX} <b>Bulk Gmail Sell</b> · {sell_type_icon("no2fa")} <b>{SELL_TYPE_NAME["no2fa"]}</b>\n'
             '━━━━━━━━━━━━━━━━━━\n\n'
             f'💸 <b>Rate:</b> {rate_str} / Gmail\n\n'
             f'{tg("5345835159268641541", "📋")} Send <b>one Gmail per line</b>, in this exact format:\n'
@@ -10304,7 +10346,7 @@ async def bulk_sell_prompt(user_id: int, error: str = None, sell_type: str = '2f
         return txt, kb.as_markup()
     txt = (
         (f'{error}\n\n' if error else '')
-        + f'{E_BOX} <b>Bulk Gmail Sell{" · " + SELL_TYPE_NAME["2fa"] if len(sell_types()) > 1 else ""}</b>\n'
+        + f'{E_BOX} <b>Bulk Gmail Sell</b>{" · " + sell_type_icon("2fa") + " <b>" + SELL_TYPE_NAME["2fa"] + "</b>" if len(sell_types()) > 1 else ""}\n'
         '━━━━━━━━━━━━━━━━━━\n\n'
         f'💸 <b>Rate:</b> {rate_str} / Gmail\n\n'
         f'{tg("5345835159268641541", "📋")} Send <b>one Gmail per line</b>, in this exact format:\n'
@@ -10787,6 +10829,7 @@ async def _bulk_finish(job: dict):
     lines = [
         f"{E_PARTY} <b>Bulk Gmail Sell Completed!</b>" if job["ok"] else f"{E_WARN} <b>Bulk Gmail Sell Finished</b>",
         '━━━━━━━━━━━━━━━━━━', '',
+        f"{sell_type_icon(job['type'])} <b>Type:</b> {SELL_TYPE_NAME[job['type']]}",
         f"{E_BOX} <b>Processed:</b> {job['total']}/{job['total']}",
         f"{E_OK} <b>Success:</b> {job['ok']}    {E_NO} <b>Failed:</b> {len(failed)}", '',
         f"🏷 <b>Batch Tag:</b> <code>#{job['tag']}</code>",
@@ -11406,7 +11449,7 @@ async def _sell_submit_no2fa(chat_id: int, user, state: FSMContext, rec=None, ve
         user_data = await get_user_data(user_id)
         amt_str = format_currency(res['amount'], user_data['currency'] if user_data else "USD")
         new_id = await _flow_edit(chat_id, data.get('flow_msg_id'),
-                                  build_submission_success_text("Gmail Sell", res['ref_id'], amt_str, res['release_at']), get_main_menu_keyboard())
+                                  build_submission_success_text(res, amt_str), get_main_menu_keyboard())
         await state.update_data(last_menu_msg_id=new_id)
         await purge_task_msgs_after_submit(chat_id, new_id, data.get('flow_msg_id'))
         asyncio.create_task(notify_admin_new_hold(res['hold_id']))
@@ -13004,8 +13047,8 @@ async def _single_add_insert(message: Message, email: str, password=None):
     shown = password or DEFAULT_TASK_PASS
     async with db_pool.acquire() as conn:
         async with conn.transaction():
-            task_id = await conn.fetchval(
-                "INSERT INTO tasks (title, details, reward, fixed_password) VALUES ($1, $2, $3, $4) RETURNING id",
+            await conn.execute(
+                "INSERT INTO tasks (title, details, reward, fixed_password) VALUES ($1, $2, $3, $4)",
                 f"Login to {email}", f"Email: {email} | Pass: {shown}", DEFAULT_TASK_RATE, password)
             await conn.execute("INSERT INTO generated_usernames (username) VALUES ($1) ON CONFLICT (username) DO NOTHING",
                                email.split("@")[0])
@@ -13015,7 +13058,6 @@ async def _single_add_insert(message: Message, email: str, password=None):
     kb.adjust(2)
     await message.answer(
         f'{E_OK} <b>Task Added</b>\n━━━━━━━━━━━━━━━━━━\n\n'
-        f'🆔 <b>Task ID:</b> <code>#{task_id}</code>\n'
         f'{E_MAIL} <b>Email:</b> <code>{html.escape(email)}</code>\n'
         f'{E_KEY} <b>Password:</b> <code>{html.escape(shown)}</code>' + (" <i>(fixed)</i>" if password else "") + '\n'
         f'{E_MONEY} <b>Reward:</b> ${to_usd(DEFAULT_TASK_RATE):.2f}\n\n'
@@ -13209,7 +13251,7 @@ async def cb_admin_view_pending_sells(call: CallbackQuery):
             InlineKeyboardButton(text="Decline", icon_custom_emoji_id=ICON_NO, callback_data=f"sd:{sell_id}", style="danger")
         ]])
         await call.message.answer(
-            f'{E_BOX} <b>Pending Gmail Sell Request #{sell_id}</b>\n\n'
+            f'{E_BOX} <b>Pending Gmail Sell Request</b>\n\n'
             f'{E_USER} <b>User ID:</b> <code>{user_id}</code>\n'
             f'{E_MONEY} <b>Rate:</b> ${to_usd(amount):.2f}'
             f'{claimed_str}\n\n'
@@ -13283,7 +13325,6 @@ async def cb_admin_view_pending_tasks(call: CallbackQuery):
         await call.message.answer(
             f'{E_UP} <b>Pending Task Submission</b>\n\n'
             f'{E_USER} <b>User ID:</b> <code>{user_id}</code>\n'
-            f'🆔 <b>Task #{task_id}</b>\n'
             f'{E_MAIL} <b>Email:</b> <code>{_esc(email)}</code>\n'
             f'{E_KEY} <b>Password:</b> <code>{_esc(password)}</code>\n'
             f'{E_MONEY} <b>Reward:</b> ${to_usd(reward):.2f}',
@@ -13557,20 +13598,13 @@ def notify_hold_released(h: dict):
     """Fires the user (and referral) notifications for a hold that just moved in_holder -> released.
     Shared by the single Release button and the bulk /release command."""
     uid = h['user_id']
-    label = hold_kind_label(h['kind'])
-    ref_id = h['ref_id']
     amt = float(h['amount'] or 0)
 
     async def notify_user():
         ud = await get_user_data(uid)
         amt_str = format_currency(amt, ud['currency'] if ud else "USD")
-        await send_typed_notification(("task_approved" if h['kind'] == 'task' else "sell_approved"), 
-            uid,
-            f"{E_PARTY} <b>{label} #{ref_id} Accepted!</b>\n\n"
-            f"{E_MONEY} <b>+{amt_str}</b> added to your Balance\n"
-            f"{E_HOLD} <b>-{amt_str}</b> removed from your Hold Balance",
-            parse_mode=ParseMode.HTML
-        )
+        await send_typed_notification(("task_approved" if h['kind'] == 'task' else "sell_approved"),
+            uid, build_accepted_notice(h, amt_str), parse_mode=ParseMode.HTML)
     asyncio.create_task(notify_user())
 
     if h.get('ref_info'):
@@ -13677,10 +13711,8 @@ async def cb_hold_reject(call: CallbackQuery, state: FSMContext):
     await call.answer()
     await state.set_state(AdminState.waiting_for_hold_reject_reason)
     await state.update_data(hold_id=hold_id, admin_msg_id=call.message.message_id, admin_chat_id=call.message.chat.id)
-    label = hold_kind_label(h['kind'])
-    ref_id = h['ref_id']
     await call.message.answer(
-        f'{E_WARN} <b>Please reply with the reason for rejecting {label} #{ref_id}:</b>',
+        f"{E_WARN} <b>Please reply with the reason for rejecting this {hold_kind_label(h['kind'])}:</b>\n" + "\n".join(gmail_lines(h)),
         parse_mode=ParseMode.HTML
     )
 
@@ -13703,8 +13735,6 @@ async def process_hold_reject_reason(message: Message, state: FSMContext):
             await refresh_hold_card_message(admin_chat_id, admin_msg_id, hold_id)
 
     uid = h['user_id']
-    label = hold_kind_label(h['kind'])
-    ref_id = h['ref_id']
     amt = float(h['amount'] or 0)
 
     async def notify_user():
@@ -13966,8 +13996,6 @@ async def holder_precheck(email: str, app_password: str):
 def notify_hold_rejected(h: dict, reason: str):
     """Sends the user the same rejection message the admin's manual Reject sends, carrying the given reason."""
     uid = h['user_id']
-    label = hold_kind_label(h['kind'])
-    ref_id = h['ref_id']
     amt = float(h['amount'] or 0)
     kind = h['kind']
 
@@ -13981,6 +14009,10 @@ def notify_hold_rejected(h: dict, reason: str):
         )
     asyncio.create_task(notify_user())
 
+def report_line(kind: str, gtype: str, email: str, reason: str) -> str:
+    """One Gmail in an admin report: emoji of its type, kind, address and what happened - no task or sell number."""
+    return f"{sell_type_icon(gtype) if gtype else '•'} {hold_kind_label(kind)} <code>{_esc(email)}</code>\n   {_esc(reason)}"
+
 async def auto_release_sweep():
     """Auto-releases every Holder item whose hold period is complete, after re-checking its Gmail + App Password.
     Returns (released_count, total_released_amount, rejected_list, held_back_ids)."""
@@ -13991,8 +14023,8 @@ async def auto_release_sweep():
         return 0, 0.0, [], []
     count = 0
     total = 0.0
-    rejected = []      # [(hold_id, kind, ref_id, email, reason)]
-    held_back = []     # [(hold_id, kind, ref_id, email, why)] - could not be verified, left in the Holder
+    rejected = []      # [(hold_id, kind, type, email, reason)]
+    held_back = []     # [(hold_id, kind, type, email, why)] - could not be verified, left in the Holder
     async with _AUTO_RELEASE_LOCK:
         while True:
             now_ts = time.time()
@@ -14001,7 +14033,7 @@ async def auto_release_sweep():
             excluded = list(_AUTO_RELEASE_RETRY_AFTER.keys())
             async with db_pool.acquire() as conn:
                 rows = await conn.fetch(
-                    "SELECT id, kind, ref_id, email, app_password, task_type, recovery_id, rec_verified_at FROM holds "
+                    "SELECT id, kind, email, twofa_key, app_password, task_type, recovery_id, rec_verified_at FROM holds "
                     "WHERE status='in_holder' AND release_at IS NOT NULL AND release_at <= $1 "
                     "AND id <> ALL($2::int[]) "
                     "ORDER BY release_at ASC, id ASC LIMIT 100", datetime.utcnow(), excluded)
@@ -14022,7 +14054,7 @@ async def auto_release_sweep():
                     _AUTO_RELEASE_RETRY_AFTER[hid] = time.time() + AUTO_RELEASE_RECHECK_DELAY
                     if hid not in _AUTO_RELEASE_WARNED:
                         _AUTO_RELEASE_WARNED.add(hid)
-                        held_back.append((hid, r['kind'], r['ref_id'], r['email'] or '', f"Check error - {type(e).__name__}"))
+                        held_back.append((hid, r['kind'], gmail_type(r), r['email'] or '', f"Check error - {type(e).__name__}"))
                     progressed += 1
                     continue
 
@@ -14037,7 +14069,7 @@ async def auto_release_sweep():
                         continue
                     if rh:
                         progressed += 1
-                        rejected.append((hid, rh['kind'], rh['ref_id'], rh.get('email') or '',
+                        rejected.append((hid, rh['kind'], gmail_type(rh), rh.get('email') or '',
                                          reason + (f" ({why[0]})" if why else "")))
                         _AUTO_RELEASE_WARNED.discard(hid)
                         try:
@@ -14052,7 +14084,7 @@ async def auto_release_sweep():
                     _AUTO_RELEASE_RETRY_AFTER[hid] = time.time() + AUTO_RELEASE_RECHECK_DELAY
                     if hid not in _AUTO_RELEASE_WARNED:
                         _AUTO_RELEASE_WARNED.add(hid)
-                        held_back.append((hid, r['kind'], r['ref_id'], r['email'] or '',
+                        held_back.append((hid, r['kind'], gmail_type(r), r['email'] or '',
                                           "; ".join(why) if why else "could not be verified right now"))
                     progressed += 1
                     continue
@@ -14090,15 +14122,15 @@ async def auto_release_worker():
                         lines.append(f"{E_MONEY} <b>Total:</b> ${to_usd(total):.2f}")
                     if rejected:
                         lines.append(f"{E_NO} Rejected <code>{len(rejected)}</code> item(s) - changed before release:")
-                        for hid, kind, ref_id, em, reason in rejected[:15]:
-                            lines.append(f"• {hold_kind_label(kind)} #{ref_id} <code>{_esc(em)}</code>\n   <i>{_esc(reason)}</i>")
+                        for _hid, kind, gtype, em, reason in rejected[:15]:
+                            lines.append(report_line(kind, gtype, em, reason))
                         if len(rejected) > 15:
                             lines.append(f"…and {len(rejected) - 15} more")
                     if held_back:
                         lines.append(f"{E_WARN} <code>{len(held_back)}</code> item(s) could not be verified - left in the Holder "
                                      f"(re-checked in {AUTO_RELEASE_RECHECK_DELAY // 60} min):")
-                        for hid, kind, ref_id, em, why in held_back[:15]:
-                            lines.append(f"• {hold_kind_label(kind)} #{ref_id} <code>{_esc(em)}</code>\n   <i>{_esc(why)}</i>")
+                        for _hid, kind, gtype, em, why in held_back[:15]:
+                            lines.append(report_line(kind, gtype, em, why))
                         if len(held_back) > 15:
                             lines.append(f"…and {len(held_back) - 15} more")
                     try:
@@ -14294,7 +14326,7 @@ async def cb_hold_checknow_go(call: CallbackQuery):
         async with _AUTO_RELEASE_LOCK:                   # Auto Release waits while this runs (nothing is released meanwhile)
             async with db_pool.acquire() as conn:
                 rows = await conn.fetch(
-                    "SELECT id, kind, ref_id, email, app_password, task_type, recovery_id, rec_verified_at FROM holds "
+                    "SELECT id, kind, email, twofa_key, app_password, task_type, recovery_id, rec_verified_at FROM holds "
                     "WHERE status='in_holder' ORDER BY id ASC")
             total = len(rows)
             ok, unverified, rejected = 0, [], []
@@ -14335,7 +14367,7 @@ async def cb_hold_checknow_go(call: CallbackQuery):
                         print(f"Holder check-now reject error (hold #{hid}): {e}")
                         rh = None
                     if rh:
-                        rejected.append((hid, rh['kind'], rh['ref_id'], rh.get('email') or '',
+                        rejected.append((hid, rh['kind'], gmail_type(rh), rh.get('email') or '',
                                          reason + (f" ({why[0]})" if why else "")))
                         _AUTO_RELEASE_WARNED.discard(hid)
                         try:
@@ -14343,9 +14375,9 @@ async def cb_hold_checknow_go(call: CallbackQuery):
                         except Exception as e:
                             print(f"Holder check-now notify error (hold #{hid}): {e}")
                     else:
-                        unverified.append((hid, r['kind'], r['ref_id'], r['email'] or '', "changed status meanwhile"))
+                        unverified.append((hid, r['kind'], gmail_type(r), r['email'] or '', "changed status meanwhile"))
                 elif unv:
-                    unverified.append((hid, r['kind'], r['ref_id'], r['email'] or '',
+                    unverified.append((hid, r['kind'], gmail_type(r), r['email'] or '',
                                        "; ".join(why) if why else "could not be verified right now"))
                 else:
                     ok += 1
@@ -14363,15 +14395,15 @@ async def cb_hold_checknow_go(call: CallbackQuery):
     if rejected:
         lines.append("")
         lines.append(f"{E_NO} <b>Rejected:</b>")
-        for hid, kind, ref_id, em, reason in rejected[:20]:
-            lines.append(f"• {hold_kind_label(kind)} #{ref_id} <code>{_esc(em)}</code>\n   <i>{_esc(reason)}</i>")
+        for _hid, kind, gtype, em, reason in rejected[:20]:
+            lines.append(report_line(kind, gtype, em, reason))
         if len(rejected) > 20:
             lines.append(f"<i>…and {len(rejected) - 20} more</i>")
     if unverified:
         lines.append("")
         lines.append(f"{E_WARN} <b>Not checked (kept):</b>")
-        for hid, kind, ref_id, em, reason in unverified[:20]:
-            lines.append(f"• {hold_kind_label(kind)} #{ref_id} <code>{_esc(em)}</code>\n   <i>{_esc(reason)}</i>")
+        for _hid, kind, gtype, em, reason in unverified[:20]:
+            lines.append(report_line(kind, gtype, em, reason))
         if len(unverified) > 20:
             lines.append(f"<i>…and {len(unverified) - 20} more</i>")
     lines.append("\n<i>Nothing was released.</i>")
@@ -14446,7 +14478,7 @@ async def cb_rev_checknow_go(call: CallbackQuery):
     try:
         async with db_pool.acquire() as conn:
             rows = await conn.fetch(
-                "SELECT h.id, h.kind, h.ref_id, h.email, h.app_password, h.task_type, h.recovery_id, h.rec_verified_at "
+                "SELECT h.id, h.kind, h.email, h.twofa_key, h.app_password, h.task_type, h.recovery_id, h.rec_verified_at "
                 f"FROM holds h WHERE h.status='pending_review' AND NOT {_REV_SKIP_SQL} ORDER BY h.id ASC")
         total = len(rows)
         last_edit = 0.0
@@ -14485,7 +14517,7 @@ async def cb_rev_checknow_go(call: CallbackQuery):
                 except Exception as e:
                     print(f"Reviews check-now error (hold #{hid}): {e}")
                     errors, unv, why = [], True, [f"Check error - {type(e).__name__}"]
-                row = (hid, r['kind'], r['ref_id'], r['email'] or '')
+                row = (hid, r['kind'], gmail_type(r), r['email'] or '')
                 if errors:
                     reason = errors[0]
                     try:
@@ -14523,8 +14555,8 @@ async def cb_rev_checknow_go(call: CallbackQuery):
     for title, items in ((f"{E_NO} <b>Rejected:</b>", rejected), (f"{E_WARN} <b>Not checked (kept):</b>", unverified)):
         if items:
             lines += ["", title]
-            for _hid, kind, ref_id, em, reason in items[:20]:
-                lines.append(f"• {hold_kind_label(kind)} #{ref_id} <code>{_esc(em)}</code>\n   <i>{_esc(reason)}</i>")
+            for _hid, kind, gtype, em, reason in items[:20]:
+                lines.append(report_line(kind, gtype, em, reason))
             if len(items) > 20:
                 lines.append(f"<i>…and {len(items) - 20} more</i>")
     lines.append("\n<i>Nothing was sent to the Holder.</i>")
@@ -14846,15 +14878,15 @@ async def task_gmail_where(conn, email: str) -> list:
     t = await conn.fetchrow(
         f"SELECT id, status FROM tasks WHERE {SQL_NODOT_TITLE} ~ $1 OR {SQL_NODOT_DETAILS} ~ $1 ORDER BY id DESC LIMIT 1", rx)
     if t:
-        out.append(("task", f"Task #{t['id']} · {TASK_STATUS_LABEL.get(t['status'], t['status'])}", t['id']))
+        out.append(("task", f"In Tasks · {TASK_STATUS_LABEL.get(t['status'], t['status'])}", t['id']))
     d = await conn.fetchrow(
         f"SELECT id FROM dustbin_tasks WHERE {SQL_NODOT_TITLE} ~ $1 OR {SQL_NODOT_DETAILS} ~ $1 ORDER BY id DESC LIMIT 1", rx)
     if d:
-        out.append(("dustbin", f"In the Dustbin (#{d['id']})", d['id']))
+        out.append(("dustbin", "In the Dustbin", d['id']))
     h = await conn.fetchrow(
         "SELECT id, kind, ref_id, status, user_id FROM holds WHERE replace(LOWER(email), '.', '') ~ $1 ORDER BY id DESC LIMIT 1", rx)
     if h:
-        out.append(("hold", f"Already submitted by <code>{h['user_id']}</code> · {hold_kind_label(h['kind'])} #{h['ref_id']} "
+        out.append(("hold", f"Already submitted by <code>{h['user_id']}</code> · {hold_kind_label(h['kind'])} "
                             f"({str(h['status']).replace('_', ' ')})", h['id']))
     return out
 
@@ -15039,7 +15071,7 @@ async def tm_task_view(task_id: int, back: str = "h"):
     if r['user_id'] and st in ('assigned', 'verifying'):
         lines.append(f"{E_USER} <b>User:</b> <code>{r['user_id']}</code> · taken {_ago(r['assigned_at'])}")
         if r['task_type']:
-            lines.append(f"🧩 <b>Type:</b> {'Add recovery email' if r['task_type'] == 'recovery' else 'Enable 2FA'}")
+            lines.append(gmail_type_text({'kind': 'task', 'task_type': r['task_type']}, "<b>Type:</b> "))
     if r.get('created_at'):
         lines.append(f"{E_CAL} <b>Added:</b> {fmt_dt(r['created_at'])} IST")
     kb = InlineKeyboardBuilder()
@@ -15189,8 +15221,8 @@ async def cb_tm_ok(call: CallbackQuery):
         return
     if act == "del" and st == "completed":
         async with db_pool.acquire() as conn:
-            await conn.execute("DELETE FROM tasks WHERE id=$1 AND status='completed'", tid)
-        res = {"done": [{"id": tid}], "skipped": []}
+            t = await conn.fetchrow("DELETE FROM tasks WHERE id=$1 AND status='completed' RETURNING title, details", tid)
+        res = {"done": [{"id": tid, "email": extract_task_email(t['details'], t['title'])}] if t else [], "skipped": []}
     elif act == "pool":
         res = await admin_take_back_tasks([tid], "pool", "Unassigned by the admin")
     else:
@@ -15205,7 +15237,7 @@ async def cb_tm_ok(call: CallbackQuery):
     d = res["done"][0]
     who = f"\n{E_USER} User <code>{d['user_id']}</code> was told and his task card was removed." if d.get("user_id") else ""
     result = {"dust": "moved to the Dustbin", "pool": "put back in the pool", "del": "deleted"}[act]
-    text = f"{E_OK} <b>Task #{tid} {result}.</b>{who}"
+    text = f"{E_OK} <b>Task {result}</b>\n{E_MAIL} <b>Gmail:</b> <code>{_esc(d['email'])}</code>{who}"
     kb = InlineKeyboardBuilder()
     if back.startswith("l."):
         kb.button(text="Back to the list", icon_custom_emoji_id=ICON_BACK, callback_data=_tm_back_cb(back))
@@ -16402,6 +16434,7 @@ async def cb_dustbin_clear_confirm(call: CallbackQuery, state: FSMContext):
                 reply_markup=get_back_inline_keyboard("back_dustbin_menu")
             )
 
+    mails = {r['id']: extract_task_email(r['details'], r['title']) for r in rows}
     for r in assigned_rows:
         uid = r['user_id']
         mid = r['message_id']
@@ -16412,7 +16445,7 @@ async def cb_dustbin_clear_confirm(call: CallbackQuery, state: FSMContext):
                 pass
         asyncio.create_task(send_typed_notification("task_unassigned", 
             uid,
-            '<tg-emoji emoji-id=\"5420323339723881652\">⚠️</tg-emoji> <b>Your active task has been unassigned by the admin and returned to the pool.</b>\n\nChoose an option from the menu below:',
+            f"{E_WARN} <b>Your active task has been unassigned by the admin.</b>\n\n{E_MAIL} <b>Gmail:</b> <code>{_esc(mails.get(r['task_id']) or '—')}</code>\n\nChoose an option from the menu below:",
             reply_markup=get_main_menu_keyboard(),
             parse_mode=ParseMode.HTML
         ))
@@ -16797,7 +16830,6 @@ async def release_task_after_drop(task_id: int, user_id: int = None, cause: str 
                 "admin_dustbin",
                 f"🗑 <b>Task Moved To Dustbin</b>\n"
                 f"━━━━━━━━━━━━━━━━━━\n\n"
-                f"🆔 <b>Task:</b> <code>#{task_id}</code>\n"
                 f"{E_MAIL} <b>Gmail:</b> <code>{html.escape(email)}</code>\n"
                 f"{E_USER} <b>User:</b> <code>{user_id}</code>\n"
                 f"📝 <b>Cause:</b> Cancelled by the user\n\n"
@@ -20528,7 +20560,7 @@ async def am_manual_card(hold_id: int, note: Optional[str] = None):
     h = await get_hold(hold_id)
     if not h or h['status'] != 'pending_review':
         return
-    header = f"Needs Manual Review #{h['ref_id']}"
+    header = "Needs Manual Review"
     text = render_hold_card(h, header=header)
     if note:
         text += f"\n\n🤖 <b>Automation:</b> {_esc(note)}"
@@ -23573,7 +23605,7 @@ def build_change_values_text() -> str:
         f"━━━━━━━━━━━━━━━━━━\n"
         f"📝 <b>Tasks Rate:</b> {money_usd(DEFAULT_TASK_RATE)}\n"
         f"{tg('5310278924616356636', '📬')} <b>Recovery Task Rate:</b> {money_usd(RECOVERY_TASK_RATE)}\n"
-        f"<tg-emoji emoji-id=\"5377548235709619284\">📨</tg-emoji> <b>Sell Rate:</b> Enable 2FA {money_usd(GMAIL_SELL_RATE)} • Disable 2FA {no2fa_price}\n"
+        f"<tg-emoji emoji-id=\"5377548235709619284\">📨</tg-emoji> <b>Sell Rate:</b> {sell_type_icon('2fa')} Enable 2FA {money_usd(GMAIL_SELL_RATE)} • {sell_type_icon('no2fa')} Disable 2FA {no2fa_price}\n"
         f"<tg-emoji emoji-id=\"5444856076954520455\">💸</tg-emoji> <b>Min. Withdrawal:</b> {money_usd(MIN_WITHDRAWAL_AMT)}\n"
         f"<tg-emoji emoji-id=\"6005570495603282482\">🔑</tg-emoji> <b>Task Password:</b> <code>{DEFAULT_TASK_PASS}</code>\n"
         f"🔒 <b>Password Mode:</b> {'<tg-emoji emoji-id=\"5416081784641168838\">🟢</tg-emoji> Fixed Default' if DEFAULT_TASK_PASS_STATUS else '<tg-emoji emoji-id=\"5411225014148014586\">🔴</tg-emoji> Random'}\n"
@@ -23583,7 +23615,7 @@ def build_change_values_text() -> str:
         f"<tg-emoji emoji-id=\"5197269100878907942\">✍️</tg-emoji> <b>Single Tasks:</b> {'<tg-emoji emoji-id=\"5416081784641168838\">🟢</tg-emoji> ON' if SINGLE_TASK_STATUS else '<tg-emoji emoji-id=\"5411225014148014586\">🔴</tg-emoji> OFF (Unlimited)'}\n"
         f"<tg-emoji emoji-id=\"5377548235709619284\">📨</tg-emoji> <b>Sell Gmail:</b> {'<tg-emoji emoji-id=\"5416081784641168838\">🟢</tg-emoji> ON' if SELL_GMAIL_STATUS else '<tg-emoji emoji-id=\"5411225014148014586\">🔴</tg-emoji> OFF'}\n"
         f"{E_LOCK} <b>Task 2FA Step:</b> {'<tg-emoji emoji-id=\"5416081784641168838\">🟢</tg-emoji> ON' if TWOFA_TASK_STATUS else '<tg-emoji emoji-id=\"5411225014148014586\">🔴</tg-emoji> OFF (validate & submit instantly)'}\n"
-        f"{E_LOCK} <b>Sell Types:</b> Enable 2FA {on_off('2fa' in sell_types())} • Disable 2FA {on_off('no2fa' in sell_types())}"
+        f"{E_LOCK} <b>Sell Types:</b> {sell_type_icon('2fa')} Enable 2FA {on_off('2fa' in sell_types())} • {sell_type_icon('no2fa')} Disable 2FA {on_off('no2fa' in sell_types())}"
         + (f" (recovery email {'ON' if SELL_REC_STATUS else 'OFF'})" if 'no2fa' in sell_types() else "") + "\n"
         f"{E_TIME} <b>Sell Gmail Age:</b> {(E_GREEN + f' {sell_age_window_text()} old (checked for Enable 2FA only)') if SELL_MAX_AGE_DAYS > 0 else E_RED + ' OFF (any age)'}\n"
         f"<tg-emoji emoji-id=\"5195033767969839232\">⚡️</tg-emoji> <b>Ultra Gateway:</b> {'<tg-emoji emoji-id=\"5416081784641168838\">🟢</tg-emoji> ON (shown in withdrawal options)' if ULTRA_STATUS else '<tg-emoji emoji-id=\"5411225014148014586\">🔴</tg-emoji> OFF (hidden from withdrawal options)'}\n"
@@ -23745,9 +23777,9 @@ def build_sell_types_text() -> str:
 def get_sell_types_keyboard():
     types = sell_types()
     kb = InlineKeyboardBuilder()
-    kb.button(text=f"Enable 2FA: {'ON' if '2fa' in types else 'OFF'}", icon_custom_emoji_id=pe_id("🔐") or None,
+    kb.button(text=f"Enable 2FA: {'ON' if '2fa' in types else 'OFF'}", icon_custom_emoji_id=TYPE_ICON_ID['2fa'],
               callback_data="admin_toggle_twofa_sell", style="success" if '2fa' in types else "danger")
-    kb.button(text=f"Disable 2FA: {'ON' if 'no2fa' in types else 'OFF'}", icon_custom_emoji_id=pe_id("🔓") or None,
+    kb.button(text=f"Disable 2FA: {'ON' if 'no2fa' in types else 'OFF'}", icon_custom_emoji_id=TYPE_ICON_ID['no2fa'],
               callback_data="admin_toggle_no2fa_sell", style="success" if 'no2fa' in types else "danger")
     kb.button(text="Enable 2FA Price", icon_custom_emoji_id="5417924076503062111", callback_data="admin_change_sell_rate", style="primary")
     kb.button(text="Disable 2FA Price", icon_custom_emoji_id="5417924076503062111", callback_data="admin_sell_no2fa_rate", style="primary")
@@ -23887,7 +23919,7 @@ async def ask_sell_no2fa_price():
             return
         kb = InlineKeyboardMarkup(inline_keyboard=[
             [InlineKeyboardButton(text="Set Disable 2FA Price", icon_custom_emoji_id="5417924076503062111", callback_data="admin_sell_no2fa_rate", style="success")],
-            [InlineKeyboardButton(text="Open Sell Settings", icon_custom_emoji_id=pe_id("🔐") or None, callback_data="admin_sell_types", style="primary")]])
+            [InlineKeyboardButton(text="Open Sell Settings", icon_custom_emoji_id=TYPE_ICON_ID['2fa'], callback_data="admin_sell_types", style="primary")]])
         await main_bot.send_message(
             ADMIN_ID,
             f"{E_LOCK} <b>New in Sell Gmail: Enable 2FA / Disable 2FA</b>\n━━━━━━━━━━━━━━━━━━\n"
@@ -25078,8 +25110,8 @@ FILE_KIND_NAME = {"sell": "Sell", "task": "Task", "both": "Sell + Task"}
 def ask_2fa_rows(callback: str, n_2fa=None, n_no2fa=None) -> list:
     """Enable 2FA | Disable 2FA - every export command asks this. callback + ':2fa' / ':no2fa'; the numbers are shown when given."""
     label = lambda t, n: SELL_TYPE_NAME[t] + (f" ({n})" if n is not None else "")
-    return [[InlineKeyboardButton(text=label('2fa', n_2fa), icon_custom_emoji_id=pe_id("🔐") or None, callback_data=f"{callback}:2fa", style="primary"),
-             InlineKeyboardButton(text=label('no2fa', n_no2fa), icon_custom_emoji_id=pe_id("🔓") or None, callback_data=f"{callback}:no2fa", style="primary")]]
+    return [[InlineKeyboardButton(text=label('2fa', n_2fa), icon_custom_emoji_id=TYPE_ICON_ID['2fa'], callback_data=f"{callback}:2fa", style="primary"),
+             InlineKeyboardButton(text=label('no2fa', n_no2fa), icon_custom_emoji_id=TYPE_ICON_ID['no2fa'], callback_data=f"{callback}:no2fa", style="primary")]]
 
 def _file_first_screen():
     kb = InlineKeyboardMarkup(inline_keyboard=[
@@ -25357,7 +25389,7 @@ async def run_text_export(message: Message, kinds: list, no2fa: bool = False):
     if not items:
         extra = f"\n• {dup_skipped} item(s) skipped - already given in an earlier /text." if dup_skipped else ""
         await message.answer(
-            f"{E_EMPTY} <b>No new {SELL_TYPE_NAME['no2fa' if no2fa else '2fa']} Gmail to list.</b>\nEvery one in the Holder / Pending was already given.{extra}",
+            f"{sell_type_icon('no2fa' if no2fa else '2fa')} <b>No new {SELL_TYPE_NAME['no2fa' if no2fa else '2fa']} Gmail to list.</b>\nEvery one in the Holder / Pending was already given.{extra}",
             parse_mode=ParseMode.HTML
         )
         return
@@ -25368,7 +25400,7 @@ async def run_text_export(message: Message, kinds: list, no2fa: bool = False):
     task_n = sum(1 for it in items if it[3] == 'task')
 
     summary = [
-        f"{E_HOLDER} <b>/text summary · {SELL_TYPE_NAME['no2fa' if no2fa else '2fa']}</b>",
+        f"{sell_type_icon('no2fa' if no2fa else '2fa')} <b>/text summary · {SELL_TYPE_NAME['no2fa' if no2fa else '2fa']}</b>",
         "━━━━━━━━━━━━━━━━━━",
         f"{E_BOX} <b>Total Gmails:</b> <code>{len(items)}</code>",
         f"• {E_HOLDER} In Holder: <code>{in_holder}</code>",
@@ -25829,10 +25861,10 @@ async def gp_picker(cmd: str, mode: str, only: list = None):
     text = (f"{E_UP} <b>/{cmd}</b> — {what} Gmails\n━━━━━━━━━━━━━━━━━━\n"
             + (f"{E_CAL} <b>Age:</b> {gp_age_text(age)} old\n\n" if age else "") +
             f"<b>Enable 2FA or Disable 2FA?</b> Each Gmail is given only once.\n\n"
-            + "\n".join(f"• {GP_TYPES[t][0]}: <b>{counts[t]}</b>" for t in shown) + extra)
+            + "\n".join(f"{sell_type_icon('no2fa' if t in GP_NO2FA else '2fa')} {GP_TYPES[t][0]}: <b>{counts[t]}</b>" for t in shown) + extra)
     kb = InlineKeyboardBuilder()
     for t in shown:
-        _kb_btn(kb, f"{GP_TYPES[t][0]} ({counts[t]})", icon=pe_id("🔓" if t in GP_NO2FA else "🔐") or None, callback_data=f"gp:{cmd}:{t}:{mode}")
+        _kb_btn(kb, f"{GP_TYPES[t][0]} ({counts[t]})", icon=TYPE_ICON_ID['no2fa' if t in GP_NO2FA else '2fa'], callback_data=f"gp:{cmd}:{t}:{mode}")
     if only:
         kb.button(text="All types", callback_data=f"gpm:{cmd}:{mode}")
     if age:
@@ -27375,7 +27407,7 @@ def _search_blocks(g: str, d: dict) -> list:
               + (f"\n📋 <b>Submitted:</b> {len(d['holds'])} times" if len(d['holds']) > 1 else "")]
     for h in d["holds"]:
         u = f"@{_esc(h['username'])} " if h.get('username') else ""
-        L = [f"<b>{_search_type(h)} #{h['ref_id']}</b> · {SEARCH_STATUS.get(h['status'], _esc(h['status']))}",
+        L = [f"{sell_type_icon('no2fa' if hold_is_no2fa(h) else '2fa')} <b>{_search_type(h)} #{h['ref_id']}</b> · {SEARCH_STATUS.get(h['status'], _esc(h['status']))}",
              f"{E_USER} <b>User:</b> {u}(<code>{h['user_id']}</code>)"]
         if h['status'] != 'rejected':       # logins of rejected (unpaid) Gmails belong to the user and are not listed
             L.append(f"{E_KEY} <b>Password:</b> <code>{_esc(h.get('gmail_password'))}</code>")
@@ -31295,7 +31327,7 @@ async def _task_twofa_continue(call: CallbackQuery, state: FSMContext, row, emai
 
             user_data = await get_user_data(user_id)
             amt_str = format_currency(res['amount'], user_data['currency'] if user_data else "USD")
-            final_text = build_submission_success_text("Task", res['ref_id'], amt_str, res['release_at'])
+            final_text = build_submission_success_text(res, amt_str)
             msg_id = await _flow_edit(call.message.chat.id, call.message.message_id, final_text, get_main_menu_keyboard())
             await state.update_data(last_menu_msg_id=msg_id)
             await purge_task_msgs_after_submit(call.message.chat.id, msg_id, _old_mid, call.message.message_id)
@@ -31376,12 +31408,12 @@ async def _show_task_type_picker(msg: Message, user_id: int, row):
         '━━━━━━━━━━━━━━━━━━\n\n'
         f'{E_MAIL} <b>Email:</b> <code>{_esc(email)}</code>\n\n'
         '<b>Choose how you will complete this account:</b>\n\n'
-        f'{E_LOCK} <b>Enable 2FA</b> — earn <b>{s2}</b>\n'
+        f'{sell_type_icon("2fa")} <b>Enable 2FA</b> — earn <b>{s2}</b>\n'
         f'{tg(RECOVERY_ICON, "📬")} <b>Add recovery email</b> — earn <b>{sr}</b>\n\n'
         f'<blockquote>{E_WARN} Choose carefully — the task type <b>cannot be changed</b> later.</blockquote>'
     )
     kb = InlineKeyboardBuilder()
-    kb.button(text=f"Enable 2FA · {s2}", icon_custom_emoji_id=pe_id("🔐") or None, callback_data=f"tt_pick:{tid}:twofa", style="primary")
+    kb.button(text=f"Enable 2FA · {s2}", icon_custom_emoji_id=TYPE_ICON_ID['2fa'], callback_data=f"tt_pick:{tid}:twofa", style="primary")
     kb.button(text=f"Add recovery email · {sr}", icon_custom_emoji_id=RECOVERY_ICON, callback_data=f"tt_pick:{tid}:rec", style="primary")
     kb.button(text="Back", icon_custom_emoji_id=ICON_BACK, callback_data=f"tt_back:{tid}", style="primary")
     kb.button(text="Cancel", icon_custom_emoji_id=TASK_CANCEL_ICON, callback_data=f"user_cancel_task:{tid}", style="danger")
@@ -31511,7 +31543,7 @@ async def cb_task_type_pick(call: CallbackQuery, state: FSMContext):
         name, rate, icon = "Add recovery email", format_currency(rr, curr), tg(RECOVERY_ICON, "📬")
         note = "A <b>recovery email</b> will be assigned to this task and you must add it to the Gmail."
     else:
-        name, rate, icon = "Enable 2FA", format_currency(r2, curr), E_LOCK
+        name, rate, icon = "Enable 2FA", format_currency(r2, curr), sell_type_icon('2fa')
         note = "You will set up <b>2FA</b> on the Gmail and send the 2FA key and the App Password."
     text = (
         f'{E_WARN} <b>Confirm Task Type</b>\n'
@@ -32182,7 +32214,7 @@ async def cb_recovery_task_done(call: CallbackQuery, state: FSMContext):
             await state.clear()
         user_data = await get_user_data(user_id)
         amt_str = format_currency(res['amount'], user_data['currency'] if user_data else "USD")
-        final_text = build_submission_success_text("Task", res['ref_id'], amt_str, res['release_at'])
+        final_text = build_submission_success_text(res, amt_str)
         new_id = await _flow_edit(chat_id, msg_id, final_text, get_main_menu_keyboard())
         await state.update_data(last_menu_msg_id=new_id)
         await purge_task_msgs_after_submit(chat_id, new_id, _old_mid, msg_id)
@@ -32901,7 +32933,6 @@ async def process_app_password(message: Message, state: FSMContext):
             if not res:
                 await _flow_expired(chat_id, flow_msg_id, state)
                 return
-            label, ref_id = "Task", res['ref_id']
         else:
             res = await finalize_sell_submission(user_id, username, email, gmail_password, twofa, app_pw)
             if res == 'dup':
@@ -32922,11 +32953,10 @@ async def process_app_password(message: Message, state: FSMContext):
                 )
                 await state.update_data(last_menu_msg_id=new_id)
                 return
-            label, ref_id = "Gmail Sell", res['ref_id']
 
         user_data = await get_user_data(user_id)
         amt_str = format_currency(res['amount'], user_data['currency'] if user_data else "USD")
-        final_text = build_submission_success_text(label, ref_id, amt_str, res['release_at'])
+        final_text = build_submission_success_text(res, amt_str)
         await state.clear()
         new_id = await _flow_edit(chat_id, flow_msg_id, final_text, get_main_menu_keyboard())
         await state.update_data(last_menu_msg_id=new_id)
@@ -32944,6 +32974,11 @@ async def process_app_password(message: Message, state: FSMContext):
 # UNIFIED SELL APPROVE & DECLINE HANDLERS
 # ============================================
 
+def sell_details_email(details) -> str:
+    """Gmail address inside the details of a sell request ('Username: x / Password: y')."""
+    first = str(details or "").split("\n")[0].replace("Username:", "").strip()
+    return normalize_gmail(first) if first else ""
+
 @dp.callback_query(F.data.startswith("sa:"))
 async def approve_sell_unified(call: CallbackQuery):
     sell_id = int(call.data.split(":")[1])
@@ -32954,7 +32989,7 @@ async def approve_sell_unified(call: CallbackQuery):
             # so a duplicate/resent callback that arrives a moment later finds 0 rows and bails out
             # instead of crediting the balance twice.
             sell_data = await conn.fetchrow(
-                "UPDATE pending_sells SET status='approved' WHERE id=$1 AND status='pending_review' RETURNING user_id, amount",
+                "UPDATE pending_sells SET status='approved' WHERE id=$1 AND status='pending_review' RETURNING user_id, amount, details",
                 sell_id
             )
             if not sell_data:
@@ -32997,7 +33032,8 @@ async def approve_sell_unified(call: CallbackQuery):
     async def notify_user():
         user_data = await get_user_data(user_id)
         formatted_amt = format_currency(amount, user_data['currency'])
-        await send_typed_notification("sell_approved", user_id, f"<tg-emoji emoji-id=\"5461151367559141950\">🎉</tg-emoji> Your Gmail sell request #{sell_id} was approved!\n+{formatted_amt} added to your balance.", parse_mode=ParseMode.HTML)
+        await send_typed_notification("sell_approved", user_id, build_accepted_notice(
+            {'kind': 'sell', 'email': sell_details_email(sell_data['details'])}, formatted_amt, from_hold=False), parse_mode=ParseMode.HTML)
 
     asyncio.create_task(notify_user())
 
@@ -33032,11 +33068,12 @@ async def process_sell_reject_reason(message: Message, state: FSMContext):
     is_photo = data['is_photo']
     reason = message.text.strip()
 
+    sell_email = ""
     if sell_id:
         async with db_pool.acquire() as conn:
-            await conn.execute("UPDATE pending_sells SET status='declined' WHERE id=$1", sell_id)
+            sell_email = sell_details_email(await conn.fetchval("UPDATE pending_sells SET status='declined' WHERE id=$1 RETURNING details", sell_id))
 
-    new_text = f'<tg-emoji emoji-id=\"5420323339723881652\">⚠️</tg-emoji> <b>Sell request declined.</b>\n<b>Reason:</b> {reason}'
+    new_text = f'{E_WARN} <b>Sell request declined.</b>\n{E_MAIL} <b>Gmail:</b> <code>{_esc(sell_email)}</code>\n💬 <b>Reason:</b> {_esc(reason)}'
     try:
         if is_photo:
             await bot.edit_message_caption(chat_id=message.chat.id, message_id=admin_msg_id, caption=new_text, reply_markup=None, parse_mode=ParseMode.HTML)
@@ -33047,7 +33084,7 @@ async def process_sell_reject_reason(message: Message, state: FSMContext):
 
     asyncio.create_task(send_typed_notification("sell_rejected", 
         user_id,
-        f'<tg-emoji emoji-id=\"5420323339723881652\">⚠️</tg-emoji> <b>Your sell request #{sell_id} was declined.</b>\n\n💬 <b>Reason:</b> {reason}',
+        build_rejection_notice({'kind': 'sell', 'email': sell_email}, reason),
         parse_mode=ParseMode.HTML
     ))
 
@@ -33137,7 +33174,8 @@ async def approve_task(call: CallbackQuery):
     async def notify_user():
         user_data = await get_user_data(user_id)
         formatted_reward = format_currency(reward, user_data['currency'])
-        await send_typed_notification("task_approved", user_id, f"<tg-emoji emoji-id=\"5461151367559141950\">🎉</tg-emoji> <b>Your task was approved!</b>\n+{formatted_reward} added to your balance.", parse_mode=ParseMode.HTML)
+        await send_typed_notification("task_approved", user_id, build_accepted_notice(
+            {'kind': 'task', 'email': task_email if "@" in task_email else ""}, formatted_reward, from_hold=False), parse_mode=ParseMode.HTML)
 
     asyncio.create_task(notify_user())
 
@@ -33164,7 +33202,7 @@ async def decline_task(call: CallbackQuery, state: FSMContext):
         admin_msg_id=call.message.message_id,
         is_photo=bool(call.message.photo)
     )
-    await call.message.answer(f'<tg-emoji emoji-id=\"5420323339723881652\">⚠️</tg-emoji> <b>Please reply with the reason for declining Task #{task_id}:</b>', parse_mode=ParseMode.HTML)
+    await call.message.answer(f'{E_WARN} <b>Please reply with the reason for declining this task:</b>', parse_mode=ParseMode.HTML)
 
 @dp.message(AdminState.waiting_for_task_reject_reason, ~F.text.startswith("/"), ~F.text.in_(MENU_BUTTONS))
 async def process_task_reject_reason(message: Message, state: FSMContext):
@@ -33187,7 +33225,7 @@ async def process_task_reject_reason(message: Message, state: FSMContext):
             async with conn.transaction():
                 await _task_to_dustbin(conn, task_id, f"Declined: {reason}")      # declined Gmails go to the Dustbin, not the pool
 
-    new_text = f'<tg-emoji emoji-id=\"5420323339723881652\">⚠️</tg-emoji> <b>Task #{task_id} declined.</b>\n<b>Reason:</b> {reason}'
+    new_text = f'{E_WARN} <b>Task declined.</b>\n{E_MAIL} <b>Gmail:</b> <code>{_esc(_rej_email)}</code>\n💬 <b>Reason:</b> {_esc(reason)}'
     try:
         if is_photo:
             await bot.edit_message_caption(chat_id=message.chat.id, message_id=admin_msg_id, caption=new_text, reply_markup=None, parse_mode=ParseMode.HTML)
@@ -33198,7 +33236,7 @@ async def process_task_reject_reason(message: Message, state: FSMContext):
 
     asyncio.create_task(send_typed_notification("task_rejected",
         user_id,
-        build_rejection_notice({'kind': 'task', 'email': _rej_email, 'ref_id': task_id}, reason),
+        build_rejection_notice({'kind': 'task', 'email': _rej_email}, reason),
         parse_mode=ParseMode.HTML
     ))
 
@@ -34059,8 +34097,8 @@ async def wk_avail_counts(worker_id: int):
 
 def wk_type_kb(n2: int, nn: int):
     kb = InlineKeyboardBuilder()
-    wk_btn(kb, f"🔐 2FA Task ({n2})", "wk:claim:2fa", "success")
-    wk_btn(kb, f"📨 Non-2FA Task ({nn})", "wk:claim:non2fa", "success")
+    wk_btn(kb, f"{TYPE_ICON_EMOJI['2fa']} 2FA Task ({n2})", "wk:claim:2fa", "success")
+    wk_btn(kb, f"{TYPE_ICON_EMOJI['no2fa']} Non-2FA Task ({nn})", "wk:claim:non2fa", "success")
     wk_btn(kb, "🏠 Menu", "wk:home", "primary")
     kb.adjust(1, 1, 1)
     return kb.as_markup()
@@ -34068,8 +34106,8 @@ def wk_type_kb(n2: int, nn: int):
 def wk_type_text(n2: int, nn: int) -> str:
     return (
         f"🎯 <b>CHOOSE TASK TYPE</b>\n{WK_LINE}\n"
-        f"<blockquote>🔐 <b>2FA tasks waiting:</b> <code>{n2}</code>\n"
-        f"📨 <b>Non-2FA tasks waiting:</b> <code>{nn}</code></blockquote>\n"
+        f"<blockquote>{sell_type_icon('2fa')} <b>2FA tasks waiting:</b> <code>{n2}</code>\n"
+        f"{sell_type_icon('no2fa')} <b>Non-2FA tasks waiting:</b> <code>{nn}</code></blockquote>\n"
         f"<i>Pick the type you want to check. Only the Gmail and its password are shown.</i>"
     )
 
@@ -34164,7 +34202,7 @@ async def wk_finalize(check_id: int, worker_id: int, verdict: str, reason: str =
     return {"state": "ok", "points": points, "balance": new_points, "hold": hold, "hold_id": hold_id, "note": note}
 
 def wk_notify_user_rejected(h: dict, reason: str):
-    uid, label, ref_id, amt, kind = h['user_id'], hold_kind_label(h['kind']), h['ref_id'], float(h['amount'] or 0), h['kind']
+    uid, amt, kind = h['user_id'], float(h['amount'] or 0), h['kind']
     async def go():
         ud = await get_user_data(uid)
         amt_str = format_currency(amt, ud['currency'] if ud else "USD")
@@ -34214,7 +34252,7 @@ async def wk_home_payload(worker_id: int, name: str):
         f"👷 <b>WORKER CONSOLE</b>\n{WK_LINE}\n"
         f"Welcome back, <b>{_esc(name or 'Worker')}</b> 👋\n\n"
         f"<blockquote>💎 <b>Points:</b> <code>{pts}</code>\n"
-        f"🎯 <b>Tasks waiting:</b> <code>{avail}</code>  (🔐 2FA <code>{n2}</code> • 📨 Non-2FA <code>{nn}</code>)\n"
+        f"🎯 <b>Tasks waiting:</b> <code>{avail}</code>  ({sell_type_icon('2fa')} 2FA <code>{n2}</code> • {sell_type_icon('no2fa')} Non-2FA <code>{nn}</code>)\n"
         f"✅ <b>Checks done:</b> <code>{done}</code></blockquote>\n"
         + (f"▶️ <b>You have a task in progress.</b>\n" if active else "")
         + (f"📦 <b>Admin task:</b> <code>{bi['left']}</code> of <code>{bi['total']}</code> left • 💎 <code>{bi['rate']}</code> pts each\n"
@@ -34242,7 +34280,7 @@ async def wk_show_home(msg, wk: dict, edit: bool = True):
 def wk_panel_text(c: dict) -> str:
     has_2fa = bool((c.get('twofa_key') or '').strip())
     if c.get('task_type') in ('recovery', 'no2fa'):
-        tfa = "🧩 <b>Type:</b> Non-2FA task\n🔐 <b>2FA:</b> <i>not required for this account</i>"
+        tfa = f"{sell_type_icon('no2fa')} <b>Type:</b> Non-2FA task\n🔐 <b>2FA:</b> <i>not required for this account</i>"
     elif not has_2fa:
         tfa = "🔐 <b>2FA:</b> <i>not required for this account</i>"
     elif c.get('code_given'):
@@ -34866,8 +34904,8 @@ async def wk_cb_router(call: CallbackQuery, state: FSMContext, wk: dict):
                     "admin_worker_check",
                     f"⚠️ <b>Worker Check — Problem</b>\n{WK_LINE}\n"
                     f"👷 <b>Worker:</b> {_esc(wk.get('name'))} (<code>{wid}</code>)\n"
-                    f"{E_MAIL} <b>Gmail:</b> <code>{_esc(h.get('email'))}</code>\n"
-                    f"💬 <b>Reason:</b> {_esc(reason)}\n"
+                    + "\n".join(gmail_lines(h)) +
+                    f"\n💬 <b>Reason:</b> {_esc(reason)}\n"
                     f"🗑 <i>{'Task Gmail moved to the Dustbin.' if h['kind'] == 'task' else 'Sell request declined.'}</i>",
                     parse_mode=ParseMode.HTML, disable_notification=True)
             except Exception as e:
@@ -35553,7 +35591,7 @@ async def _wk_notify_one(wid: int):
             wid,
             f"🔔 <b>NEW TASKS AVAILABLE</b>\n{WK_LINE}\n"
             f"<blockquote>🎯 <b>{avail}</b> Gmail{'s' if avail != 1 else ''} waiting for a check.\n"
-            f"🔐 2FA: <code>{_n2}</code> • 📨 Non-2FA: <code>{_nn}</code></blockquote>\n"
+            f"{sell_type_icon('2fa')} 2FA: <code>{_n2}</code> • {sell_type_icon('no2fa')} Non-2FA: <code>{_nn}</code></blockquote>\n"
             f"⚡ <i>First come, first served — each task goes to one worker only.</i>",
             parse_mode=ParseMode.HTML, reply_markup=kb.as_markup())
         new_mid = m.message_id
